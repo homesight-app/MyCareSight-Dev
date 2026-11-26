@@ -9,6 +9,8 @@ import {
   normalizeAgencyClientDetailTab,
 } from '@/lib/server-cache/agency-client-detail-bundle'
 import { getAgencyAllowedCapabilities } from '@/lib/feature-access'
+import { isCareOperationsClientTab } from '@/lib/constants/feature-keys'
+import FeatureLockedPage from '@/components/FeatureLockedPage'
 
 export default async function ClientDetailPage({
   params,
@@ -28,9 +30,10 @@ export default async function ClientDetailPage({
   const agencyId = (session!.profile as { agency_id?: string | null } | null)?.agency_id ?? null
   const role = session!.profile?.role ?? ''
   const allowedCapabilities = await getAgencyAllowedCapabilities(agencyId)
+  if (!allowedCapabilities.includes('client_management')) return <FeatureLockedPage capabilityKey="client_management" />
   const canSchedule = allowedCapabilities.includes('care_operations')
 
-  if (activeTab === 'schedule' && !canSchedule) {
+  if (isCareOperationsClientTab(activeTab) && !canSchedule) {
     redirect(`/pages/agency/clients/${id}`)
   }
 

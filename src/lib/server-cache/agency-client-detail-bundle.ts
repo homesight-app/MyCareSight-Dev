@@ -1,6 +1,9 @@
+import 'server-only'
 import * as q from '@/lib/supabase/query'
 import { getCachedNonSkilledTasks } from '@/lib/server-cache/reference-lists'
 import { getConvertedLeadDocumentsForPatient } from '@/lib/repositories/lead-documents'
+import { getAgencyAllowedCapabilities } from '@/lib/feature-access'
+import { isCareOperationsClientTab } from '@/lib/constants/feature-keys'
 
 export type AgencyClientDetailTab =
   | 'overview'
@@ -40,6 +43,8 @@ async function loadAgencyClientDetailBundleUncached(
   const profile = await dataOrThrow(q.getAgencyIdFromProfile(viewerUserId), null)
   const agencyId = profile?.agency_id ?? null
   if (!agencyId) return null
+  const allowed = await getAgencyAllowedCapabilities(agencyId)
+  if (!allowed.includes('client_management') || (isCareOperationsClientTab(requestedTab) && !allowed.includes('care_operations'))) return null
 
   const client = await dataOrThrow(q.getPatientByIdAndAgencyId(patientId, agencyId), null)
   if (!client) return null

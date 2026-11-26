@@ -8,6 +8,8 @@ import * as managerSchedules from '@/lib/repositories/manager-scheduling'
 import { PLATFORM_OR_AGENCY_MANAGER_ROLES } from '@/lib/role-capabilities'
 import { withAuthorizedApplication } from '@/lib/repositories/application-access'
 import { CACHE_TAG_AGENCY_CLIENT_DETAIL } from '@/lib/cache-tags'
+import { withClientCarePlanAccess } from '@/lib/repositories/client-care-plan-access'
+import { requireAgencyCapability } from '@/lib/feature-access'
 
 export type {
   PatientAdlDayScheduleUpsert,
@@ -345,7 +347,7 @@ export async function updateLicenseById(...args: Parameters<typeof q.updateLicen
 // ---------------------------------------------------------------------------
 
 export async function deleteAdl(...args: Parameters<typeof q.deleteAdl>) {
-  return ctx(() => q.deleteAdl(...args), { allowedRoles: PLATFORM_OR_AGENCY_MANAGER_ROLES })
+  return withClientCarePlanAccess({ patientId: args[0] }, 'delete_non_skilled', () => q.deleteAdl(...args))
 }
 
 export async function deleteIncident(...args: Parameters<typeof q.deleteIncident>) {
@@ -379,11 +381,11 @@ export async function deleteRecurringSchedule(input: Parameters<typeof managerSc
 }
 
 export async function deleteSkilledTaskPlanRowsBatch(...args: Parameters<typeof q.deleteSkilledTaskPlanRowsBatch>) {
-  return ctx(() => q.deleteSkilledTaskPlanRowsBatch(...args), { allowedRoles: PLATFORM_OR_AGENCY_MANAGER_ROLES })
+  return withClientCarePlanAccess({ patientId: args[0] }, 'delete_skilled', () => q.deleteSkilledTaskPlanRowsBatch(...args))
 }
 
 export async function getAdlsByPatientId(...args: Parameters<typeof q.getAdlsByPatientId>) {
-  return ctx(() => q.getAdlsByPatientId(...args))
+  return withClientCarePlanAccess({ patientId: args[0] }, 'read_non_skilled', () => q.getAdlsByPatientId(...args))
 }
 
 export async function getCaregiverAvailabilitySlotsByCaregiverIds(...args: Parameters<typeof q.getCaregiverAvailabilitySlotsByCaregiverIds>) {
@@ -403,7 +405,7 @@ export async function getClientsByExpertId(...args: Parameters<typeof q.getClien
 }
 
 export async function getPatientAdlDaySchedulesByPatientId(...args: Parameters<typeof q.getPatientAdlDaySchedulesByPatientId>) {
-  return ctx(() => q.getPatientAdlDaySchedulesByPatientId(...args))
+  return withClientCarePlanAccess({ patientId: args[0] }, 'read_non_skilled_days', () => q.getPatientAdlDaySchedulesByPatientId(...args))
 }
 
 export async function getPatientServiceContractsByPatientId(...args: Parameters<typeof q.getPatientServiceContractsByPatientId>) {
@@ -411,11 +413,11 @@ export async function getPatientServiceContractsByPatientId(...args: Parameters<
 }
 
 export async function getPatientSkilledCarePlanTasks(...args: Parameters<typeof q.getPatientSkilledCarePlanTasks>) {
-  return ctx(() => q.getPatientSkilledCarePlanTasks(...args))
+  return withClientCarePlanAccess({ patientId: args[0] }, 'read_skilled', () => q.getPatientSkilledCarePlanTasks(...args))
 }
 
 export async function getPatientSkilledDaySchedulesByPatientId(...args: Parameters<typeof q.getPatientSkilledDaySchedulesByPatientId>) {
-  return ctx(() => q.getPatientSkilledDaySchedulesByPatientId(...args))
+  return withClientCarePlanAccess({ patientId: args[0] }, 'read_skilled_days', () => q.getPatientSkilledDaySchedulesByPatientId(...args))
 }
 
 export async function getScheduledVisitsAsScheduleRowsForAgencyAndDateRange(...args: Parameters<typeof q.getScheduledVisitsAsScheduleRowsForAgencyAndDateRange>) {
@@ -431,15 +433,17 @@ export async function getSchedulesByPatientIdAndDateRange(...args: Parameters<ty
 }
 
 export async function getTaskCatalogAdlLists(...args: Parameters<typeof q.getTaskCatalogAdlLists>) {
-  return ctx(() => q.getTaskCatalogAdlLists(...args))
+  try { await requireAgencyCapability('care_operations'); return await ctx(() => q.getTaskCatalogAdlLists(...args)) }
+  catch { return { data: null, error: new Error('Care Operations access is required.') } }
 }
 
 export async function getTaskCatalogSkilledTasks(...args: Parameters<typeof q.getTaskCatalogSkilledTasks>) {
-  return ctx(() => q.getTaskCatalogSkilledTasks(...args))
+  try { await requireAgencyCapability('care_operations'); return await ctx(() => q.getTaskCatalogSkilledTasks(...args)) }
+  catch { return { data: null, error: new Error('Care Operations access is required.') } }
 }
 
 export async function insertAdls(...args: Parameters<typeof q.insertAdls>) {
-  return ctx(() => q.insertAdls(...args), { allowedRoles: PLATFORM_OR_AGENCY_MANAGER_ROLES })
+  return withClientCarePlanAccess({ patientId: args[0] }, 'insert_non_skilled', () => q.insertAdls(...args))
 }
 
 export async function insertIncident(...args: Parameters<typeof q.insertIncident>) {
@@ -487,7 +491,7 @@ export async function updatePatient(...args: Parameters<typeof q.updatePatient>)
 }
 
 export async function updatePatientAdlDaySchedule(...args: Parameters<typeof q.updatePatientAdlDaySchedule>) {
-  return ctx(() => q.updatePatientAdlDaySchedule(...args), { allowedRoles: PLATFORM_OR_AGENCY_MANAGER_ROLES })
+  return withClientCarePlanAccess({ rowId: args[0]?.id ?? '' }, 'update_non_skilled_note', () => q.updatePatientAdlDaySchedule(...args))
 }
 
 export async function updatePatientLoginAccess(...args: Parameters<typeof q.updatePatientLoginAccess>) {
@@ -507,7 +511,7 @@ export async function updatePatientServiceContractStatus(...args: Parameters<typ
 }
 
 export async function updatePatientSkilledTaskDayScheduleNote(...args: Parameters<typeof q.updatePatientSkilledTaskDayScheduleNote>) {
-  return ctx(() => q.updatePatientSkilledTaskDayScheduleNote(...args), { allowedRoles: PLATFORM_OR_AGENCY_MANAGER_ROLES })
+  return withClientCarePlanAccess({ rowId: args[0]?.id ?? '' }, 'update_skilled_note', () => q.updatePatientSkilledTaskDayScheduleNote(...args))
 }
 
 export async function updatePatientStatus(...args: Parameters<typeof q.updatePatientStatus>) {
@@ -527,11 +531,13 @@ export async function updateSchedule(...args: Parameters<typeof q.updateSchedule
 }
 
 export async function upsertPatientAdlDaySchedulesBatch(...args: Parameters<typeof q.upsertPatientAdlDaySchedulesBatch>) {
-  return ctx(() => q.upsertPatientAdlDaySchedulesBatch(...args), { allowedRoles: PLATFORM_OR_AGENCY_MANAGER_ROLES })
+  if (!Array.isArray(args[1]) || args[1].some(row => !row || row.patient_id !== args[0])) return { error: new Error('Invalid care plan rows.') }
+  return withClientCarePlanAccess({ patientId: args[0] }, 'save_non_skilled_days', () => q.upsertPatientAdlDaySchedulesBatch(...args))
 }
 
 export async function upsertPatientSkilledTaskDaySchedulesBatch(...args: Parameters<typeof q.upsertPatientSkilledTaskDaySchedulesBatch>) {
-  return ctx(() => q.upsertPatientSkilledTaskDaySchedulesBatch(...args), { allowedRoles: PLATFORM_OR_AGENCY_MANAGER_ROLES })
+  if (!Array.isArray(args[1]) || args[1].some(row => !row || row.patient_id !== args[0])) return { error: new Error('Invalid care plan rows.') }
+  return withClientCarePlanAccess({ patientId: args[0] }, 'save_skilled_days', () => q.upsertPatientSkilledTaskDaySchedulesBatch(...args))
 }
 
 // ---------------------------------------------------------------------------

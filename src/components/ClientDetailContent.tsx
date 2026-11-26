@@ -1,6 +1,7 @@
 'use client'
 
 import ClientPersonalInfo from './ClientPersonalInfo'
+import ClientDetailTabs from './ClientDetailTabs'
 
 import { useState, useEffect, useLayoutEffect, useRef, useMemo } from 'react'
 import { createPortal, flushSync } from 'react-dom'
@@ -38,7 +39,6 @@ import {
   X,
   Timer,
   SquareArrowOutUpRight,
-  Lock,
 } from 'lucide-react'
 import UpgradePromptModal from './UpgradePromptModal'
 import Button from '@/components/ui/PrimaryButton'
@@ -279,7 +279,7 @@ export default function ClientDetailContent({ client, allClients, representative
   initialAddresses = [],
   canManageNotes = false,
   agencyId,
-  canSchedule = true,
+  canSchedule = false,
   convertedLeadDocuments = [], branchesEnabled = false, canEditBranch = false }: ClientDetailContentProps) {
   const initialSkilledSchedules = skilledSchedulesProp ?? EMPTY_SKILLED_SCHEDULES
   const router = useRouter()
@@ -3848,40 +3848,20 @@ export default function ClientDetailContent({ client, allClients, representative
       {/* Tabs */}
       <div className="bg-white rounded-lg border border-gray-200 shadow-sm">
         <div className="border-b border-gray-200">
-          <nav className="flex -mb-px">
-            {tabs.map((tab) => {
-              const isLocked = tab.id === 'schedule' && !canSchedule
-              return (
-                <button
-                  key={tab.id}
-                  onClick={async () => {
-                    if (isLocked) { setUpgradeOpen(true); return }
-                    if (isSavingAdlPlan || isSavingSkilledTasks) return
-                    if (tab.id === activeTab) return
-                    if (activeTab === 'adls' && hasAdlPlanChanges) {
-                      if (!window.confirm('Save your non-skilled plan changes before leaving this tab?')) return
-                      if (!(await handleSaveAdlPlan())) return
-                    }
-                    if (activeTab === 'skilled-tasks' && hasSkilledPlanChanges) {
-                      if (!window.confirm('Save your skilled plan changes before leaving this tab?')) return
-                      if (!(await handleSaveSkilledCarePlan())) return
-                    }
-                    router.replace(`/pages/agency/clients/${localClient.id}?tab=${tab.id}`, { scroll: false })
-                  }}
-                  className={`px-6 py-3 text-sm font-medium border-b-2 transition-colors flex items-center gap-1.5 ${
-                    isLocked
-                      ? 'border-transparent text-gray-400 cursor-not-allowed'
-                      : activeTab === tab.id
-                        ? 'border-blue-600 text-blue-600'
-                        : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'
-                  }`}
-                >
-                  {tab.label}
-                  {isLocked && <Lock className="w-3 h-3" />}
-                </button>
-              )
-            })}
-          </nav>
+          <ClientDetailTabs tabs={tabs} activeTab={activeTab} canUseCareOperations={canSchedule}
+            onLocked={() => setUpgradeOpen(true)} onNavigate={async id => {
+              if (isSavingAdlPlan || isSavingSkilledTasks) return
+              if (id === activeTab) return
+              if (activeTab === 'adls' && hasAdlPlanChanges) {
+                if (!window.confirm('Save your non-skilled plan changes before leaving this tab?')) return
+                if (!(await handleSaveAdlPlan())) return
+              }
+              if (activeTab === 'skilled-tasks' && hasSkilledPlanChanges) {
+                if (!window.confirm('Save your skilled plan changes before leaving this tab?')) return
+                if (!(await handleSaveSkilledCarePlan())) return
+              }
+              router.replace(`/pages/agency/clients/${localClient.id}?tab=${id}`, { scroll: false })
+            }} />
         </div>
 
         {/* Tab Content */}

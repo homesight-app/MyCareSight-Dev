@@ -12,12 +12,12 @@ let source = materialize(
 );
 let coverage = source
     | summarize availableLogRows=count(), earliestUtc=min(TimeGenerated), latestUtc=max(TimeGenerated)
-    | extend kind="coverage";
+    | extend ResultType="coverage";
 let failures = source
     | summarize verificationFailures=countif(isFailure), connectionRetries=countif(isRetry),
         genericJwtErrors=countif(isJwtError) by bin(TimeGenerated,5m)
     | where verificationFailures>0 or connectionRetries>0 or genericJwtErrors>0
-    | extend kind="events";
+    | extend ResultType="events";
 union coverage,failures
-| project kind,TimeGenerated,availableLogRows,earliestUtc,latestUtc,verificationFailures,connectionRetries,genericJwtErrors
-| order by kind asc,TimeGenerated asc
+| project ResultType,TimeGenerated,availableLogRows,earliestUtc,latestUtc,verificationFailures,connectionRetries,genericJwtErrors
+| order by ResultType asc,TimeGenerated asc

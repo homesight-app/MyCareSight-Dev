@@ -1,5 +1,10 @@
 # HIPAA Compliance Log
 
+### Azure session diagnostic query identifier correction - 2026-11-30
+
+- Corrected the operator-reported KQL parse failure in `scripts/manual/database-diagnostics/002-azure-session-check.kql`: renamed the keyword-conflicting `kind` output column to `ResultType` in both branches, projection and ordering. Reviewed the companion query; it does not use that identifier. Coverage, time bounds and count-only output remain unchanged, supporting investigation under 45 CFR 164.312(b) without exposing raw log contents.
+- Validation: checked all four references and the local diff. Azure execution remains operator-only and unverified; no application code, authentication policy, database or cloud settings changed. Application tests/build were not rerun for this KQL-only correction. Rollback is a file revert; no data rollback is needed.
+
 ### Safe session-database diagnosis before connection tuning - 2026-11-30
 
 - User requests cause diagnosis/capacity preparation before onboarding more users and clarifies that the known incident is local; Azure occurrence is unverified. Reviewed installed Postgres.js 3.4.9 and current pool settings (10 per client, 30-second idle/connect budgets, prepared statements disabled). No pool, timeout, TLS, endpoint, scale-to-zero, compute, credential, schema, grant or authentication policy change is made. Error codes identify a class of failure, not a demonstrated cold-start/pool root cause. The operator runbook distinguishes local development/compilation, Azure deployment/processes, pooler frontend clients and Postgres backends; no capacity or incident cause is claimed.

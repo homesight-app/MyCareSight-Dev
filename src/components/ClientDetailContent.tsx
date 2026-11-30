@@ -1,6 +1,7 @@
 'use client'
 
 import ClientPersonalInfo from './ClientPersonalInfo'
+import ClientDetailTabs from './ClientDetailTabs'
 
 import { useState, useEffect, useLayoutEffect, useRef, useMemo } from 'react'
 import { createPortal, flushSync } from 'react-dom'
@@ -36,9 +37,7 @@ import {
   Clock,
   TrendingUp,
   X,
-  Timer,
   SquareArrowOutUpRight,
-  Lock,
 } from 'lucide-react'
 import UpgradePromptModal from './UpgradePromptModal'
 import Button from '@/components/ui/PrimaryButton'
@@ -51,7 +50,6 @@ import type { PatientAddress } from '@/lib/supabase/query/patient-addresses'
 import { commitPatientDocumentUploadAction, deletePatientDocumentAction } from '@/app/actions/patient-documents'
 import { markScheduleMissedAction, markScheduleCancelledAction, markScheduleOnHoldAction, reinstateScheduleAction } from '@/app/actions/schedule-assignment-requests'
 import { addPatientAddressAction, updatePatientAddressAction, deletePatientAddressAction, setPrimaryPatientAddressAction } from '@/app/actions/patient-addresses'
-import { getActiveBillingCodesAction } from '@/app/actions/billing'
 import type { PatientRepresentative } from '@/lib/supabase/query/patients-representatives'
 import type { PatientDocument } from '@/lib/supabase/query/patients'
 import type { LeadDocumentRecord } from '@/lib/repositories/lead-documents'
@@ -69,7 +67,6 @@ import type { PatientContractedHoursRow } from '@/lib/supabase/query/patient-con
 import type { PatientSkilledTaskDaySchedule, SkilledCarePlanTask } from '@/lib/supabase/query/skilled-care-plan'
 import type { PatientServiceContractRow } from '@/lib/supabase/query/patient-service-contracts'
 import {
-  patientServiceContractUiPhase,
   patientServiceContractsSelectableForBillingVisit,
 } from '@/lib/patient-service-contract-effective'
 import Modal from '@/components/Modal'
@@ -90,6 +87,9 @@ const VISIT_TYPES = ['Routine', 'Medical', 'Therapy', 'Social', 'Other'] as cons
 
 /** Stable fallback when `skilledSchedules` prop is omitted — avoid `= []` default (new ref every render) clobbering local state in useEffect. */
 const EMPTY_SKILLED_SCHEDULES: PatientSkilledTaskDaySchedule[] = []
+const ClientServiceContracts = dynamic(() => import('@/components/ClientServiceContracts'), {
+  loading: () => <p role="status">Loading contracts…</p>,
+})
 const EditClientCaregiverSkillsModal = dynamic(
   () => import('@/components/EditClientCaregiverSkillsModal'),
   { ssr: false }
@@ -242,9 +242,6 @@ interface SmallClient {
 }
 
 type StaffMember = { id: string; user_id?: string; first_name?: string; last_name?: string; [key: string]: unknown }
-type BillingCodeOption = { id: string; code: string; name: string; unit_type: 'hour' | 'visit' | '15_min_unit' }
-const BILLING_CODE_PICKLIST_ORDER = ['S5125', 'S5126', 'T1019', 'T1020', 'G0156', 'G0159', '97110', '97530', '99509', 'W1726'] as const
-
 interface ClientDetailContentProps {
   branchesEnabled?: boolean
   canEditBranch?: boolean
@@ -279,7 +276,7 @@ export default function ClientDetailContent({ client, allClients, representative
   initialAddresses = [],
   canManageNotes = false,
   agencyId,
-  canSchedule = true,
+  canSchedule = false,
   convertedLeadDocuments = [], branchesEnabled = false, canEditBranch = false }: ClientDetailContentProps) {
   const initialSkilledSchedules = skilledSchedulesProp ?? EMPTY_SKILLED_SCHEDULES
   const router = useRouter()
@@ -422,38 +419,7 @@ export default function ClientDetailContent({ client, allClients, representative
   ), [staffList])
   const [serviceContracts, setServiceContracts] = useState<PatientServiceContractRow[]>(initialServiceContracts ?? [])
   const [serviceContractsModalOpen, setServiceContractsModalOpen] = useState(false)
-  const [isSavingServiceContract, setIsSavingServiceContract] = useState(false)
-  const [serviceContractError, setServiceContractError] = useState<string | null>(null)
-  const [isSavingServiceContractRowAction, setIsSavingServiceContractRowAction] = useState(false)
-  const [editServiceContractModalOpen, setEditServiceContractModalOpen] = useState(false)
-  const [editingServiceContract, setEditingServiceContract] = useState<PatientServiceContractRow | null>(null)
-  const [isSavingServiceContractEdit, setIsSavingServiceContractEdit] = useState(false)
-  const [serviceContractEditError, setServiceContractEditError] = useState<string | null>(null)
-  const [serviceContractEditForm, setServiceContractEditForm] = useState({
-    contract_name: '',
-    bill_rate: '',
-    end_date: '',
-    note: '',
-    bill_mileage: false,
-    mileage_bill_rate_per_mile: '',
-  })
-  const [billingCodeOptions, setBillingCodeOptions] = useState<BillingCodeOption[]>([])
-  /** Set when billing_codes query fails or returns no active rows (empty <select> otherwise looks like a UI bug). */
-  const [billingCodesLoadError, setBillingCodesLoadError] = useState<string | null>(null)
-  const [serviceContractForm, setServiceContractForm] = useState({
-    contract_name: '',
-    contract_type: 'Private Pay',
-    service_type: 'non_skilled' as 'non_skilled' | 'skilled',
-    billing_code_id: '',
-    bill_rate: '',
-    bill_unit_type: 'hour' as 'hour' | 'visit' | '15_min_unit',
-    weekly_hours_limit: '',
-    effective_date: toLocalDateString(new Date()),
-    end_date: '',
-    note: '',
-    bill_mileage: false,
-    mileage_bill_rate_per_mile: '',
-  })
+  const [contractManagerBusy, setContractManagerBusy] = useState(false)
   const [scheduleHover, setScheduleHover] = useState<{ dateStr: string; startHour: number; endHourExclusive: number } | null>(null)
   const [scheduleLoading, setScheduleLoading] = useState(false)
   const scheduleGridRef = useRef<HTMLDivElement | null>(null)
@@ -2250,7 +2216,6 @@ export default function ClientDetailContent({ client, allClients, representative
     visitForm.endTime, visitDateSchedulesForDate, visitDateSchedules, selectedVisitContract,
     localAdls, localAdlSchedules, localSkilledCarePlanTasks, localSkilledSchedules, localClient.id])
 
-  const serviceContractsModalStatusAsOf = toLocalDateString(new Date())
 
   useEffect(() => {
     const list = patientServiceContractsSelectableForBillingVisit(serviceContracts, visitContractAsOfDate)
@@ -2583,234 +2548,12 @@ export default function ClientDetailContent({ client, allClients, representative
     }
   }
 
-  const openManageLimitModal = () => {
-    setServiceContractError(null)
-    setServiceContractsModalOpen(true)
-  }
-
-  useEffect(() => {
-    if (!serviceContractsModalOpen) return
-    let isMounted = true
-    const loadModalData = async () => {
-      setBillingCodesLoadError(null)
-      const [{ data: codes, error: codesError }, { data: contracts, error: contractsError }] = await Promise.all([
-        getActiveBillingCodesAction(),
-        q.getPatientServiceContractsByPatientId(localClient.id),
-      ])
-      if (!isMounted) return
-      if (codesError) {
-        setBillingCodeOptions([])
-        setBillingCodesLoadError(codesError || 'Could not load billing codes.')
-      } else {
-        const rows = (codes ?? []) as BillingCodeOption[]
-        setBillingCodeOptions(rows)
-        if (rows.length === 0) {
-          setBillingCodesLoadError(
-            'No active billing codes are in the database. Run migration 080_seed_billing_codes_reference (or insert rows into billing_codes), then reopen this dialog.'
-          )
-        }
-      }
-      if (!contractsError) setServiceContracts((contracts ?? []) as PatientServiceContractRow[])
-    }
-    void loadModalData()
-    return () => {
-      isMounted = false
-    }
-  }, [serviceContractsModalOpen, localClient.id])
-
-  const closeManageLimitModal = () => {
-    if (!isSavingServiceContract && !isSavingServiceContractRowAction && !isSavingServiceContractEdit) {
-      setServiceContractsModalOpen(false)
-    }
-  }
-
-  const billingCodeSelectOptions = useMemo(() => {
-    const byCode = new Map(billingCodeOptions.map((row) => [row.code.toUpperCase(), row]))
-    const ordered = BILLING_CODE_PICKLIST_ORDER
-      .map((code) => byCode.get(code))
-      .filter((row): row is BillingCodeOption => !!row)
-    const remaining = billingCodeOptions.filter((row) => !BILLING_CODE_PICKLIST_ORDER.includes(row.code.toUpperCase() as (typeof BILLING_CODE_PICKLIST_ORDER)[number]))
-    return [...ordered, ...remaining]
-  }, [billingCodeOptions])
-
-  const handleSaveServiceContract = async () => {
-    if (!serviceContractForm.billing_code_id) {
-      setServiceContractError('Please select billing code.')
-      return
-    }
-    if (!serviceContractForm.contract_type.trim()) {
-      setServiceContractError('Please select contract type.')
-      return
-    }
-    if (!serviceContractForm.effective_date) {
-      setServiceContractError('Please set effective date.')
-      return
-    }
-    setServiceContractError(null)
-    setIsSavingServiceContract(true)
-    try {
-      const { data, error } = await q.insertPatientServiceContract({
-        patient_id: localClient.id,
-        contract_name: serviceContractForm.contract_name || null,
-        contract_type: serviceContractForm.contract_type,
-        service_type: serviceContractForm.service_type,
-        billing_code_id: serviceContractForm.billing_code_id,
-        bill_rate: serviceContractForm.bill_rate ? Number(serviceContractForm.bill_rate) : null,
-        bill_unit_type: serviceContractForm.bill_unit_type,
-        weekly_hours_limit: serviceContractForm.weekly_hours_limit ? Number(serviceContractForm.weekly_hours_limit) : null,
-        effective_date: serviceContractForm.effective_date,
-        end_date: serviceContractForm.end_date || null,
-        note: serviceContractForm.note || null,
-        bill_mileage: serviceContractForm.bill_mileage,
-        mileage_bill_rate_per_mile: serviceContractForm.mileage_bill_rate_per_mile
-          ? Number(serviceContractForm.mileage_bill_rate_per_mile)
-          : null,
-      })
-      if (error || !data) {
-        setServiceContractError(error?.message ?? 'Failed to save contract.')
-        return
-      }
-      const { data: refreshed, error: refetchErr } = await q.getPatientServiceContractsByPatientId(localClient.id)
-      if (!refetchErr && refreshed) {
-        setServiceContracts((refreshed ?? []) as PatientServiceContractRow[])
-      } else {
-        setServiceContracts((prev) => {
-          const inserted = data as PatientServiceContractRow
-          return [inserted, ...prev.filter((x) => x.id !== inserted.id)]
-        })
-      }
-      setVisitForm((p) => ({ ...p, contractId: (data as PatientServiceContractRow).id }))
-      setServiceContractForm((p) => ({
-        ...p,
-        contract_name: '',
-        billing_code_id: '',
-        bill_rate: '',
-        weekly_hours_limit: '',
-        end_date: '',
-        note: '',
-      }))
-    } catch (e) {
-      setServiceContractError(e instanceof Error ? e.message : 'Failed to save contract.')
-    } finally {
-      setIsSavingServiceContract(false)
-    }
-  }
-
-  const handleDoneServiceContracts = () => {
-    if (isSavingServiceContract || isSavingServiceContractRowAction || isSavingServiceContractEdit) return
-    setServiceContractsModalOpen(false)
-  }
-
-  const openEditServiceContractModal = (row: PatientServiceContractRow) => {
-    setEditingServiceContract(row)
-    setServiceContractEditForm({
-      contract_name: row.contract_name ?? '',
-      bill_rate: row.bill_rate != null ? String(Number(row.bill_rate)) : '',
-      end_date: row.end_date ?? '',
-      note: row.note ?? '',
-      bill_mileage: row.bill_mileage ?? false,
-      mileage_bill_rate_per_mile: row.mileage_bill_rate_per_mile != null
-        ? String(Number(row.mileage_bill_rate_per_mile))
-        : '',
-    })
-    setServiceContractEditError(null)
-    setEditServiceContractModalOpen(true)
-  }
-
-  const closeEditServiceContractModal = () => {
-    if (isSavingServiceContractEdit) return
-    setEditServiceContractModalOpen(false)
-    setEditingServiceContract(null)
-    setServiceContractEditError(null)
-  }
-
-  const handleSaveServiceContractEdit = async () => {
-    if (!editingServiceContract) return
-    const nextRateRaw = serviceContractEditForm.bill_rate.trim()
-    const nextRate = nextRateRaw ? Number(nextRateRaw) : NaN
-    if (nextRateRaw && (!Number.isFinite(nextRate) || nextRate < 0)) {
-      setServiceContractEditError('Bill rate must be a valid non-negative number.')
-      return
-    }
-    const nextEnd = serviceContractEditForm.end_date.trim()
-    if (nextEnd && nextEnd < editingServiceContract.effective_date) {
-      setServiceContractEditError('End date cannot be before effective date.')
-      return
-    }
-    setServiceContractEditError(null)
-    setIsSavingServiceContractEdit(true)
-    try {
-      const res = await q.updatePatientServiceContractDetails(editingServiceContract.id, {
-        contract_name: serviceContractEditForm.contract_name.trim() || null,
-        bill_rate: nextRateRaw ? nextRate : null,
-        end_date: nextEnd || null,
-        note: serviceContractEditForm.note.trim() || null,
-        bill_mileage: serviceContractEditForm.bill_mileage,
-        mileage_bill_rate_per_mile: serviceContractEditForm.mileage_bill_rate_per_mile.trim()
-          ? Number(serviceContractEditForm.mileage_bill_rate_per_mile)
-          : null,
-      })
-      if (res.error) {
-        setServiceContractEditError(res.error.message || 'Failed to save contract details.')
-        return
-      }
-      const { data: refreshed, error: refreshErr } = await q.getPatientServiceContractsByPatientId(localClient.id)
-      if (refreshErr) {
-        setServiceContractEditError(refreshErr.message || 'Saved but failed to refresh contracts.')
-        return
-      }
-      setServiceContracts((refreshed ?? []) as PatientServiceContractRow[])
-      setEditServiceContractModalOpen(false)
-      setEditingServiceContract(null)
-    } finally {
-      setIsSavingServiceContractEdit(false)
-    }
-  }
-
-  const handleSetServiceContractStatus = async (
-    row: PatientServiceContractRow,
-    nextStatus: 'active' | 'inactive'
-  ) => {
-    if (isSavingServiceContractEdit || isSavingServiceContract || isSavingServiceContractRowAction) return
-    if ((row.status ?? '').toLowerCase() === nextStatus) return
-    setIsSavingServiceContractRowAction(true)
-    const res = await q.updatePatientServiceContractStatus(row.id, nextStatus)
-    if (res.error) {
-      setServiceContractError(res.error.message || 'Failed to update contract status.')
-      setIsSavingServiceContractRowAction(false)
-      return
-    }
-    const { data: refreshed, error: refreshErr } = await q.getPatientServiceContractsByPatientId(localClient.id)
-    if (refreshErr) {
-      setServiceContractError(refreshErr.message || 'Status updated but refresh failed.')
-      setIsSavingServiceContractRowAction(false)
-      return
-    }
-    setServiceContracts((refreshed ?? []) as PatientServiceContractRow[])
-    setIsSavingServiceContractRowAction(false)
-  }
-
-  const handleDeleteServiceContract = async (row: PatientServiceContractRow) => {
-    if (isSavingServiceContractEdit || isSavingServiceContract || isSavingServiceContractRowAction) return
-    const confirmed =
-      typeof window !== 'undefined' &&
-      window.confirm('Delete this contract permanently? This action cannot be undone.')
-    if (!confirmed) return
-    setIsSavingServiceContractRowAction(true)
-    const res = await q.deletePatientServiceContract(row.id)
-    if (res.error) {
-      setServiceContractError(res.error.message || 'Failed to delete contract.')
-      setIsSavingServiceContractRowAction(false)
-      return
-    }
-    const { data: refreshed, error: refreshErr } = await q.getPatientServiceContractsByPatientId(localClient.id)
-    if (refreshErr) {
-      setServiceContractError(refreshErr.message || 'Deleted but refresh failed.')
-      setIsSavingServiceContractRowAction(false)
-      return
-    }
-    setServiceContracts((refreshed ?? []) as PatientServiceContractRow[])
-    setIsSavingServiceContractRowAction(false)
+  const openManageLimitModal = () => setServiceContractsModalOpen(true)
+  const refreshScheduleContracts = async (created?: PatientServiceContractRow) => {
+    const contracts = await q.getPatientServiceContractsByPatientId(localClient.id)
+    if (contracts.error) throw new Error('Contract refresh unavailable')
+    setServiceContracts(contracts.data ?? [])
+    if (created && created.contract_type !== 'weekly_hours') setVisitForm(p => ({...p,contractId:created.id}))
   }
 
   const normalizeToWeekStart = (dateStr: string) => {
@@ -3409,43 +3152,6 @@ export default function ClientDetailContent({ client, allClients, representative
     } as Record<'non_skilled' | 'skilled', PatientServiceContractRow | null>
   }, [weeklyLimitRows, scheduleWeekStartStr, scheduleWeekEndStr])
 
-  /** Overview tab: most recently saved weekly limit per service type (from patient_service_contracts). */
-  const latestOverviewWeeklyByServiceType = useMemo(() => {
-    const pick = (st: 'non_skilled' | 'skilled') => {
-      const rows = weeklyLimitRows.filter((r) => r.service_type === st)
-      if (rows.length === 0) return null
-      return [...rows].sort((a, b) => {
-        const byCreated = (b.created_at ?? '').localeCompare(a.created_at ?? '')
-        if (byCreated !== 0) return byCreated
-        const byEffective = b.effective_date.localeCompare(a.effective_date)
-        if (byEffective !== 0) return byEffective
-        return b.id.localeCompare(a.id)
-      })[0]
-    }
-    return {
-      non_skilled: pick('non_skilled'),
-      skilled: pick('skilled'),
-    } as Record<'non_skilled' | 'skilled', PatientServiceContractRow | null>
-  }, [weeklyLimitRows])
-
-  const overviewPreviousWeeklyByServiceType = useMemo(() => {
-    const rest = (st: 'non_skilled' | 'skilled') => {
-      const rows = weeklyLimitRows
-        .filter((r) => r.service_type === st)
-        .sort((a, b) => {
-          const byCreated = (b.created_at ?? '').localeCompare(a.created_at ?? '')
-          if (byCreated !== 0) return byCreated
-          return b.effective_date.localeCompare(a.effective_date)
-        })
-      return rows.slice(1)
-    }
-    return { non_skilled: rest('non_skilled'), skilled: rest('skilled') }
-  }, [weeklyLimitRows])
-
-  const overviewHasWeeklyContractLimits =
-    latestOverviewWeeklyByServiceType.non_skilled != null ||
-    latestOverviewWeeklyByServiceType.skilled != null
-
   const categoryColors: Record<string, string> = {
     'Clinical Care': 'ring-red-500 bg-red-500 text-white',
     'Specialty Conditions': 'ring-blue-500 bg-blue-500 text-white',
@@ -3496,6 +3202,7 @@ export default function ClientDetailContent({ client, allClients, representative
     { id: 'overview', label: 'Overview' },
     { id: 'medical', label: 'Medical Info' },
     { id: 'representatives', label: 'Representatives' },
+    { id: 'contracts', label: 'Service Contracts' },
     { id: 'schedule', label: 'Schedule' },
     { id: 'adls', label: 'Non-Skilled Tasks' },
     { id: 'skilled-tasks', label: 'Skilled Tasks' },
@@ -3848,40 +3555,20 @@ export default function ClientDetailContent({ client, allClients, representative
       {/* Tabs */}
       <div className="bg-white rounded-lg border border-gray-200 shadow-sm">
         <div className="border-b border-gray-200">
-          <nav className="flex -mb-px">
-            {tabs.map((tab) => {
-              const isLocked = tab.id === 'schedule' && !canSchedule
-              return (
-                <button
-                  key={tab.id}
-                  onClick={async () => {
-                    if (isLocked) { setUpgradeOpen(true); return }
-                    if (isSavingAdlPlan || isSavingSkilledTasks) return
-                    if (tab.id === activeTab) return
-                    if (activeTab === 'adls' && hasAdlPlanChanges) {
-                      if (!window.confirm('Save your non-skilled plan changes before leaving this tab?')) return
-                      if (!(await handleSaveAdlPlan())) return
-                    }
-                    if (activeTab === 'skilled-tasks' && hasSkilledPlanChanges) {
-                      if (!window.confirm('Save your skilled plan changes before leaving this tab?')) return
-                      if (!(await handleSaveSkilledCarePlan())) return
-                    }
-                    router.replace(`/pages/agency/clients/${localClient.id}?tab=${tab.id}`, { scroll: false })
-                  }}
-                  className={`px-6 py-3 text-sm font-medium border-b-2 transition-colors flex items-center gap-1.5 ${
-                    isLocked
-                      ? 'border-transparent text-gray-400 cursor-not-allowed'
-                      : activeTab === tab.id
-                        ? 'border-blue-600 text-blue-600'
-                        : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'
-                  }`}
-                >
-                  {tab.label}
-                  {isLocked && <Lock className="w-3 h-3" />}
-                </button>
-              )
-            })}
-          </nav>
+          <ClientDetailTabs tabs={tabs} activeTab={activeTab} canUseCareOperations={canSchedule}
+            onLocked={() => setUpgradeOpen(true)} onNavigate={async id => {
+              if (isSavingAdlPlan || isSavingSkilledTasks) return
+              if (id === activeTab) return
+              if (activeTab === 'adls' && hasAdlPlanChanges) {
+                if (!window.confirm('Save your non-skilled plan changes before leaving this tab?')) return
+                if (!(await handleSaveAdlPlan())) return
+              }
+              if (activeTab === 'skilled-tasks' && hasSkilledPlanChanges) {
+                if (!window.confirm('Save your skilled plan changes before leaving this tab?')) return
+                if (!(await handleSaveSkilledCarePlan())) return
+              }
+              router.replace(`/pages/agency/clients/${localClient.id}?tab=${id}`, { scroll: false })
+            }} />
         </div>
 
         {/* Tab Content */}
@@ -3927,127 +3614,6 @@ export default function ClientDetailContent({ client, allClients, representative
                       <div className="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-blue-300 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-600"></div>
                     </label>
                   </div> */}
-                </div>
-              </div>
-
-              {/* Contracted Weekly Hours Card */}
-              <div className="bg-white rounded-lg border border-gray-200 overflow-hidden">
-                <div className="flex items-center justify-between p-4 border-b border-gray-200">
-                  <div className="flex items-center gap-2">
-                    <Timer className="w-5 h-5 text-blue-600" aria-hidden />
-                    <h3 className="text-lg font-bold text-gray-900">Contracted Weekly Hours</h3>
-                  </div>
-                  <Button
-                    variant="secondary"
-                    type="button"
-                    onClick={openManageLimitModal}
-                    icon={Plus}
-                  >
-                    Set Limit
-                  </Button>
-                </div>
-                {!overviewHasWeeklyContractLimits ? (
-                  <div className="p-6">
-                    <div className="rounded-lg border-2 border-dashed border-gray-200 p-8 flex flex-col items-center justify-center min-h-[140px]">
-                      <Timer className="w-12 h-12 text-gray-300 mb-3" aria-hidden />
-                      <p className="text-sm font-medium text-gray-500 mb-4">No weekly hours limit set</p>
-                      <Button
-                        variant="primary"
-                        type="button"
-                        onClick={openManageLimitModal}
-                        icon={Plus}
-                      >
-                        Set Hours Limit
-                      </Button>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="p-4 space-y-3">
-                    {(['non_skilled', 'skilled'] as const).map((key) => {
-                      const row = latestOverviewWeeklyByServiceType[key]
-                      const label = key === 'skilled' ? 'Skilled' : 'Non-skilled'
-                      const prevRows = overviewPreviousWeeklyByServiceType[key]
-                      const ocAsOf = toLocalDateString(new Date())
-                      const rowPhase = row ? patientServiceContractUiPhase(row, serviceContracts, ocAsOf) : null
-                      return (
-                        <div key={key} className="rounded-lg border border-gray-100 bg-gray-50/60 p-3">
-                          <div className="flex items-center justify-between gap-2">
-                            <p className="text-xs font-semibold uppercase tracking-wide text-gray-500">{label}</p>
-                            {row && rowPhase ? (
-                              <span
-                                className={`text-[10px] font-semibold uppercase px-1.5 py-0.5 rounded ${
-                                  rowPhase === 'current'
-                                    ? 'bg-emerald-100 text-emerald-800'
-                                    : rowPhase === 'future'
-                                      ? 'bg-sky-100 text-sky-800'
-                                      : 'bg-gray-200 text-gray-600'
-                                }`}
-                              >
-                                {rowPhase === 'current' ? 'Current' : rowPhase === 'future' ? 'Future' : 'Ended'}
-                              </span>
-                            ) : null}
-                          </div>
-                          {row ? (
-                            <>
-                              <div className="flex items-baseline gap-1 mt-1">
-                                <span className="text-2xl font-bold text-gray-900">
-                                  {Number(row.weekly_hours_limit ?? 0)}
-                                </span>
-                                <span className="text-sm text-gray-500">hrs / week</span>
-                              </div>
-                              <p className="text-xs text-gray-600 mt-1">
-                                Billing rate:{' '}
-                                <span className="font-semibold text-gray-900">
-                                  {row.bill_rate != null ? `${formatMoney(Number(row.bill_rate))}/${row.bill_unit_type}` : '—'}
-                                </span>
-                              </p>
-                              <p className="text-xs text-gray-500 mt-1">
-                                Effective {formatShortDate(row.effective_date)}
-                              </p>
-                              {prevRows.length > 0 ? (
-                                <ul className="mt-2 space-y-1 border-t border-gray-200/80 pt-2">
-                                  {prevRows.map((p) => (
-                                    <li
-                                      key={p.id}
-                                      className="flex items-center justify-between gap-2 text-[11px] text-gray-500"
-                                    >
-                                      <span>
-                                        {Number(p.weekly_hours_limit ?? 0)} hrs ·{' '}
-                                        {p.bill_rate != null ? `${formatMoney(Number(p.bill_rate))}/${p.bill_unit_type}` : '—'} ·{' '}
-                                        <span className="text-gray-400">
-                                          {patientServiceContractUiPhase(p, serviceContracts, ocAsOf)}
-                                        </span>
-                                      </span>
-                                      <span className="shrink-0 tabular-nums">{formatShortDate(p.effective_date)}</span>
-                                    </li>
-                                  ))}
-                                </ul>
-                              ) : null}
-                            </>
-                          ) : (
-                            <p className="text-sm text-gray-400 mt-2">Not set</p>
-                          )}
-                        </div>
-                      )
-                    })}
-                  </div>
-                )}
-              </div>
-
-              {/* Contact Information Card */}
-              <div className="bg-gray-50 rounded-lg p-6 border border-gray-200">
-                <div className="flex items-center justify-between mb-4">
-                  <h3 className="text-lg font-semibold text-gray-900">Contact Information</h3>
-                </div>
-                <div className="space-y-3">
-                  <div>
-                    <span className="text-sm text-gray-600">Phone Number:</span>
-                    <p className="text-sm font-medium text-gray-900">{localClient.phone_number}</p>
-                  </div>
-                  <div>
-                    <span className="text-sm text-gray-600">Email Address:</span>
-                    <p className="text-sm font-medium text-gray-900">{localClient.email_address}</p>
-                  </div>
                 </div>
               </div>
 
@@ -4153,6 +3719,8 @@ export default function ClientDetailContent({ client, allClients, representative
               </div>
             </div>
           )}
+
+          {activeTab === 'contracts' && canSchedule && <ClientServiceContracts patientId={localClient.id} />}
 
           {activeTab === 'medical' && (
             <div className="space-y-6">
@@ -4733,7 +4301,7 @@ export default function ClientDetailContent({ client, allClients, representative
                     onClick={openManageLimitModal}
                     icon={Edit}
                   >
-                    Manage Limit
+                    Manage Contracts
                   </Button>
                 </div>
                 {hasAnyAppliedLimit ? (
@@ -7385,328 +6953,11 @@ export default function ClientDetailContent({ client, allClients, representative
         )}
       </Modal>
 
-      <Modal
-        isOpen={serviceContractsModalOpen}
-        onClose={closeManageLimitModal}
-        title={`Manage Service Contracts — ${patientFullName(localClient)}`}
-        size="xl"
-        closeOnBackdropClick={false}
-      >
-        <div className="space-y-4">
-          <p className="text-sm text-gray-500 -mt-2">
-            Track billing contracts by service type. Current vs ended is determined from effective and end dates (same timeline rules as the database).
-          </p>
-          <div className="rounded-lg border border-blue-200 bg-blue-50 p-4 space-y-3">
-            <h4 className="text-sm font-semibold text-gray-900">New Contract</h4>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="sm:col-span-2">
-                <label className="block text-sm font-medium text-gray-700 mb-1">Contract Name</label>
-                <input value={serviceContractForm.contract_name} onChange={(e) => setServiceContractForm((p) => ({ ...p, contract_name: e.target.value }))} className="w-full rounded border border-gray-300 px-3 py-2 text-sm" placeholder="e.g. Medicaid Non-Skilled 2025" />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Contract Type *</label>
-                <select value={serviceContractForm.contract_type} onChange={(e) => setServiceContractForm((p) => ({ ...p, contract_type: e.target.value }))} className="w-full rounded border border-gray-300 px-3 py-2 text-sm bg-white">
-                  <option>Private Pay</option><option>Medicaid</option><option>Insurance</option><option>Medicare</option><option>Veterans Affairs</option><option>Waiver</option><option>Other</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Service Type *</label>
-                <select value={serviceContractForm.service_type} onChange={(e) => setServiceContractForm((p) => ({ ...p, service_type: e.target.value as 'non_skilled' | 'skilled' }))} className="w-full rounded border border-gray-300 px-3 py-2 text-sm bg-white">
-                  <option value="non_skilled">Non-Skilled</option>
-                  <option value="skilled">Skilled</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Billing Code *</label>
-                <select
-                  value={serviceContractForm.billing_code_id}
-                  onChange={(e) => setServiceContractForm((p) => ({ ...p, billing_code_id: e.target.value }))}
-                  className="w-full rounded border border-gray-300 px-3 py-2 text-sm bg-white"
-                >
-                  <option value="">Select code</option>
-                  {billingCodeSelectOptions.map((row) => (
-                    <option key={row.id} value={row.id}>{row.code}</option>
-                  ))}
-                </select>
-                {billingCodesLoadError ? (
-                  <p className="mt-1 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1.5">{billingCodesLoadError}</p>
-                ) : null}
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Bill Rate ($)</label>
-                <input type="number" min={0} step={0.01} value={serviceContractForm.bill_rate} onChange={(e) => setServiceContractForm((p) => ({ ...p, bill_rate: e.target.value }))} className="w-full rounded border border-gray-300 px-3 py-2 text-sm" />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Unit Type *</label>
-                <select value={serviceContractForm.bill_unit_type} onChange={(e) => setServiceContractForm((p) => ({ ...p, bill_unit_type: e.target.value as 'hour' | 'visit' | '15_min_unit' }))} className="w-full rounded border border-gray-300 px-3 py-2 text-sm bg-white">
-                  <option value="hour">Hour</option>
-                  <option value="visit">Visit</option>
-                  <option value="15_min_unit">15-Min Unit</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Weekly Hours Limit</label>
-                <input type="number" min={0} step={0.25} value={serviceContractForm.weekly_hours_limit} onChange={(e) => setServiceContractForm((p) => ({ ...p, weekly_hours_limit: e.target.value }))} className="w-full rounded border border-gray-300 px-3 py-2 text-sm" placeholder="e.g. 40" />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Effective Date *</label>
-                <input type="date" value={serviceContractForm.effective_date} onChange={(e) => setServiceContractForm((p) => ({ ...p, effective_date: e.target.value }))} className="w-full rounded border border-gray-300 px-3 py-2 text-sm" />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">End Date (optional)</label>
-                <input type="date" value={serviceContractForm.end_date} onChange={(e) => setServiceContractForm((p) => ({ ...p, end_date: e.target.value }))} className="w-full rounded border border-gray-300 px-3 py-2 text-sm" />
-              </div>
-            </div>
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">Notes (optional)</label>
-              <textarea value={serviceContractForm.note} onChange={(e) => setServiceContractForm((p) => ({ ...p, note: e.target.value }))} className="w-full rounded border border-gray-300 px-3 py-2 text-sm" rows={2} />
-            </div>
-            <div className="space-y-2">
-              <label className="flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={serviceContractForm.bill_mileage}
-                  onChange={(e) => setServiceContractForm((p) => ({ ...p, bill_mileage: e.target.checked }))}
-                  className="w-4 h-4 text-blue-600 rounded"
-                />
-                <span className="text-sm font-medium text-gray-700">Bill mileage to this client</span>
-              </label>
-              {serviceContractForm.bill_mileage && (
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Mileage rate per mile (leave blank to use agency default)</label>
-                  <input
-                    type="number"
-                    step="0.0001"
-                    min="0"
-                    placeholder="e.g. 0.67"
-                    value={serviceContractForm.mileage_bill_rate_per_mile}
-                    onChange={(e) => setServiceContractForm((p) => ({ ...p, mileage_bill_rate_per_mile: e.target.value }))}
-                    className="w-40 rounded border border-gray-300 px-3 py-2 text-sm"
-                  />
-                </div>
-              )}
-            </div>
-            <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
-              For the same contract type and service type, saving a new effective date closes the previous open-ended row on that date and starts the new row.
-            </div>
-            {serviceContractError ? <p className="text-sm text-red-600">{serviceContractError}</p> : null}
-            <div className="flex justify-end">
-              <Button variant="primary" type="button" onClick={handleSaveServiceContract} disabled={isSavingServiceContract} loading={isSavingServiceContract}>
-                Save Contract
-              </Button>
-            </div>
-          </div>
-
-          <div className="rounded-xl border border-gray-100 overflow-hidden">
-            {serviceContracts.length === 0 ? (
-              <div className="p-10 text-center text-gray-500">No service contracts yet</div>
-            ) : (
-              <table className="w-full text-sm">
-                <thead>
-                  <tr className="border-b border-gray-100 bg-gray-50/60">
-                    <th className="w-10 px-2" />
-                    <th className="text-left px-4 py-2.5 text-xs font-semibold text-gray-500 uppercase tracking-wide">Name</th>
-                    <th className="text-left px-4 py-2.5 text-xs font-semibold text-gray-500 uppercase tracking-wide">Service</th>
-                    <th className="text-left px-4 py-2.5 text-xs font-semibold text-gray-500 uppercase tracking-wide">Billing Rate</th>
-                    <th className="text-left px-4 py-2.5 text-xs font-semibold text-gray-500 uppercase tracking-wide">Weekly Hrs</th>
-                    <th className="text-left px-4 py-2.5 text-xs font-semibold text-gray-500 uppercase tracking-wide">Effective</th>
-                    <th className="text-left px-4 py-2.5 text-xs font-semibold text-gray-500 uppercase tracking-wide">Status</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-gray-50">
-                  {serviceContracts.map((row) => (
-                    <tr key={row.id} className="hover:bg-gray-50/50 transition-colors">
-                      <td className="w-10 px-2 py-3">
-                        <RecordActionsMenu
-                          label={`Actions for ${row.contract_name || row.contract_type}`}
-                          actions={[
-                            { label: 'Edit Contract', icon: Edit, onClick: () => openEditServiceContractModal(row) },
-                            { label: 'Delete Contract', icon: Trash2, onClick: () => void handleDeleteServiceContract(row), destructive: true },
-                          ]}
-                        />
-                      </td>
-                      <td className="px-4 py-3">{row.contract_name || row.contract_type}</td>
-                      <td className="px-4 py-3">
-                        <span className={`inline-block rounded-full px-2 py-0.5 text-xs ${row.service_type === 'skilled' ? 'bg-blue-100 text-blue-700' : 'bg-green-100 text-green-700'}`}>
-                          {row.service_type === 'skilled' ? 'Skilled' : 'Non-Skilled'}
-                        </span>
-                      </td>
-                      <td className="px-4 py-3">
-                        {row.bill_rate != null ? `${formatMoney(Number(row.bill_rate))}/${row.bill_unit_type}` : '—'}
-                      </td>
-                      <td className="px-4 py-3">{row.weekly_hours_limit ?? '—'}</td>
-                      <td className="px-4 py-3">{formatShortDate(row.effective_date)}</td>
-                      <td className="px-4 py-3">
-                        <div className="space-y-1">
-                          <div className="inline-flex rounded-md border border-gray-200 bg-gray-100/80 p-0.5">
-                            <button
-                              type="button"
-                              onClick={() => void handleSetServiceContractStatus(row, 'active')}
-                              disabled={isSavingServiceContractRowAction}
-                              className={`px-2 py-1 text-[11px] font-semibold rounded transition-colors ${
-                                row.status === 'active'
-                                  ? 'bg-emerald-600 text-white shadow-sm'
-                                  : 'text-gray-600 hover:text-emerald-700'
-                              }`}
-                            >
-                              Active
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void handleSetServiceContractStatus(row, 'inactive')}
-                              disabled={isSavingServiceContractRowAction}
-                              className={`px-2 py-1 text-[11px] font-semibold rounded transition-colors ${
-                                row.status === 'inactive'
-                                  ? 'bg-gray-600 text-white shadow-sm'
-                                  : 'text-gray-600 hover:text-gray-800'
-                              }`}
-                            >
-                              Inactive
-                            </button>
-                          </div>
-                          {row.status === 'scheduled' ? (
-                            <span className="inline-block rounded-full px-2 py-0.5 text-xs bg-violet-100 text-violet-700">
-                              Scheduled
-                            </span>
-                          ) : null}
-                          {(() => {
-                            const ph = patientServiceContractUiPhase(row, serviceContracts, serviceContractsModalStatusAsOf)
-                            const label = ph === 'current' ? 'Current' : ph === 'future' ? 'Future' : 'Ended'
-                            const cls =
-                              ph === 'current'
-                                ? 'bg-emerald-100 text-emerald-700'
-                                : ph === 'future'
-                                  ? 'bg-sky-100 text-sky-700'
-                                  : 'bg-gray-100 text-gray-600'
-                            return <span className={`inline-block rounded-full px-2 py-0.5 text-xs ${cls}`}>{label}</span>
-                          })()}
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </div>
-          <div className="flex justify-end">
-            <Button
-              variant="secondary"
-              type="button"
-              onClick={handleDoneServiceContracts}
-              disabled={isSavingServiceContract || isSavingServiceContractRowAction || isSavingServiceContractEdit}
-              loading={isSavingServiceContractRowAction}
-            >
-              Done
-            </Button>
-          </div>
-        </div>
-      </Modal>
-
-      <Modal
-        isOpen={editServiceContractModalOpen}
-        onClose={closeEditServiceContractModal}
-        title={`Edit Contract — ${editingServiceContract?.contract_name || editingServiceContract?.contract_type || ''}`}
-        size="md"
-        closeOnBackdropClick={false}
-      >
-        <div className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div className="sm:col-span-2">
-              <label className="block text-sm font-medium text-gray-700 mb-1">Contract Name</label>
-              <input
-                value={serviceContractEditForm.contract_name}
-                onChange={(e) => setServiceContractEditForm((p) => ({ ...p, contract_name: e.target.value }))}
-                className="w-full rounded border border-gray-300 px-3 py-2 text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">Billing Rate ($)</label>
-              <input
-                type="number"
-                min={0}
-                step={0.01}
-                value={serviceContractEditForm.bill_rate}
-                onChange={(e) => setServiceContractEditForm((p) => ({ ...p, bill_rate: e.target.value }))}
-                className="w-full rounded border border-gray-300 px-3 py-2 text-sm"
-              />
-              <p className="mt-1 text-xs text-gray-500">Unit type: {editingServiceContract?.bill_unit_type ?? 'hour'}</p>
-            </div>
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">Effective Date</label>
-              <input
-                type="date"
-                value={editingServiceContract?.effective_date ?? ''}
-                disabled
-                className="w-full rounded border border-gray-200 bg-gray-100 px-3 py-2 text-sm text-gray-500"
-              />
-            </div>
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">End Date</label>
-              <input
-                type="date"
-                value={serviceContractEditForm.end_date}
-                onChange={(e) => setServiceContractEditForm((p) => ({ ...p, end_date: e.target.value }))}
-                className="w-full rounded border border-gray-300 px-3 py-2 text-sm"
-              />
-            </div>
-          </div>
-          <div>
-            <label className="block text-sm font-medium text-gray-700 mb-1">Notes</label>
-            <textarea
-              rows={3}
-              value={serviceContractEditForm.note}
-              onChange={(e) => setServiceContractEditForm((p) => ({ ...p, note: e.target.value }))}
-              className="w-full rounded border border-gray-300 px-3 py-2 text-sm"
-              placeholder="Optional"
-            />
-          </div>
-          <div className="space-y-2">
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={serviceContractEditForm.bill_mileage}
-                onChange={(e) => setServiceContractEditForm((p) => ({ ...p, bill_mileage: e.target.checked }))}
-                className="w-4 h-4 text-blue-600 rounded"
-              />
-              <span className="text-sm font-medium text-gray-700">Bill mileage to this client</span>
-            </label>
-            {serviceContractEditForm.bill_mileage && (
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Mileage rate per mile (leave blank to use agency default)</label>
-                <input
-                  type="number"
-                  step="0.0001"
-                  min="0"
-                  placeholder="e.g. 0.67"
-                  value={serviceContractEditForm.mileage_bill_rate_per_mile}
-                  onChange={(e) => setServiceContractEditForm((p) => ({ ...p, mileage_bill_rate_per_mile: e.target.value }))}
-                  className="w-40 rounded border border-gray-300 px-3 py-2 text-sm"
-                />
-              </div>
-            )}
-          </div>
-          {serviceContractEditError ? <p className="text-sm text-red-600">{serviceContractEditError}</p> : null}
-          <div className="flex justify-end gap-2">
-            <Button
-              variant="secondary"
-              type="button"
-              onClick={closeEditServiceContractModal}
-              disabled={isSavingServiceContractEdit}
-            >
-              Cancel
-            </Button>
-            <Button
-              variant="primary"
-              type="button"
-              onClick={handleSaveServiceContractEdit}
-              disabled={isSavingServiceContractEdit}
-              loading={isSavingServiceContractEdit}
-            >
-              Save Changes
-            </Button>
-          </div>
-        </div>
-      </Modal>
+      {serviceContractsModalOpen && canSchedule && <Modal isOpen onClose={() => { if (!contractManagerBusy) setServiceContractsModalOpen(false) }}
+        title="Manage Service Contracts" size="3xl" closeOnBackdropClick={false} closeOnEscape={!contractManagerBusy}>
+        <ClientServiceContracts patientId={localClient.id} onChanged={refreshScheduleContracts} onInteractionLockChange={setContractManagerBusy} nested />
+        <div className="mt-4 flex justify-end"><Button type="button" variant="secondary" disabled={contractManagerBusy} onClick={() => setServiceContractsModalOpen(false)}>Done</Button></div>
+      </Modal>}
 
       {/* Address Add / Edit Modal */}
       {addressModalOpen && (

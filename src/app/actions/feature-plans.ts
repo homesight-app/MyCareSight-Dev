@@ -13,6 +13,7 @@ import {
   type UpdateFeaturePlanInput,
 } from '@/lib/schemas/feature-plans'
 import { zodErrorToFieldErrors } from '@/lib/validation'
+import { hasCapabilityPrerequisites } from '@/lib/constants/feature-keys'
 
 type FormResult<T = undefined> = {
   success: boolean
@@ -156,6 +157,8 @@ export async function assignPlanToAgency(
       if (parsed.data.planId) {
         const { data: plan, error } = await q.getFeaturePlanById(parsed.data.planId)
         if (error || !plan) throw new Error('plan_not_found')
+        const keys = plan.plan_capabilities.map(item => item.capability_key)
+        if (keys.some(key => !hasCapabilityPrerequisites(keys, key))) throw new Error('invalid_plan_dependencies')
       }
       const { data: agency, error } = await q.updateAgencyPlanId(parsed.data.agencyId, parsed.data.planId)
       if (error || !agency) throw new Error('agency_update_failed')
@@ -173,6 +176,7 @@ export async function assignPlanToAgency(
     revalidatePath('/pages/agency', 'layout')
     return { success: true }
   } catch (error) {
+    if (error instanceof Error && error.message === 'invalid_plan_dependencies') return { success: false, error: 'This plan is missing Client Management required by Care Operations. Edit the plan before assigning it.' }
     return { success: false, error: publicMutationError(error, 'Unable to assign the plan.') }
   }
 }

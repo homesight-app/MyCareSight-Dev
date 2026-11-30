@@ -76,8 +76,8 @@ beforeEach(async()=>{failAudit=false;jest.clearAllMocks();await db.exec(`
   CREATE TABLE audit_log(agency_id uuid,table_name text,record_id uuid,action text,performed_by_user_id uuid,details jsonb);
   INSERT INTO feature_plans VALUES('${id(50)}');
   INSERT INTO agencies VALUES('${AGENCY}','${id(50)}');
-  INSERT INTO capability_catalog VALUES('care_operations',true);
-  INSERT INTO plan_capabilities VALUES('${id(50)}','care_operations');
+  INSERT INTO capability_catalog VALUES('care_operations',true),('client_management',true);
+  INSERT INTO plan_capabilities VALUES('${id(50)}','care_operations'),('${id(50)}','client_management');
   INSERT INTO user_profiles VALUES('${USER}','company_owner','${AGENCY}',true);
   INSERT INTO user_agency_roles VALUES('${USER}','${AGENCY}','company_owner','active');
   INSERT INTO patients VALUES('${PATIENT}','${AGENCY}'),('${FOREIGN_PATIENT}','${FOREIGN}');

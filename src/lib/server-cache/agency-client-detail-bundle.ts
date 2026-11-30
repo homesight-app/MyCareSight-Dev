@@ -14,12 +14,13 @@ export type AgencyClientDetailTab =
   | 'incidents'
   | 'notes'
   | 'schedule'
+  | 'contracts'
   | 'adls'
   | 'skilled-tasks'
 
 const VALID_TABS = new Set<AgencyClientDetailTab>([
   'overview', 'medical', 'representatives', 'documents', 'caregiver-requirements',
-  'incidents', 'notes', 'schedule', 'adls', 'skilled-tasks',
+  'incidents', 'notes', 'contracts', 'schedule', 'adls', 'skilled-tasks',
 ])
 
 export function normalizeAgencyClientDetailTab(value: string | null | undefined): AgencyClientDetailTab {
@@ -83,8 +84,8 @@ async function loadAgencyClientDetailBundleUncached(
     requestedTab === 'schedule'
       ? dataOrThrow(q.getStaffMembersByAgencyId(agencyId, { status: 'active' }), [])
       : Promise.resolve([]),
-    dataOrThrow(q.getPatientContractedHoursByPatientId(patientId), []),
-    dataOrThrow(q.getPatientServiceContractsByPatientId(patientId), []),
+    requestedTab === 'schedule' ? dataOrThrow(q.getPatientContractedHoursByPatientId(patientId), []) : Promise.resolve([]),
+    requestedTab === 'schedule' ? dataOrThrow(q.getPatientServiceContractsByPatientId(patientId), []) : Promise.resolve([]),
     needsSkilled ? dataOrThrow(q.getPatientSkilledCarePlanTasks(patientId), []) : Promise.resolve([]),
     needsSkilled ? dataOrThrow(q.getPatientSkilledDaySchedulesByPatientId(patientId), []) : Promise.resolve([]),
     needsAdls

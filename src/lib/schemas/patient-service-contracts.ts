@@ -24,3 +24,17 @@ export const weeklyHoursCreateSchema=z.object({patient_id:z.uuid(),total_hours:z
   .refine(v=>!v.end_date||v.end_date>=v.effective_date,{path:['end_date'],message:'End date cannot precede effective date'})
 
 export const contractIdSchema=z.uuid()
+
+export const serviceContractListSchema = z.object({
+  patientId: z.uuid(), page: z.number().int().min(0).max(100000).default(0),
+  search: z.string().trim().max(150).default(''),
+  serviceType: z.enum(['all', 'skilled', 'non_skilled']).default('all'),
+  phase: z.enum(['all', 'current', 'future', 'ended']).default('all'),
+  sort: z.enum(['name', 'service_type', 'effective_date', 'bill_rate', 'phase']).default('effective_date'),
+  dir: z.enum(['asc', 'desc']).default('desc'), asOf: date,
+}).strict()
+export type ServiceContractListInput = z.infer<typeof serviceContractListSchema>
+
+// Preserve the editor's billing-code requirement for creation; immutable legacy fields remain on edits.
+export const serviceContractEditorFormSchema = serviceContractCreateSchema.safeExtend({ id: z.uuid().optional() })
+  .refine(v => !!v.id || !!v.billing_code_id, { path: ['billing_code_id'], message: 'Please select billing code.' })

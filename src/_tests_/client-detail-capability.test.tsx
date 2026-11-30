@@ -13,7 +13,7 @@ jest.mock('@/components/FeatureLockedPage', () => () => null)
 jest.mock('@/lib/supabase/query', () => ({ getPatientAddresses: jest.fn(async () => ({ data: [], error: null })) }))
 const load = (tab = 'overview') => ClientDetailPage({ params: Promise.resolve({ id: 'synthetic-patient' }), searchParams: Promise.resolve({ tab }) })
 beforeEach(() => { jest.clearAllMocks(); jest.mocked(getAgencyAllowedCapabilities).mockResolvedValue(['client_management']) })
-test.each(['schedule','adls','skilled-tasks'])('direct %s links are blocked before any patient or task payload loads', async tab => {
+test.each(['contracts','schedule','adls','skilled-tasks'])('direct %s links are blocked before any patient or task payload loads', async tab => {
   await expect(load(tab)).rejects.toThrow('REDIRECT:/pages/agency/clients/synthetic-patient')
   expect(getCachedAgencyClientDetailBundle).not.toHaveBeenCalled()
   expect(q.getPatientAddresses).not.toHaveBeenCalled()

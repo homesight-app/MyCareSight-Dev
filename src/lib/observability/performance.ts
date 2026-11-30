@@ -7,7 +7,7 @@ type StorageSizeClass = 'empty' | 'under_1_mb' | '1_to_5_mb' | '5_to_10_mb' | 'o
 
 async function measure<T>(
   component: 'neon' | 'azure_blob',
-  operation: 'transaction' | StorageOperation,
+  operation: 'transaction' | 'session_read' | StorageOperation,
   sizeClass: StorageSizeClass | null,
   run: () => Promise<T>
 ): Promise<T> {
@@ -51,6 +51,15 @@ export function storageSizeClass(bytes: number | null | undefined): StorageSizeC
 
 export function measureDatabaseTransaction<T>(run: () => Promise<T>): Promise<T> {
   return measure('neon', 'transaction', null, run)
+}
+
+/** Includes client acquisition/connect/query time; does not claim to measure pool queue time separately. */
+export function measureSessionVerification<T>(run: () => Promise<T>): Promise<T> {
+  // A broken exporter must neither fail authentication nor replay its read.
+  // This promise exists for one attempt only; it is not an identity cache.
+  let result: Promise<T> | undefined
+  const once = () => result ??= Promise.resolve().then(run)
+  return measure('neon', 'session_read', null, once).catch(() => once())
 }
 
 export function measureStorageOperation<T>(

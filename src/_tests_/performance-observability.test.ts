@@ -1,6 +1,7 @@
 /** @jest-environment node */
 import {
   measureDatabaseTransaction,
+  measureSessionVerification,
   measureStorageOperation,
   storageSizeClass,
 } from '@/lib/observability/performance'
@@ -70,4 +71,23 @@ test('is a no-op wrapper when Application Insights is not configured', async () 
   delete process.env.APPLICATIONINSIGHTS_CONNECTION_STRING
   await expect(measureDatabaseTransaction(async () => 42)).resolves.toBe(42)
   expect(trace.getTracer).not.toHaveBeenCalled()
+})
+
+test('session timing uses a fixed operation without identity/query attributes',async()=>{
+  expect(await measureSessionVerification(async()=>42)).toBe(42)
+  expect(startActiveSpan).toHaveBeenCalledWith('mycaresight.neon.session_read',expect.objectContaining({attributes:{'mycaresight.component':'neon','mycaresight.operation':'session_read'}}),expect.any(Function))
+})
+
+test('broken tracing does not fail or replay a healthy session read',async()=>{
+  const read=jest.fn(async()=>42)
+  startActiveSpan.mockImplementationOnce(async(_name,_options,callback)=>{await callback({setStatus,end});throw Error('synthetic telemetry failure')})
+  expect(await measureSessionVerification(read)).toBe(42)
+  expect(read).toHaveBeenCalledTimes(1)
+})
+
+test('broken tracing preserves the original database error and never reruns its query',async()=>{
+  const error=Object.assign(new Error('private database error'),{code:'ECONNRESET'}),read=jest.fn().mockRejectedValue(error)
+  startActiveSpan.mockImplementationOnce(async()=>{throw Error('synthetic telemetry failure')})
+  await expect(measureSessionVerification(read)).rejects.toBe(error)
+  expect(read).toHaveBeenCalledTimes(1)
 })

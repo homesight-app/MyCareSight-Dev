@@ -7,6 +7,7 @@ import { hashPassword, verifyPassword } from '@/lib/auth/password'
 import { reportSessionRejection, type SessionRejectionReason } from '@/lib/auth/session-diagnostics'
 import { SESSION_IDLE_SECONDS, SESSION_MAX_AGE_SECONDS } from '@/lib/auth/session-policy'
 import { withLoginConnectionRetry } from '@/lib/auth/login-connection'
+import { withSessionConnectionRetry } from '@/lib/auth/session-connection'
 
 const LOGIN_WINDOW_MINUTES = 15
 const LOGIN_ACCOUNT_LIMIT = 5
@@ -207,7 +208,7 @@ export async function authenticateCredentials(input: {
 
 export async function readOpaqueSession(sessionToken: string): Promise<OpaqueSessionIdentity | null> {
   if (!sessionToken) return null
-  const [row] = await sql<{
+  const [row] = await withSessionConnectionRetry(() => sql<{
     user_id: string
     email: string
     role: UserRole
@@ -245,7 +246,7 @@ export async function readOpaqueSession(sessionToken: string): Promise<OpaqueSes
       AND session.last_seen_at > now() - (${SESSION_IDLE_SECONDS} * interval '1 second')
       AND profile.is_active = true
     LIMIT 1
-  `
+  `)
   if (!row?.membership_active) {
     // Keep the authoritative validity query unchanged. A diagnostic-only read
     // classifies rejected cookies without returning private session contents.

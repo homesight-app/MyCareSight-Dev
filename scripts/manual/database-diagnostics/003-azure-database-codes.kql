@@ -1,0 +1,21 @@
+// After this diagnostic code is deployed, classify its JSON logs without returning raw values.
+// A single event may contain multiple codes: counts are per-code events, not users/incidents.
+AppServiceConsoleLogs
+| where TimeGenerated > ago(24h)
+| where tolower(_ResourceId) endswith "/sites/mycaresight-prod-web"
+| where ResultDescription contains "[database] "
+| extend diagnostic=parse_json(substring(ResultDescription,indexof(ResultDescription,"[database] ")+11))
+| extend stage=tostring(diagnostic.stage), outcome=tostring(diagnostic.outcome)
+| where stage in ("session-validity-read","current-identity-read","session-context")
+| where outcome in ("retrying","failed","recovered")
+| extend codes=iff(array_length(diagnostic.codes)>0,diagnostic.codes,dynamic(["UNCLASSIFIED"]))
+| mv-expand code=codes to typeof(string)
+| where code in ("ECONNRESET","ECONNREFUSED","ETIMEDOUT","EPIPE","ENETUNREACH","EHOSTUNREACH",
+    "CONNECTION_CLOSED","CONNECTION_ENDED","CONNECT_TIMEOUT","EAI_AGAIN","ENOTFOUND",
+    "SELF_SIGNED_CERT_IN_CHAIN","DEPTH_ZERO_SELF_SIGNED_CERT","CERT_HAS_EXPIRED",
+    "UNABLE_TO_VERIFY_LEAF_SIGNATURE","ERR_TLS_CERT_ALTNAME_INVALID",
+    "08000","08001","08003","08004","08006","08007","08P01","53300","53200","53400",
+    "57P01","57P02","57P03","57014","55P03","40P01","40001","28000","28P01","42501","42P01","42703","UNCLASSIFIED")
+| summarize events=count(), maxAttemptMs=max(todouble(diagnostic.elapsedMs)),
+    maxOperationMs=max(todouble(diagnostic.totalMs)) by bin(TimeGenerated,5m),stage,outcome,code
+| order by TimeGenerated asc

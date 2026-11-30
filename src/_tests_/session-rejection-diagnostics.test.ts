@@ -13,17 +13,27 @@ let revokeBeforeActivity = false
 let initialReadFailures = 0
 let failSessionInsert = false
 let loginRateReads = 0
+let sessionReadFailures = 0
+let beforeSessionRetry: (() => Promise<unknown>) | null = null
+let sessionValidityReads = 0
+let activityWrites = 0
 let warning: jest.SpyInstance
 const priorSecret = process.env.AUTH_SECRET
 jest.mock('@/db', () => ({ __esModule: true, default: Object.assign((parts: TemplateStringsArray, ...values: unknown[]) => {
   const query = parts.reduce((text, part, index) => text + part + (index < values.length ? '$' + (index + 1) : ''), '')
+  if (query.includes('UPDATE auth_sessions SET last_seen_at')) activityWrites++
+  if (query.includes('FROM auth_sessions session')) {
+    sessionValidityReads++
+    if (sessionReadFailures-- > 0) return Promise.reject(Object.assign(new Error('private connection details'), { code: 'ECONNRESET' }))
+    if (beforeSessionRetry) { const change=beforeSessionRetry;beforeSessionRetry=null;return change().then(()=>db.query(query,values)).then(result=>result.rows) }
+  }
   if (query.includes('FROM auth_rate_limit_events')) {
     loginRateReads++
     if (initialReadFailures-- > 0) return Promise.reject(new AggregateError([Object.assign(new Error('private connect failure'), { code: 'ETIMEDOUT' })]))
   }
   if (failSessionInsert && query.includes('INSERT INTO auth_sessions')) return Promise.reject(Object.assign(new Error('private write failure'), { code: 'ECONNRESET' }))
   if ((failDiagnostic && query.includes('FROM (SELECT 1) anchor')) || (failTelemetry && query.includes('UPDATE auth_sessions'))) {
-    return Promise.reject(new Error('synthetic-private-provider-error'))
+    return Promise.reject(Object.assign(new Error('synthetic-private-provider-error'),{code:'ECONNRESET'}))
   }
   if (revokeBeforeActivity && query.includes('UPDATE auth_sessions SET last_seen_at')) {
     return db.exec('UPDATE auth_sessions SET revoked_at=now()').then(() => db.query(query, values)).then(result => result.rows)
@@ -51,6 +61,7 @@ beforeEach(async () => {
   failDiagnostic = false; failTelemetry = false
   revokeBeforeActivity = false
   initialReadFailures = 0; failSessionInsert = false; loginRateReads = 0
+  sessionReadFailures=0;beforeSessionRetry=null;sessionValidityReads=0;activityWrites=0
   warning = jest.spyOn(console, 'warn').mockImplementation(() => {})
   await db.exec('TRUNCATE auth_sessions, user_profiles, user_agency_roles, auth_rate_limit_events, audit_log')
   await db.query(`INSERT INTO user_profiles(id,email,role,agency_id,full_name,is_active) VALUES($1,'synthetic@example.test','admin',NULL,'Synthetic',true)`, [userId])
@@ -65,6 +76,28 @@ afterAll(async () => {
 test('valid sessions still authenticate without rejection logs', async () => {
   expect(await readOpaqueSession(token)).toMatchObject({ userId, sessionToken: token })
   expect(warning).not.toHaveBeenCalled()
+})
+
+test('a transient validity-read failure retries a fresh query once without changing the session',async()=>{
+  sessionReadFailures=1
+  const before=await db.query('SELECT * FROM auth_sessions')
+  expect(await readOpaqueSession(token)).toMatchObject({userId})
+  expect(sessionValidityReads).toBe(2)
+  expect(await db.query('SELECT * FROM auth_sessions')).toEqual(before)
+  expect(warning.mock.calls).toEqual([['[auth] Retrying session verification',{stage:'opaque-session',reason:'connection'}]])
+})
+
+test('revocation between transport failure and retry is checked rather than using a cached identity',async()=>{
+  sessionReadFailures=1
+  beforeSessionRetry=()=>db.exec('UPDATE auth_sessions SET revoked_at=now()')
+  expect(await readOpaqueSession(token)).toBeNull()
+  expect(sessionValidityReads).toBe(2)
+})
+
+test('persistent validity-read failure stops after two queries',async()=>{
+  sessionReadFailures=3
+  await expect(readOpaqueSession(token)).rejects.toMatchObject({code:'ECONNRESET'})
+  expect(sessionValidityReads).toBe(2)
 })
 
 test.each([
@@ -130,6 +163,7 @@ test.each([
 test('activity write failure propagates rather than claiming a renewal', async () => {
   failTelemetry = true
   await expect(recordOpaqueSessionActivity(token)).rejects.toThrow('synthetic-private-provider-error')
+  expect(activityWrites).toBe(1)
 })
 
 test('new credentials sessions have an eight-hour fixed cap and a twenty-minute effective idle deadline', async () => {

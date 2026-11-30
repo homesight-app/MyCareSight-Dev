@@ -3,6 +3,9 @@ import { headers } from 'next/headers'
 import { auth, signIn as nextAuthSignIn, signOut as nextAuthSignOut } from '@/auth'
 import { sendPasswordResetEmail } from '@/lib/email'
 import { getAuthOrigin } from '@/lib/auth/url'
+import { withSessionVerificationAvailability } from '@/lib/auth/session-availability'
+import { isLoginConnectionFailure } from '@/lib/auth/login-connection'
+import { reportDatabaseDiagnostic } from '@/lib/observability/database-diagnostics'
 import {
   consumePasswordResetToken,
   createPasswordReset,
@@ -30,10 +33,12 @@ async function clientIpAddress(): Promise<string | null> {
 }
 
 export const getSession = cache(async () => {
+  let identityStarted: number | undefined
   try {
-    const session = await auth()
+    const session = await withSessionVerificationAvailability(() => auth())
     if (!session?.user?.id) return null
 
+    identityStarted=performance.now()
     const profile = await readCurrentIdentity(session.user.id)
     if (!profile) return null
     return {
@@ -53,7 +58,10 @@ export const getSession = cache(async () => {
     }
   } catch (error) {
     if (isDynamicServerUsageError(error)) throw error
-    reportSessionVerificationFailure('current-identity')
+    if (error instanceof SessionVerificationUnavailableError) throw error
+    reportDatabaseDiagnostic(identityStarted===undefined?'session-context':'current-identity-read','failed',error,
+      identityStarted===undefined?{}:{attempt:1,elapsedMs:performance.now()-identityStarted})
+    reportSessionVerificationFailure('current-identity', isLoginConnectionFailure(error) ? 'connection' : 'datastore')
     throw new SessionVerificationUnavailableError()
   }
 })
@@ -102,7 +110,7 @@ export async function updatePassword(newPassword: string, token?: string) {
     const updated = await consumePasswordResetToken(token, newPassword)
     return { error: updated ? null : 'Invalid or expired reset link.' }
   }
-  const session = await auth()
+  const session = await withSessionVerificationAvailability(() => auth())
   if (!session?.user?.id) return { error: 'Not authenticated.' }
   await updateUserPassword(session.user.id, newPassword)
   return { error: null }

@@ -1,0 +1,23 @@
+// Paste this entire query into the existing approved Log Analytics workspace.
+// Change only the resource suffix for another app/slot. No messages, URLs or identities are returned.
+// Works with existing auth logs; the new diagnostic-code deployment is not required.
+let source = materialize(
+    AppServiceConsoleLogs
+    | where TimeGenerated > ago(24h)
+    | where tolower(_ResourceId) endswith "/sites/mycaresight-prod-web"
+    | project TimeGenerated,
+        isFailure=ResultDescription contains "Session datastore verification failed",
+        isRetry=ResultDescription contains "Retrying session verification",
+        isJwtError=ResultDescription contains "JWTSessionError"
+);
+let coverage = source
+    | summarize availableLogRows=count(), earliestUtc=min(TimeGenerated), latestUtc=max(TimeGenerated)
+    | extend ResultType="coverage";
+let failures = source
+    | summarize verificationFailures=countif(isFailure), connectionRetries=countif(isRetry),
+        genericJwtErrors=countif(isJwtError) by bin(TimeGenerated,5m)
+    | where verificationFailures>0 or connectionRetries>0 or genericJwtErrors>0
+    | extend ResultType="events";
+union coverage,failures
+| project ResultType,TimeGenerated,availableLogRows,earliestUtc,latestUtc,verificationFailures,connectionRetries,genericJwtErrors
+| order by ResultType asc,TimeGenerated asc

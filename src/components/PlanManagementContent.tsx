@@ -6,7 +6,7 @@ import { useForm } from 'react-hook-form'
 import { useRouter } from 'next/navigation'
 import { Layers, Pencil, Plus, Trash2, X } from 'lucide-react'
 import { toast } from 'sonner'
-import { AGENCY_CAPABILITIES, getCapability, type CapabilityKey } from '@/lib/constants/feature-keys'
+import { AGENCY_CAPABILITIES, capabilityPrerequisites, getCapability, hasCapabilityPrerequisites, type CapabilityKey } from '@/lib/constants/feature-keys'
 import { featurePlanInputSchema, type FeaturePlanInput } from '@/lib/schemas/feature-plans'
 import { createPlan, deletePlan, updatePlan } from '@/app/actions/feature-plans'
 import type { FeaturePlanRow } from '@/lib/supabase/query/feature-plans'
@@ -34,11 +34,12 @@ function CapabilityChecklist({
           <input
             type="checkbox"
             checked={selectedSet.has(capability.key)}
+            disabled={selectedSet.has(capability.key) && selected.some(key => capabilityPrerequisites(key).includes(capability.key))}
             onChange={() => {
               onChange(
                 selectedSet.has(capability.key)
                   ? selected.filter(key => key !== capability.key)
-                  : [...selected, capability.key]
+                  : [...new Set([...selected, capability.key, ...capabilityPrerequisites(capability.key)])]
               )
             }}
             className="mt-0.5 rounded border-gray-300 text-slate-800 focus:ring-slate-600"
@@ -49,6 +50,7 @@ function CapabilityChecklist({
             <span className="mt-1 block text-xs text-slate-600">
               Includes: {capability.includes.join(', ')}
             </span>
+            {capability.key === 'client_management' && selectedSet.has('care_operations') && <span className="block text-xs text-slate-600">Required by Care Operations.</span>}
           </span>
         </label>
       ))}
@@ -153,6 +155,7 @@ function PlanModal({
               onChange={next => setValue('capabilityKeys', next, { shouldDirty: true, shouldValidate: true })}
             />
             {errors.capabilityKeys && <p className="mt-1 text-xs text-red-600">{errors.capabilityKeys.message}</p>}
+            {selected.some(key => !hasCapabilityPrerequisites(selected, key)) && <p role="alert" className="mt-1 text-xs text-red-600">This existing plan needs Client Management selected or Care Operations removed before saving.</p>}
           </div>
 
           <div className="flex justify-end gap-3 pt-2">
@@ -226,6 +229,7 @@ export default function PlanManagementContent({ plans: initialPlans }: Props) {
             <tbody className="divide-y divide-gray-50">
               {plans.map(plan => {
                 const labels = plan.plan_capabilities.map(item => getCapability(item.capability_key)?.label ?? item.capability_key)
+                const invalidDependencies = plan.plan_capabilities.some(item => !hasCapabilityPrerequisites(plan.plan_capabilities.map(row => row.capability_key), item.capability_key))
                 return (
                   <tr key={plan.id} className="hover:bg-gray-50/50">
                     <td className="w-10 px-2 py-3">
@@ -239,6 +243,7 @@ export default function PlanManagementContent({ plans: initialPlans }: Props) {
                     </td>
                     <td className="px-4 py-3">
                       <div className="font-medium text-slate-900">{plan.name}</div>
+                      {invalidDependencies && <p className="text-xs text-red-600">Missing Client Management required by Care Operations.</p>}
                       {plan.description && <div className="mt-0.5 text-xs text-slate-500">{plan.description}</div>}
                     </td>
                     <td className="px-4 py-3">

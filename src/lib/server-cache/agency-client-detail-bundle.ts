@@ -1,6 +1,9 @@
+import 'server-only'
 import * as q from '@/lib/supabase/query'
 import { getCachedNonSkilledTasks } from '@/lib/server-cache/reference-lists'
 import { getConvertedLeadDocumentsForPatient } from '@/lib/repositories/lead-documents'
+import { getAgencyAllowedCapabilities } from '@/lib/feature-access'
+import { isCareOperationsClientTab } from '@/lib/constants/feature-keys'
 
 export type AgencyClientDetailTab =
   | 'overview'
@@ -11,12 +14,13 @@ export type AgencyClientDetailTab =
   | 'incidents'
   | 'notes'
   | 'schedule'
+  | 'contracts'
   | 'adls'
   | 'skilled-tasks'
 
 const VALID_TABS = new Set<AgencyClientDetailTab>([
   'overview', 'medical', 'representatives', 'documents', 'caregiver-requirements',
-  'incidents', 'notes', 'schedule', 'adls', 'skilled-tasks',
+  'incidents', 'notes', 'contracts', 'schedule', 'adls', 'skilled-tasks',
 ])
 
 export function normalizeAgencyClientDetailTab(value: string | null | undefined): AgencyClientDetailTab {
@@ -40,6 +44,8 @@ async function loadAgencyClientDetailBundleUncached(
   const profile = await dataOrThrow(q.getAgencyIdFromProfile(viewerUserId), null)
   const agencyId = profile?.agency_id ?? null
   if (!agencyId) return null
+  const allowed = await getAgencyAllowedCapabilities(agencyId)
+  if (!allowed.includes('client_management') || (isCareOperationsClientTab(requestedTab) && !allowed.includes('care_operations'))) return null
 
   const client = await dataOrThrow(q.getPatientByIdAndAgencyId(patientId, agencyId), null)
   if (!client) return null
@@ -78,8 +84,8 @@ async function loadAgencyClientDetailBundleUncached(
     requestedTab === 'schedule'
       ? dataOrThrow(q.getStaffMembersByAgencyId(agencyId, { status: 'active' }), [])
       : Promise.resolve([]),
-    dataOrThrow(q.getPatientContractedHoursByPatientId(patientId), []),
-    dataOrThrow(q.getPatientServiceContractsByPatientId(patientId), []),
+    requestedTab === 'schedule' ? dataOrThrow(q.getPatientContractedHoursByPatientId(patientId), []) : Promise.resolve([]),
+    requestedTab === 'schedule' ? dataOrThrow(q.getPatientServiceContractsByPatientId(patientId), []) : Promise.resolve([]),
     needsSkilled ? dataOrThrow(q.getPatientSkilledCarePlanTasks(patientId), []) : Promise.resolve([]),
     needsSkilled ? dataOrThrow(q.getPatientSkilledDaySchedulesByPatientId(patientId), []) : Promise.resolve([]),
     needsAdls

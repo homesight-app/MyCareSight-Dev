@@ -70,8 +70,8 @@ beforeEach(async () => {
       action text,performed_by_user_id uuid,details jsonb);
     INSERT INTO feature_plans VALUES('${id(50)}');
     INSERT INTO agencies VALUES('${AGENCY}','${id(50)}');
-    INSERT INTO capability_catalog VALUES('care_operations',true);
-    INSERT INTO plan_capabilities VALUES('${id(50)}','care_operations');
+    INSERT INTO capability_catalog VALUES('care_operations',true),('client_management',true);
+    INSERT INTO plan_capabilities VALUES('${id(50)}','care_operations'),('${id(50)}','client_management');
   `)
   await db.query("INSERT INTO user_profiles VALUES($1,'company_owner',$2,true)",[USER,AGENCY])
   await db.query("INSERT INTO user_agency_roles VALUES($1,$2,'company_owner','active')",[USER,AGENCY])

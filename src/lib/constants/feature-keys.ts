@@ -11,6 +11,9 @@ export const AGENCY_CAPABILITIES = [
     description: 'Run the complete visit workflow as one entitlement.',
     includes: [
       'Client scheduling',
+      'Service Contracts',
+      'Non-Skilled Tasks',
+      'Skilled Tasks',
       'Create and manage shifts',
       'Match, advertise, and assign caregivers',
       'Caregiver visit execution',
@@ -45,6 +48,28 @@ export const AGENCY_CAPABILITIES = [
 
 export type AgencyCapability = typeof AGENCY_CAPABILITIES[number]
 export type CapabilityKey = AgencyCapability['key']
+
+export const CAPABILITY_PREREQUISITES: Partial<Record<CapabilityKey, readonly CapabilityKey[]>> = {
+  care_operations: ['client_management'],
+}
+
+export function capabilityPrerequisites(key: CapabilityKey): readonly CapabilityKey[] {
+  return CAPABILITY_PREREQUISITES[key] ?? []
+}
+
+export function hasCapabilityPrerequisites(keys: readonly string[], key: CapabilityKey): boolean {
+  return capabilityPrerequisites(key).every(required => keys.includes(required))
+}
+
+/** Reject invalid legacy combinations at runtime; never grant a missing paid capability. */
+export function effectiveCapabilities(keys: readonly CapabilityKey[]): CapabilityKey[] {
+  return keys.filter(key => hasCapabilityPrerequisites(keys, key))
+}
+
+export const CARE_OPERATIONS_CLIENT_TABS = ['contracts', 'schedule', 'adls', 'skilled-tasks'] as const
+export function isCareOperationsClientTab(tab: string): boolean {
+  return (CARE_OPERATIONS_CLIENT_TABS as readonly string[]).includes(tab)
+}
 
 export const AGENCY_CAPABILITY_KEYS = AGENCY_CAPABILITIES.map(
   capability => capability.key

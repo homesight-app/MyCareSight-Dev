@@ -105,7 +105,7 @@ export async function updatePassword(newPassword: string, token?: string) {
     const updated = await consumePasswordResetToken(token, newPassword)
     return { error: updated ? null : 'Invalid or expired reset link.' }
   }
-  const session = await auth()
+  const session = await withSessionVerificationAvailability(() => auth())
   if (!session?.user?.id) return { error: 'Not authenticated.' }
   await updateUserPassword(session.user.id, newPassword)
   return { error: null }

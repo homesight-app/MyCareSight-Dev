@@ -195,9 +195,11 @@ describe('session verification diagnostics', () => {
     try {
       reportSessionVerificationFailure('opaque-session')
       reportSessionVerificationFailure('current-identity')
+      reportSessionVerificationFailure('opaque-session', 'connection')
       expect(errorSpy.mock.calls).toEqual([
-        ['[auth] Session datastore verification failed (opaque-session)'],
-        ['[auth] Session datastore verification failed (current-identity)'],
+        ['[auth] Session datastore verification failed', { stage: 'opaque-session', reason: 'datastore' }],
+        ['[auth] Session datastore verification failed', { stage: 'current-identity', reason: 'datastore' }],
+        ['[auth] Session datastore verification failed', { stage: 'opaque-session', reason: 'connection' }],
       ])
       expect(new SessionVerificationUnavailableError()).toMatchObject({
         name: 'SessionVerificationUnavailableError',

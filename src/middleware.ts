@@ -1,4 +1,15 @@
-export { auth as middleware } from '@/auth'
+import type { NextRequest, NextFetchEvent } from 'next/server'
+import { auth } from '@/auth'
+import { withSessionVerificationAvailability, sessionUnavailableResponse } from '@/lib/auth/session-availability'
+import { SessionVerificationUnavailableError } from '@/lib/auth/session-diagnostics'
+
+export async function middleware(request: NextRequest, event: NextFetchEvent) {
+  try { return await withSessionVerificationAvailability(() => auth(request, event)) }
+  catch (error) {
+    if (error instanceof SessionVerificationUnavailableError) return sessionUnavailableResponse()
+    throw error
+  }
+}
 
 export const runtime = 'nodejs'
 

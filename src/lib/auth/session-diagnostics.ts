@@ -12,8 +12,8 @@ export function reportSessionRejection(reason: SessionRejectionReason): void {
  * Emit only a stable operational category. Never pass the original error,
  * session token, identity, route, database URL, or request metadata here.
  */
-export function reportSessionVerificationFailure(stage: SessionVerificationStage): void {
-  console.error(`[auth] Session datastore verification failed (${stage})`)
+export function reportSessionVerificationFailure(stage: SessionVerificationStage, reason: 'connection' | 'datastore' = 'datastore'): void {
+  console.error('[auth] Session datastore verification failed', { stage, reason })
 }
 
 export class SessionVerificationUnavailableError extends Error {

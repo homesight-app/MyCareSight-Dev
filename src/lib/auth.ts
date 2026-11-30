@@ -3,6 +3,8 @@ import { headers } from 'next/headers'
 import { auth, signIn as nextAuthSignIn, signOut as nextAuthSignOut } from '@/auth'
 import { sendPasswordResetEmail } from '@/lib/email'
 import { getAuthOrigin } from '@/lib/auth/url'
+import { withSessionVerificationAvailability } from '@/lib/auth/session-availability'
+import { isLoginConnectionFailure } from '@/lib/auth/login-connection'
 import {
   consumePasswordResetToken,
   createPasswordReset,
@@ -31,7 +33,7 @@ async function clientIpAddress(): Promise<string | null> {
 
 export const getSession = cache(async () => {
   try {
-    const session = await auth()
+    const session = await withSessionVerificationAvailability(() => auth())
     if (!session?.user?.id) return null
 
     const profile = await readCurrentIdentity(session.user.id)
@@ -53,7 +55,8 @@ export const getSession = cache(async () => {
     }
   } catch (error) {
     if (isDynamicServerUsageError(error)) throw error
-    reportSessionVerificationFailure('current-identity')
+    if (error instanceof SessionVerificationUnavailableError) throw error
+    reportSessionVerificationFailure('current-identity', isLoginConnectionFailure(error) ? 'connection' : 'datastore')
     throw new SessionVerificationUnavailableError()
   }
 })

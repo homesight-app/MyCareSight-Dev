@@ -10,6 +10,7 @@ import type { UserRole } from '@/types/auth'
 import { SESSION_MAX_AGE_SECONDS } from '@/lib/auth/session-policy'
 import { LOGIN_UNAVAILABLE_CODE } from '@/lib/auth/login-errors'
 import { isLoginConnectionFailure } from '@/lib/auth/login-connection'
+import { markSessionVerificationUnavailable } from '@/lib/auth/session-availability'
 import {
   reportSessionVerificationFailure,
   SessionVerificationUnavailableError,
@@ -66,8 +67,9 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
       let identity: Awaited<ReturnType<typeof readOpaqueSession>>
       try {
         identity = await readOpaqueSession(token)
-      } catch {
-        reportSessionVerificationFailure('opaque-session')
+      } catch (error) {
+        markSessionVerificationUnavailable()
+        reportSessionVerificationFailure('opaque-session', isLoginConnectionFailure(error) ? 'connection' : 'datastore')
         throw new SessionVerificationUnavailableError()
       }
       if (!identity) return null

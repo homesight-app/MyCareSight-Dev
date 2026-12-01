@@ -1,3 +1,4 @@
+import { approvedProjection } from '@/lib/database-projection'
 import sql from '@/db'
 import type { PatientDocument } from './patients'
 import { normalizeDatabaseRow, normalizeDatabaseRows } from '@/lib/database-date-contract'
@@ -378,8 +379,8 @@ export async function getUserProfileRoleById(userId: string) {
 export async function getUserProfilesByIds(userIds: string[], select = 'id, full_name, role') {
   if (userIds.length === 0) return { data: [], error: null }
   try {
-    // select param is a trusted internal constant — not user input
-    const rows = await sql`SELECT ${sql.unsafe(select)} FROM user_profiles WHERE id IN ${sql(userIds)}`
+    const columns = approvedProjection(select, USER_PROFILE_COLS)
+    const rows = await sql`SELECT ${sql(columns)} FROM user_profiles WHERE id IN ${sql(userIds)}`
     return { data: normalizeDatabaseRows(rows, PERSON_TEMPORAL_CONTRACT) as unknown as any[], error: null }
   } catch (err) {
     return { data: null, error: { message: err instanceof Error ? err.message : String(err), code: '', details: '', hint: '', name: 'Error' } }
@@ -437,7 +438,8 @@ export async function getUserProfilesOrderedByCreatedAt() {
 /** Get user profiles by role, ordered by created_at desc. */
 export async function getUserProfilesByRole(role: string, select = '*') {
   try {
-    const rows = await sql`SELECT ${sql.unsafe(select)} FROM user_profiles WHERE role = ${role} ORDER BY created_at DESC`
+    const columns = approvedProjection(select, USER_PROFILE_COLS)
+    const rows = await sql`SELECT ${sql(columns)} FROM user_profiles WHERE role = ${role} ORDER BY created_at DESC`
     return { data: normalizeDatabaseRows(rows, PERSON_TEMPORAL_CONTRACT) as unknown as any[], error: null }
   } catch (err) {
     return { data: null, error: { message: err instanceof Error ? err.message : String(err), code: '', details: '', hint: '', name: 'Error' } }
@@ -448,7 +450,8 @@ export async function getUserProfilesByRole(role: string, select = '*') {
 export async function getStaffMembersByUserIds(userIds: string[], select = 'user_id, agency_id, company_owner_id') {
   if (userIds.length === 0) return { data: [], error: null }
   try {
-    const rows = await sql`SELECT ${sql.unsafe(select)} FROM caregiver_members WHERE user_id IN ${sql(userIds)}`
+    const columns = approvedProjection(select, 'id, user_id, agency_id, company_owner_id')
+    const rows = await sql`SELECT ${sql(columns)} FROM caregiver_members WHERE user_id IN ${sql(userIds)}`
     return { data: rows as unknown as any[], error: null }
   } catch (err) {
     return { data: null, error: { message: err instanceof Error ? err.message : String(err), code: '', details: '', hint: '', name: 'Error' } }
@@ -458,7 +461,8 @@ export async function getStaffMembersByUserIds(userIds: string[], select = 'user
 export async function getCareCoordinatorsByUserIds(userIds: string[], select = 'user_id, agency_id') {
   if (userIds.length === 0) return { data: [], error: null }
   try {
-    const rows = await sql`SELECT ${sql.unsafe(select)} FROM care_coordinators WHERE user_id IN ${sql(userIds)}`
+    const columns = approvedProjection(select, 'id, user_id, agency_id')
+    const rows = await sql`SELECT ${sql(columns)} FROM care_coordinators WHERE user_id IN ${sql(userIds)}`
     return { data: rows as unknown as any[], error: null }
   } catch (err) {
     return { data: null, error: { message: err instanceof Error ? err.message : String(err), code: '', details: '', hint: '', name: 'Error' } }

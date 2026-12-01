@@ -2,9 +2,16 @@
 
 import { revalidatePath } from 'next/cache'
 import { getSession } from '@/lib/auth'
+import { withUserContext } from '@/db'
+import { randomUUID } from 'node:crypto'
 import * as q from '@/lib/supabase/query'
 import { STORAGE_BUCKET } from '@/lib/storage'
 import { uploadFile, removeFiles } from '@/lib/storage/client'
+import { authorizeStorageUpload, auditStoredObjectAccess } from '@/lib/storage/authorization'
+import { createStorageCleanupToken } from '@/lib/storage/cleanup-token'
+import { cleanupLicenseUpload, LicenseUploadCleanupError } from '@/lib/storage/license-upload-cleanup'
+import { licenseUploadCleanupBatchSchema } from '@/lib/schemas/license-document-upload'
+import { STORAGE_UPLOAD_FILE_EXTENSIONS, STORAGE_UPLOAD_MAX_BYTES } from '@/lib/storage/contracts'
 
 function revalidateLicensePages(agencyId: string | null) {
   if (agencyId) {
@@ -79,7 +86,12 @@ export async function uploadLicenseDocumentAction(
 export async function uploadLicenseDocumentsForCreationAction(
   agencyId: string,
   formData: FormData
-): Promise<{ error: string | null; data: { url: string; name: string; type: string | null }[] | null }> {
+): Promise<{
+  error: string | null
+  data:
+    | { url: string; name: string; type: string | null; cleanupToken: string }[]
+    | null
+}> {
   const session = await getSession()
   if (!session?.user) return { error: 'Not authenticated', data: null }
 
@@ -88,37 +100,108 @@ export async function uploadLicenseDocumentsForCreationAction(
   const types = formData.getAll('type') as string[]
 
   if (files.length === 0) return { error: null, data: [] }
-
-  const uploadedPaths: string[] = []
-  const result: { url: string; name: string; type: string | null }[] = []
-
-  for (let i = 0; i < files.length; i++) {
-    const file = files[i]
-    const fileExt = file.name.split('.').pop()
-    const filePath = `agency-${agencyId}/${Date.now()}-${Math.random().toString(36).slice(2)}.${fileExt}`
-
-    const { error: uploadErr } = await uploadFile(STORAGE_BUCKET.APPLICATION, filePath, file, {
-      upsert: false,
-      contentType: file.type || `application/${fileExt}`,
-    })
-    if (uploadErr) {
-      await removeFiles(STORAGE_BUCKET.APPLICATION, uploadedPaths)
-      return { error: uploadErr.message, data: null }
+  if (
+    files.length > 10 ||
+    files.some(
+      (file) =>
+        !(file instanceof File) ||
+        file.size < 1 ||
+        file.size > STORAGE_UPLOAD_MAX_BYTES ||
+        !Object.prototype.hasOwnProperty.call(
+          STORAGE_UPLOAD_FILE_EXTENSIONS,
+          file.type.toLowerCase()
+        )
+    )
+  ) {
+    return {
+      error: 'Select up to 10 supported files, each 10 MB or smaller.',
+      data: null,
     }
-    uploadedPaths.push(filePath)
-    result.push({
-      url: filePath,
-      name: names[i]?.trim() || file.name,
-      type: types[i] || null,
-    })
   }
 
-  return { error: null, data: result }
+  const uploadedPaths: string[] = []
+  const result: {
+    url: string
+    name: string
+    type: string | null
+    cleanupToken: string
+  }[] = []
+  try {
+    const authorized = await withUserContext(
+      session.user.id,
+      session.profile?.role ?? '',
+      session.profile?.agency_id ?? null,
+      () => authorizeStorageUpload('license-creation-document', agencyId)
+    )
+    if (!authorized)
+      return { error: 'Not authorized to upload for this agency.', data: null }
+
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i]
+      const fileExt = STORAGE_UPLOAD_FILE_EXTENSIONS[file.type.toLowerCase()]
+      const filePath = `${authorized.pathPrefix}${randomUUID()}.${fileExt}`
+      uploadedPaths.push(filePath)
+
+      const { error: uploadErr } = await uploadFile(
+        STORAGE_BUCKET.APPLICATION,
+        filePath,
+        file,
+        {
+          upsert: false,
+          contentType: file.type || `application/${fileExt}`,
+        }
+      )
+      if (uploadErr) {
+        throw new Error('Upload failed')
+      }
+      await withUserContext(
+        session.user.id,
+        session.profile?.role ?? '',
+        session.profile?.agency_id ?? null,
+        () => auditStoredObjectAccess(session.user.id, authorized, 'UPLOAD')
+      )
+      result.push({
+        url: filePath,
+        name: names[i]?.trim() || file.name,
+        type: types[i] || null,
+        cleanupToken: createStorageCleanupToken({
+          ...authorized,
+          actorId: session.user.id,
+          path: filePath,
+        }),
+      })
+    }
+
+    return { error: null, data: result }
+  } catch {
+    // Only this unreturned batch's server-generated keys can reach this compensation.
+    if (uploadedPaths.length)
+      await removeFiles(STORAGE_BUCKET.APPLICATION, uploadedPaths, {
+        strict: true,
+      })
+    return {
+      error: 'Unable to upload license documents. Please try again.',
+      data: null,
+    }
+  }
 }
 
 /** Remove files from the application-documents storage bucket (cleanup on creation failure). */
-export async function removeUploadedLicenseFilesAction(paths: string[]): Promise<void> {
-  if (paths.length === 0) return
-  const { error } = await removeFiles(STORAGE_BUCKET.APPLICATION, paths)
-  if (error) console.error('[license-documents/cleanup] Storage removal failed. paths=%j err=%s', paths, error.message)
+export async function removeUploadedLicenseFilesAction(
+  uploads: unknown
+): Promise<{ error: string | null }> {
+  try {
+    if (!(await getSession())) return { error: 'Not authenticated' }
+    const parsed = licenseUploadCleanupBatchSchema.safeParse(uploads)
+    if (!parsed.success) return { error: 'Invalid cleanup request' }
+    for (const upload of parsed.data) await cleanupLicenseUpload(upload)
+    return { error: null }
+  } catch (error) {
+    return {
+      error:
+        error instanceof LicenseUploadCleanupError
+          ? error.message
+          : 'File cleanup failed',
+    }
+  }
 }

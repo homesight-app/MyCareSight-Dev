@@ -186,7 +186,7 @@ export default function CreateLicenseModal({
 
       // ── Agency mode ────────────────────────────────────────────────────────
       if (agencyId) {
-        let uploadedDocs: { url: string; name: string; type: string | null }[] = []
+        let uploadedDocs: { url: string; name: string; type: string | null; cleanupToken: string }[] = []
 
         if (docsWithFiles.length > 0) {
           const fd = new FormData()
@@ -215,7 +215,7 @@ export default function CreateLicenseModal({
         if (lockedProgramId) {
           const { error: certErr, fieldErrors } = await createCertificationAndLink(agencyId, lockedProgramId, certPayload)
           if (certErr) {
-            await removeUploadedLicenseFilesAction(uploadedDocs.map(d => d.url))
+            await removeUploadedLicenseFilesAction(uploadedDocs.map(d => ({ path: d.url, cleanupToken: d.cleanupToken })))
             if (fieldErrors) {
               for (const [field, messages] of Object.entries(fieldErrors)) {
                 setError(field as keyof CreateLicenseFormData, { message: messages[0] })
@@ -227,7 +227,7 @@ export default function CreateLicenseModal({
         } else {
           const result = await createLicenseForAgency({ agencyId, ...certPayload })
           if (result.error) {
-            await removeUploadedLicenseFilesAction(uploadedDocs.map(d => d.url))
+            await removeUploadedLicenseFilesAction(uploadedDocs.map(d => ({ path: d.url, cleanupToken: d.cleanupToken })))
             if (result.fieldErrors) {
               for (const [field, messages] of Object.entries(result.fieldErrors)) {
                 setError(field as keyof CreateLicenseFormData, { message: messages[0] })

@@ -1,3 +1,4 @@
+import { approvedProjection } from '@/lib/database-projection'
 import sql from '@/db'
 import {
   normalizeAgencyTemporalRow,
@@ -459,8 +460,8 @@ export async function getAgencyAdminsFiltered(filters: AgencyAdminListFilters) {
 export async function getClientsByIds(adminIds: string[], select = 'id, company_name') {
   if (adminIds.length === 0) return { data: [], error: null }
   try {
-    // select is a trusted internal string — use sql.unsafe only for the column list
-    const rows = await sql`SELECT ${sql.unsafe(select)} FROM agency_admins WHERE id IN ${sql(adminIds)}`
+    const columns = approvedProjection(select, 'id, company_name, agency_id, user_id, company_owner_id')
+    const rows = await sql`SELECT ${sql(columns)} FROM agency_admins WHERE id IN ${sql(adminIds)}`
     return { data: rows as unknown as any[], error: null }
   } catch (err) {
     return { data: null, error: { message: err instanceof Error ? err.message : String(err), code: '', details: '', hint: '', name: 'Error' } }
@@ -473,7 +474,8 @@ export async function getClientsByCompanyOwnerIds(
 ) {
   if (companyOwnerIds.length === 0) return { data: [], error: null }
   try {
-    const rows = await sql`SELECT ${sql.unsafe(select)} FROM agency_admins WHERE user_id IN ${sql(companyOwnerIds)}`
+    const columns = approvedProjection(select, 'id, company_name, agency_id, user_id, company_owner_id')
+    const rows = await sql`SELECT ${sql(columns)} FROM agency_admins WHERE user_id IN ${sql(companyOwnerIds)}`
     return { data: rows as unknown as any[], error: null }
   } catch (err) {
     return { data: null, error: { message: err instanceof Error ? err.message : String(err), code: '', details: '', hint: '', name: 'Error' } }

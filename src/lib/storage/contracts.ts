@@ -17,6 +17,7 @@ export type UploadPurpose =
   | 'patient-document'
   | 'caregiver-certification'
   | 'license-document'
+  | 'license-creation-document'
   | 'license-requirement-template'
   | 'patient-incident'
   | 'playbook-template'

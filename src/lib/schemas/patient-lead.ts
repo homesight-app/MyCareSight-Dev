@@ -30,3 +30,8 @@ export const leadConversionSchema = z.object({
 })
 
 export type LeadConversionFormData = z.infer<typeof leadConversionSchema>
+
+/** Direct conversion accepts identifiers/confirmation only; attributes come from the locked lead. */
+export const directLeadConversionSchema = z.object({
+  leadId: z.uuid(), confirmPossibleDuplicate: z.boolean().optional().default(false),
+}).strict()

@@ -15,7 +15,7 @@ import {
   getManageableLeadDocument,
   insertLeadDocument,
 } from '@/lib/repositories/lead-documents'
-import { leadConversionSchema, patientLeadDetailsSchema } from '@/lib/schemas/patient-lead'
+import { directLeadConversionSchema, leadConversionSchema, patientLeadDetailsSchema } from '@/lib/schemas/patient-lead'
 import { zodErrorToFieldErrors } from '@/lib/validation'
 import { leadCreateSchema, leadUpdateSchema } from '@/lib/schemas/lead'
 import { BranchError, saveRecordAttributesWithBranch } from '@/lib/repositories/agency-branches'
@@ -819,7 +819,21 @@ export async function updatePatientLeadDetailsAction(
   return { success: true }
 }
 
-export async function convertPatientLeadToClientAction(input: unknown): Promise<{
+export async function convertPatientLeadToClientAction(input: unknown) {
+  return convertPatientLead(input, false)
+}
+
+export async function convertStoredPatientLeadToClientAction(input: unknown): Promise<{
+  success: boolean; patient?: { id: string }; error?: string;
+  fieldErrors?: Record<string, string[]>; requiresDuplicateConfirmation?: boolean;
+}> {
+  const result = await convertPatientLead(input, true)
+  return result.success && result.patient
+    ? { success: true as const, patient: { id: String(result.patient.id) } }
+    : { ...result, patient: undefined }
+}
+
+async function convertPatientLead(input: unknown, fromLead: boolean): Promise<{
   success: boolean
   error?: string
   fieldErrors?: Record<string, string[]>
@@ -828,17 +842,23 @@ export async function convertPatientLeadToClientAction(input: unknown): Promise<
 }> {
   const { error: authErr, session } = await requireAgencyMember()
   if (authErr || !session) return { success: false, error: authErr ?? 'Forbidden' }
-  const parsed = leadConversionSchema.safeParse(input)
-  if (!parsed.success) return { success: false, fieldErrors: zodErrorToFieldErrors(parsed.error) }
+  const request = fromLead ? directLeadConversionSchema.safeParse(input) : leadConversionSchema.safeParse(input)
+  if (!request.success) return { success: false, error: 'Check the conversion request.', fieldErrors: zodErrorToFieldErrors(request.error) }
   const agencyId = session.profile?.agency_id ?? null
   if (!agencyId) return { success: false, error: 'No agency found for this user' }
 
   try {
     const outcome = await withUserContext(session.user.id, session.profile?.role ?? '', agencyId, async () => {
-      const [lead] = await sql<{ id: string; stage: string; converted_client_id: string | null }[]>`
-        SELECT id, stage, converted_client_id
+      const actor = await getCurrentLeadActorScope()
+      if (!actor || actor.agencyId !== agencyId || !['company_owner', 'care_coordinator'].includes(actor.role)) {
+        return { success: false, error: 'Lead not found or not authorized' }
+      }
+      await assertAgencyCapability(agencyId, 'client_management')
+      const [lead] = await sql<({ id: string; stage: string; converted_client_id: string | null } & Record<string, string | null>)[]>`
+        SELECT id, stage, converted_client_id, contact_first_name, contact_last_name, contact_email, contact_phone,
+          contact_address1, contact_address2, contact_city, contact_state, contact_zip
         FROM public.leads
-        WHERE id = ${parsed.data.leadId}::uuid AND agency_id = ${agencyId}::uuid AND lead_type = 'patient'
+        WHERE id = ${request.data.leadId}::uuid AND agency_id = ${agencyId}::uuid AND lead_type = 'patient'
         FOR UPDATE
         LIMIT 1
       `
@@ -858,6 +878,14 @@ export async function convertPatientLeadToClientAction(input: unknown): Promise<
       if (wonStage && lead.stage !== wonStage.key) {
         return { success: false, error: `Move the lead to ${AGENCY_LEAD_OUTCOME_LABELS.signed} before converting it to a client` }
       }
+      const parsed = leadConversionSchema.safeParse(fromLead ? {
+        leadId: request.data.leadId, confirmPossibleDuplicate: request.data.confirmPossibleDuplicate,
+        firstName: lead.contact_first_name ?? '', lastName: lead.contact_last_name ?? '',
+        email: lead.contact_email ?? '', phone: lead.contact_phone ?? '',
+        streetAddress: [lead.contact_address1, lead.contact_address2].filter(Boolean).join(', '),
+        city: lead.contact_city ?? '', state: lead.contact_state ?? '', zipCode: lead.contact_zip ?? '',
+      } : request.data)
+      if (!parsed.success) return { success: false, error: 'Update the lead contact details before converting.', fieldErrors: zodErrorToFieldErrors(parsed.error) }
       const email = parsed.data.email?.trim() || null
       const phone = parsed.data.phone?.trim() || null
       const [duplicate] = await sql<{ id: string }[]>`
@@ -929,11 +957,13 @@ export async function convertPatientLeadToClientAction(input: unknown): Promise<
       return { success: true, patient: { ...patient, patients_representatives: representatives } }
     })
     if (!outcome.success) return outcome
-    revalidateLeadDetail(parsed.data.leadId)
-    revalidateLeadPaths()
-    revalidatePath('/pages/agency/clients')
+    try {
+      revalidateLeadDetail(request.data.leadId)
+      revalidateLeadPaths()
+      revalidatePath('/pages/agency/clients')
+    } catch { /* A committed conversion must still return its client destination. */ }
     return outcome
   } catch {
-    return { success: false, error: 'Unable to convert this lead. No client was created.' }
+    return { success: false, error: 'Unable to confirm conversion. Refresh the lead before retrying.' }
   }
 }

@@ -13,7 +13,7 @@ jest.mock('@/components/FeatureLockedPage', () => () => null)
 jest.mock('@/lib/supabase/query', () => ({ getPatientAddresses: jest.fn(async () => ({ data: [], error: null })) }))
 const load = (tab = 'overview') => ClientDetailPage({ params: Promise.resolve({ id: 'synthetic-patient' }), searchParams: Promise.resolve({ tab }) })
 beforeEach(() => { jest.clearAllMocks(); jest.mocked(getAgencyAllowedCapabilities).mockResolvedValue(['client_management']) })
-test.each(['contracts','schedule','adls','skilled-tasks'])('direct %s links are blocked before any patient or task payload loads', async tab => {
+test.each(['schedule','adls','skilled-tasks'])('direct %s links are blocked before any patient or task payload loads', async tab => {
   await expect(load(tab)).rejects.toThrow('REDIRECT:/pages/agency/clients/synthetic-patient')
   expect(getCachedAgencyClientDetailBundle).not.toHaveBeenCalled()
   expect(q.getPatientAddresses).not.toHaveBeenCalled()
@@ -21,6 +21,20 @@ test.each(['contracts','schedule','adls','skilled-tasks'])('direct %s links are 
 test('a missing Client Management entitlement blocks the record itself before payload loading', async () => {
   jest.mocked(getAgencyAllowedCapabilities).mockResolvedValue([])
   const result = await load()
+  expect(result.props.capabilityKey).toBe('client_management')
+  expect(getCachedAgencyClientDetailBundle).not.toHaveBeenCalled()
+})
+
+test('Client Management alone permits a direct Service Contracts link', async () => {
+  jest.mocked(getCachedAgencyClientDetailBundle).mockResolvedValue({client:{id:'synthetic-patient'}} as Awaited<ReturnType<typeof getCachedAgencyClientDetailBundle>>)
+  await load('contracts')
+  expect(getCachedAgencyClientDetailBundle).toHaveBeenCalledWith('synthetic-patient','synthetic-user','contracts')
+  expect(q.getPatientAddresses).not.toHaveBeenCalled()
+})
+
+test('a contracts link still requires Client Management',async()=>{
+  jest.mocked(getAgencyAllowedCapabilities).mockResolvedValue([])
+  const result=await load('contracts')
   expect(result.props.capabilityKey).toBe('client_management')
   expect(getCachedAgencyClientDetailBundle).not.toHaveBeenCalled()
 })

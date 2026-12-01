@@ -3,7 +3,7 @@ export const AGENCY_CAPABILITIES = [
     key: 'client_management',
     label: 'Client Management',
     description: 'Manage leads, clients, and client records.',
-    includes: ['Leads', 'Clients'],
+    includes: ['Leads', 'Clients', 'Service Contracts'],
   },
   {
     key: 'care_operations',
@@ -11,7 +11,6 @@ export const AGENCY_CAPABILITIES = [
     description: 'Run the complete visit workflow as one entitlement.',
     includes: [
       'Client scheduling',
-      'Service Contracts',
       'Non-Skilled Tasks',
       'Skilled Tasks',
       'Create and manage shifts',
@@ -66,7 +65,7 @@ export function effectiveCapabilities(keys: readonly CapabilityKey[]): Capabilit
   return keys.filter(key => hasCapabilityPrerequisites(keys, key))
 }
 
-export const CARE_OPERATIONS_CLIENT_TABS = ['contracts', 'schedule', 'adls', 'skilled-tasks'] as const
+export const CARE_OPERATIONS_CLIENT_TABS = ['schedule', 'adls', 'skilled-tasks'] as const
 export function isCareOperationsClientTab(tab: string): boolean {
   return (CARE_OPERATIONS_CLIENT_TABS as readonly string[]).includes(tab)
 }

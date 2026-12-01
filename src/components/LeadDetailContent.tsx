@@ -9,13 +9,13 @@ import Badge, { type BadgeColor } from '@/components/ui/Badge'
 import AddLeadModal from './AddLeadModal'
 import { recordBranchLabel } from '@/lib/agency-branches'
 import EditPatientLeadDetailsModal from './EditPatientLeadDetailsModal'
-import AddNewClientModal from './AddNewClientModal'
 import LeadSignedModal from './LeadSignedModal'
 import LeadCollectRetainerModal from './LeadCollectRetainerModal'
 import ConvertToAgencyPromptModal from './ConvertToAgencyPromptModal'
 import { type LeadContext, LEAD_STAGES, NOTE_TYPES, type AgencyLeadStage } from '@/lib/constants/lead-configs'
 import type { PatientLeadDetails } from '@/lib/supabase/query/leads'
 import {
+  convertStoredPatientLeadToClientAction,
   updateLead,
   updateLeadStage,
   addLeadNote,
@@ -189,7 +189,23 @@ export default function LeadDetailContent({ lead, notes, tasks, documents, conte
 
   // Patient details modal state
   const [editPatientDetailsOpen, setEditPatientDetailsOpen] = useState(false)
-  const [convertClientOpen, setConvertClientOpen] = useState(false)
+  const [duplicateClientWarning, setDuplicateClientWarning] = useState(false)
+  async function convertToClient(confirmPossibleDuplicate = false) {
+    if (converting) return
+    let navigating = false
+    setConverting(true); setConvertError(null)
+    try {
+      const result = await convertStoredPatientLeadToClientAction({ leadId: lead.id, confirmPossibleDuplicate })
+      if (!result.success || !result.patient?.id) {
+        setDuplicateClientWarning(!!result.requiresDuplicateConfirmation)
+        setConvertError(result.error ?? 'Unable to convert this lead. Refresh before retrying.')
+        return
+      }
+      router.push(`/pages/agency/clients/${result.patient.id}`)
+      navigating = true
+    } catch { setConvertError('Unable to confirm conversion. Refresh the lead before retrying.') }
+    finally { if (!navigating) setConverting(false) }
+  }
 
   // Signed / retainer modal state
   const [signedPromptOpen, setSignedPromptOpen]         = useState(false)
@@ -718,10 +734,11 @@ export default function LeadDetailContent({ lead, notes, tasks, documents, conte
                         return atWonStage ? (
                           <button
                             type="button"
-                            onClick={() => setConvertClientOpen(true)}
-                            className="block w-full px-3 py-2 text-sm font-medium text-center text-white bg-green-600 rounded-lg hover:bg-green-700 transition-colors"
+                            onClick={() => void convertToClient()}
+                            disabled={converting}
+                            className="block w-full px-3 py-2 text-sm font-medium text-center text-white bg-green-600 rounded-lg hover:bg-green-700 transition-colors disabled:opacity-50"
                           >
-                            {context.conversionLabel}
+                            {converting ? 'Converting...' : context.conversionLabel}
                           </button>
                         ) : (
                           <div className="rounded-lg border border-gray-200 bg-gray-50 px-3 py-3 text-xs text-gray-500">
@@ -729,10 +746,13 @@ export default function LeadDetailContent({ lead, notes, tasks, documents, conte
                           </div>
                         )
                       })()}
+                      {context.conversionAction === 'patient' && convertError && <p role="alert" className="mt-2 text-sm text-red-600">{convertError}</p>}
+                      {context.conversionAction === 'patient' && duplicateClientWarning && <Button type="button" variant="secondary" disabled={converting}
+                        onClick={() => void convertToClient(true)}>Create separate client anyway</Button>}
                       <p className="mt-2 text-xs text-gray-400">
                         {context.conversionAction === 'agency'
                           ? 'Creates a shell agency record.'
-                          : 'Creates an In-Progress client and preserves this lead history.'}
+                          : 'Creates an In-Progress client and opens its profile. Lead history is preserved.'}
                       </p>
                     </div>
                   )}
@@ -1105,24 +1125,6 @@ export default function LeadDetailContent({ lead, notes, tasks, documents, conte
         />
       )}
 
-      {context.leadType === 'patient' && (
-        <AddNewClientModal
-          isOpen={convertClientOpen}
-          onClose={() => setConvertClientOpen(false)}
-          conversionLeadId={lead.id}
-          prefill={{
-            firstName: lead.contact_first_name ?? '', lastName: lead.contact_last_name ?? '',
-            email: lead.contact_email ?? '', phone: lead.contact_phone ?? '',
-            streetAddress: [lead.contact_address1, lead.contact_address2].filter(Boolean).join(', '),
-            city: lead.contact_city ?? '', state: lead.contact_state ?? '', zipCode: lead.contact_zip ?? '',
-          }}
-          onSuccess={(patient) => {
-            setConvertClientOpen(false)
-            if (patient?.id) router.push(`/pages/agency/clients/${String(patient.id)}`)
-            else router.refresh()
-          }}
-        />
-      )}
 
       <LeadSignedModal
         lead={lead}

@@ -229,7 +229,7 @@ export default function AddLeadModal({
         branchId: editLead.branch_id ?? undefined,
         stage: editLead.stage ?? "new",
         source: editLead.source ?? "Other",
-        price: editLead.price != null ? String(editLead.price) : "",
+        price: context.billingVisible && editLead.price != null ? String(editLead.price) : "",
         retainerAmount:
           editLead.retainer_amount != null
             ? String(editLead.retainer_amount)
@@ -257,7 +257,7 @@ export default function AddLeadModal({
       setKeyStaff([]);
       reset(defaultValues);
     }
-  }, [isOpen, editLead, reset]);
+  }, [isOpen, editLead, reset, context.billingVisible]);
 
   useEffect(() => {
     if (!isOpen || !context.canAssign) return;
@@ -369,7 +369,7 @@ export default function AddLeadModal({
         companyName: data.companyName || undefined,
         serviceType: data.serviceType || undefined,
         branchId: branchesEnabled && canEditBranch ? data.branchId : undefined,
-        price: numericOrNull(data.price ?? ""),
+        ...(context.billingVisible ? { price: numericOrNull(data.price ?? "") } : {}),
         retainerAmount: context.billingVisible
           ? numericOrNull(data.retainerAmount ?? "")
           : undefined,
@@ -417,7 +417,7 @@ export default function AddLeadModal({
             : undefined,
         stage: data.stage || "new",
         source: data.source || "Other",
-        price: numericOrNull(data.price ?? ""),
+        ...(context.billingVisible ? { price: numericOrNull(data.price ?? "") } : {}),
         retainerAmount: context.billingVisible
           ? numericOrNull(data.retainerAmount ?? "")
           : null,
@@ -702,32 +702,6 @@ export default function AddLeadModal({
               disabled={isSubmitting || (isEdit && !canEditBranch)}
               error={errors.branchId?.message}
             />
-          )}
-          {!context.billingVisible && (
-            <div>
-              <label htmlFor="lead-price" className={labelCls}>
-                Price ($)
-              </label>
-              <input
-                id="lead-price"
-                type="number"
-                step="0.01"
-                className={inputCls}
-                {...register("price")}
-                aria-invalid={!!errors.price}
-                aria-describedby={errors.price ? "lead-price-error" : undefined}
-                placeholder="0.00"
-              />
-              {errors.price && (
-                <p
-                  id="lead-price-error"
-                  role="alert"
-                  className="mt-1 text-sm text-red-600"
-                >
-                  {errors.price.message}
-                </p>
-              )}
-            </div>
           )}
           <div className="col-span-2">
             <label className={labelCls}>Service State(s)</label>

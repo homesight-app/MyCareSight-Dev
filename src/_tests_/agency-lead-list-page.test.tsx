@@ -37,3 +37,10 @@ test('the actual agency list page loads its page, metadata and task summary insi
   expect(q.getLeadTaskStatusByLeadIds).toHaveBeenCalledTimes(1)
   expect(state.inContext).toBe(false)
 })
+
+test('passes the applied branch to the table filter and normalizes a hidden Price sort',async()=>{
+  const branch='73000000-0000-4000-8000-000000000009'
+  const result=await AgencyLeadsPage({searchParams:Promise.resolve({branch,sortKey:'price'})})
+  expect(result.props.children.props).toMatchObject({branchesEnabled:true,initialBranchFilter:branch,initialSortKey:'created_at'})
+  expect(q.getLeadsPaginated).toHaveBeenLastCalledWith(expect.objectContaining({branchId:branch,sortKey:'created_at'}))
+})

@@ -1,7 +1,7 @@
 const destinations: Record<string, string> = {
   admin: '/pages/admin', expert: '/pages/expert/clients',
   staff_member: '/pages/caregiver', care_coordinator: '/pages/agency/clients',
-  company_owner: '/pages/agency',
+  company_owner: '/pages/agency/leads',
 }
 
 export class LoginSessionUnavailableError extends Error {

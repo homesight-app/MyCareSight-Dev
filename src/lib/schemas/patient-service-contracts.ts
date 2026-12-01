@@ -14,7 +14,10 @@ export const serviceContractCreateSchema = z.object({
 
 export const serviceContractDetailsSchema=z.object({
   contract_name:z.string().trim().max(200).nullable().optional(), end_date:date.nullable().optional(),
-  bill_rate:money.optional(),
+  bill_rate:money.optional(), contract_type:z.string().trim().min(1).max(80).optional(),
+  service_type:z.enum(['non_skilled','skilled']).optional(), bill_unit_type:z.enum(['hour','visit','15_min_unit']).optional(),
+  weekly_hours_limit:z.number().finite().min(0).max(168).nullable().optional(), effective_date:date.optional(),
+  status:z.enum(['active','inactive','scheduled']).optional(),
   note:z.string().trim().max(9000).nullable().optional(), bill_mileage:z.boolean().optional(),
   mileage_bill_rate_per_mile:money.optional(),
 }).strict()
@@ -35,6 +38,6 @@ export const serviceContractListSchema = z.object({
 }).strict()
 export type ServiceContractListInput = z.infer<typeof serviceContractListSchema>
 
-// Preserve the editor's billing-code requirement for creation; immutable legacy fields remain on edits.
-export const serviceContractEditorFormSchema = serviceContractCreateSchema.safeExtend({ id: z.uuid().optional() })
-  .refine(v => !!v.id || !!v.billing_code_id, { path: ['billing_code_id'], message: 'Please select billing code.' })
+// New contracts cannot assign billing codes yet; existing immutable codes remain valid on edits.
+export const serviceContractEditorFormSchema = serviceContractCreateSchema.safeExtend({ id: z.uuid().optional(), status:z.enum(['active','inactive','scheduled']).optional() })
+  .refine(v => !!v.id || v.billing_code_id == null, { path: ['billing_code_id'], message: 'Billing code assignment is not enabled yet.' })

@@ -19,8 +19,8 @@ import { useAgencyBranchOptions } from "@/hooks/useAgencyBranchOptions";
 interface ClientsContentProps {
   clients: ClientsListPatient[];
   totalCount: number;
-  activeCount: number;
-  totalAllCount: number;
+  activeCount?: number;
+  totalAllCount?: number;
   page: number;
   pageSize: number;
   search: string;

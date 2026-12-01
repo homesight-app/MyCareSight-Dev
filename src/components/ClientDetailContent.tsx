@@ -63,8 +63,6 @@ import type { ScheduleRow } from '@/lib/supabase/query/schedules'
 import type { CaregiverAvailabilitySlotRow } from '@/lib/supabase/query/caregiver-availability'
 import { visitStatusBadgeClass, visitStatusFromScheduleRow } from '@/lib/visit-status-styles'
 import { visitStatusForScheduleCalendar } from '@/lib/visit-status'
-import { computeCaregiverMatches } from '@/lib/caregiver-matching'
-import { CaregiverAssignmentList } from '@/components/CaregiverAssignmentList'
 import type { PatientContractedHoursRow } from '@/lib/supabase/query/patient-contracted-hours'
 import type { PatientSkilledTaskDaySchedule, SkilledCarePlanTask } from '@/lib/supabase/query/skilled-care-plan'
 import type { PatientServiceContractRow } from '@/lib/supabase/query/patient-service-contracts'
@@ -75,7 +73,7 @@ import Modal from '@/components/Modal'
 import RecordActionsMenu from '@/components/ui/RecordActionsMenu'
 import PhoneInput from '@/components/ui/PhoneInput'
 import InternalNotesPanel from '@/components/InternalNotesPanel'
-import zipcodes from 'zipcodes'
+import ClientRecordNavigation from './ClientRecordNavigation'
 import { patientFullName } from '@/lib/patient-name'
 import { US_STATES } from '@/lib/constants'
 import { encodeVisitAnytimeOccurrence, extractVisitTaskToken, isVisitTaskAssigned, visitTaskAnytimeFrequency, visitTaskAnytimeOccurrence, visitTaskAssignmentKey } from '@/lib/visit-task-codes'
@@ -89,6 +87,7 @@ const VISIT_TYPES = ['Routine', 'Medical', 'Therapy', 'Social', 'Other'] as cons
 
 /** Stable fallback when `skilledSchedules` prop is omitted — avoid `= []` default (new ref every render) clobbering local state in useEffect. */
 const EMPTY_SKILLED_SCHEDULES: PatientSkilledTaskDaySchedule[] = []
+const CaregiverAssignmentList = dynamic(() => import('@/components/CaregiverAssignmentList').then(m => m.CaregiverAssignmentList), {loading: () => <p role="status">Loading caregivers...</p>})
 const ClientServiceContracts = dynamic(() => import('@/components/ClientServiceContracts'), {
   loading: () => <p role="status">Loading contracts…</p>,
 })
@@ -211,6 +210,8 @@ function buildAssignedVisitTaskSlotSet(
 }
 
 interface SmallClient {
+  previous_client_id?: string | null
+  next_client_id?: string | null
   branch_id?: string | null
   branch_name?: string | null
   id: string
@@ -268,7 +269,7 @@ interface ClientDetailContentProps {
   convertedLeadDocuments?: LeadDocumentRecord[]
 }
 
-export default function ClientDetailContent({ client, allClients, representatives = [], caregiverRequirements: initialCaregiverRequirements = null,
+export default function ClientDetailContent({ client, representatives = [], caregiverRequirements: initialCaregiverRequirements = null,
   incidents: initialIncidents = [], adls: initialAdls = [], adlSchedules: initialAdlSchedules = [], staff: staffList = [],
   contractedHours: initialContractedHours = [], skilledCarePlanTasks: initialSkilledCarePlanTasks = [],
   skilledSchedules: skilledSchedulesProp,
@@ -284,7 +285,6 @@ export default function ClientDetailContent({ client, allClients, representative
   const router = useRouter()
   const searchParams = useSearchParams()
   const tab = searchParams.get('tab')
-  const [isClientSwitching, setIsClientSwitching] = useState(false)
   const [localClient, setLocalClient] = useState<SmallClient>(client)
   const displayedAge = ageFromDateOfBirth(localClient.date_of_birth)
   const [activeTab, setActiveTab] = useState(tab ?? 'overview')
@@ -542,7 +542,6 @@ export default function ClientDetailContent({ client, allClients, representative
   }, [client.id])
 
   useEffect(() => {
-    setIsClientSwitching(false)
   }, [client.id])
 
   // Sync local representatives when prop changes (e.g. after router.refresh or navigation)
@@ -759,9 +758,6 @@ export default function ClientDetailContent({ client, allClients, representative
   }, [client.id, client.status, client.login_access])
 
   // Find current client index
-  const currentIndex = allClients.findIndex(c => c.id === localClient.id)
-  const previousClient = currentIndex > 0 ? allClients[currentIndex - 1] : null
-  const nextClient = currentIndex < allClients.length - 1 ? allClients[currentIndex + 1] : null
 
   const getInitials = (name: string) => {
     return name
@@ -967,26 +963,6 @@ export default function ClientDetailContent({ client, allClients, representative
       setRepFormError(err instanceof Error ? err.message : 'Failed to save. Please try again.')
     } finally {
       setIsSavingRep(false)
-    }
-  }
-
-  const handleClientChange = (clientId: string) => {
-    if (clientId === client.id) return
-    setIsClientSwitching(true)
-    router.push(`/pages/agency/clients/${clientId}?tab=${activeTab}`)
-  }
-
-  const handlePrevious = () => {
-    if (previousClient && previousClient.id !== client.id) {
-      setIsClientSwitching(true)
-      router.push(`/pages/agency/clients/${previousClient.id}?tab=${activeTab}`)
-    }
-  }
-
-  const handleNext = () => {
-    if (nextClient && nextClient.id !== client.id) {
-      setIsClientSwitching(true)
-      router.push(`/pages/agency/clients/${nextClient.id}?tab=${activeTab}`)
     }
   }
 
@@ -2270,8 +2246,17 @@ export default function ClientDetailContent({ client, allClients, representative
     return `${String(utcDate.getHours()).padStart(2, '0')}:${String(utcDate.getMinutes()).padStart(2, '0')}`
   }
 
+  const [caregiverMatcher,setCaregiverMatcher]=useState<typeof import('@/lib/caregiver-matching')|null>(null)
+  const [caregiverMatcherError,setCaregiverMatcherError]=useState(false)
+  useEffect(()=>{
+    if(!caregiverPickerOpen||caregiverMatcher)return
+    let current=true;setCaregiverMatcherError(false)
+    void import('@/lib/caregiver-matching').then(module=>{if(current)setCaregiverMatcher(module)})
+      .catch(()=>{if(current)setCaregiverMatcherError(true)})
+    return()=>{current=false}
+  },[caregiverPickerOpen,caregiverMatcher])
   const caregiverMatchOptions = useMemo(() => {
-    if (!caregiverPickerOpen || caregiverAvailabilityStatus !== 'ready') return []
+    if (!caregiverPickerOpen || !caregiverMatcher || caregiverAvailabilityStatus !== 'ready') return []
     const visitDate = visitForm.isRecurring ? visitForm.repeatStart : visitForm.date
     const selectedAddr = addresses.find(a => a.id === visitForm.addressId)
     const clientZip = normalizeUsZipForLookup(selectedAddr?.zip_code ?? localClient.zip_code)
@@ -2287,7 +2272,7 @@ export default function ClientDetailContent({ client, allClients, representative
       specific_date: slot.specific_date,
     }))
 
-    return computeCaregiverMatches({
+    return caregiverMatcher.computeCaregiverMatches({
       staff: (staffList ?? []).map(s => ({
         id: s.id,
         first_name: (s as any).first_name ?? null,
@@ -2329,6 +2314,7 @@ export default function ClientDetailContent({ client, allClients, representative
     visitDateSchedules,
     caregiverAvailabilitySlots,
     caregiverPickerOpen,
+    caregiverMatcher,
     caregiverAvailabilityStatus,
     editingSchedule?.id,
   ])
@@ -2354,12 +2340,12 @@ export default function ClientDetailContent({ client, allClients, representative
             : undefined
         }
       >
-        {caregiverAvailabilityStatus === 'error' ? (
+        {caregiverAvailabilityStatus === 'error' || caregiverMatcherError ? (
           <p className="p-4 text-sm text-red-700" role="alert">Unable to load caregiver availability. Close and reopen the list to try again.</p>
         ) : <CaregiverAssignmentList
           variant="picker"
           options={caregiverMatchOptions}
-          isLoading={caregiverAvailabilityStatus !== 'ready'}
+          isLoading={!caregiverMatcher || caregiverAvailabilityStatus !== 'ready'}
           requiredSkills={caregiverRequirements ?? []}
           preferredSkills={preferredCaregiverSkills ?? []}
           selectedId={visitForm.caregiverId || null}
@@ -2696,7 +2682,7 @@ export default function ClientDetailContent({ client, allClients, representative
         end_day_offset: visitForm.endDate && visitForm.endDate > visitForm.date
           ? Math.max(0, Math.round((new Date(visitForm.endDate + 'T12:00:00').getTime() - new Date(visitForm.date + 'T12:00:00').getTime()) / 86_400_000))
           : 0,
-        mileage_miles: (() => {
+        mileage_miles: await (async () => {
           if (!visitForm.caregiverId || !visitForm.addressId) return null
           const selectedVisitAddr = addresses.find(a => a.id === visitForm.addressId)
           const assignedCaregiver = (staffList ?? []).find(s => s.id === visitForm.caregiverId)
@@ -2704,6 +2690,7 @@ export default function ClientDetailContent({ client, allClients, representative
           const from = normalizeUsZipForLookup((assignedCaregiver as any).zip_code)
           const to = normalizeUsZipForLookup(selectedVisitAddr.zip_code)
           if (!from || !to) return null
+          const zipcodes = (await import('zipcodes')).default
           const d = zipcodes.distance(from, to)
           return d != null && Number.isFinite(d) ? Math.round(d * 100) / 100 : null
         })(),
@@ -3438,53 +3425,7 @@ export default function ClientDetailContent({ client, allClients, representative
             Back to Clients
           </Link>
 
-          {/* Previous/Next Navigation */}
-          <div
-            className="relative flex items-stretch gap-0 border border-gray-300 rounded-lg min-h-[42px]"
-            aria-busy={isClientSwitching}
-          >
-            {isClientSwitching ? (
-              <div
-                className="absolute inset-0 z-10 flex items-center justify-center gap-2 rounded-lg bg-white/80 backdrop-blur-[1px]"
-                aria-live="polite"
-              >
-                <Loader2 className="w-5 h-5 animate-spin text-gray-700 shrink-0" aria-hidden />
-                <span className="text-sm font-medium text-gray-700">Loading client…</span>
-              </div>
-            ) : null}
-            <button
-              type="button"
-              onClick={handlePrevious}
-              disabled={!previousClient || isClientSwitching}
-              className="p-2 hover:bg-gray-100 disabled:opacity-50 disabled:cursor-not-allowed transition-colors rounded-l-lg"
-              aria-label="Previous client"
-            >
-              <ChevronLeft className="w-5 h-5" />
-            </button>
-
-            <select
-              value={localClient.id}
-              onChange={(e) => handleClientChange(e.target.value)}
-              disabled={isClientSwitching}
-              className="min-w-0 flex-1 px-4 py-2 border-0 border-l border-r border-gray-200 text-gray-900 focus:ring-0 focus:outline-none bg-transparent cursor-pointer disabled:cursor-wait disabled:opacity-70"
-            >
-              {allClients.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {patientFullName(c)}
-                </option>
-              ))}
-            </select>
-
-            <button
-              type="button"
-              onClick={handleNext}
-              disabled={!nextClient || isClientSwitching}
-              className="p-2 hover:bg-gray-100 disabled:opacity-50 disabled:cursor-not-allowed transition-colors rounded-r-lg"
-              aria-label="Next client"
-            >
-              <ChevronRight className="w-5 h-5" />
-            </button>
-          </div>
+          <ClientRecordNavigation client={localClient} tab={activeTab} />
         </div>
       </div>
 
@@ -3706,7 +3647,7 @@ export default function ClientDetailContent({ client, allClients, representative
             </div>
           )}
 
-          {activeTab === 'contracts' && canSchedule && <ClientServiceContracts patientId={localClient.id} />}
+          {activeTab === 'contracts' && <ClientServiceContracts patientId={localClient.id} />}
 
           {activeTab === 'medical' && (
             <div className="space-y-6">

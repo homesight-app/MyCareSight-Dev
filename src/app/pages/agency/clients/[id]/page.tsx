@@ -40,7 +40,7 @@ export default async function ClientDetailPage({
   const [bundle, addresses] = await withUserContext(session!.user.id, role, agencyId, () =>
     Promise.all([
       getCachedAgencyClientDetailBundle(id, session!.user.id, activeTab),
-      q.getPatientAddresses(id),
+      activeTab === 'overview' || activeTab === 'schedule' ? q.getPatientAddresses(id) : Promise.resolve({data:[]}),
     ])
   )
 

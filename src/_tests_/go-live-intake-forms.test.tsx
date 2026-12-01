@@ -97,32 +97,29 @@ test('new agency lead lazily loads branch choices and submits selected branch pl
   expect(screen.getByLabelText('Branch')).toHaveValue('')
   fillNames()
   fireEvent.change(screen.getByLabelText('Branch'), { target: { value: west } })
-  fireEvent.change(screen.getByLabelText('Price ($)'), { target: { value: '45.25' } })
+  expect(screen.queryByLabelText('Price ($)')).not.toBeInTheDocument()
   fireEvent.click(screen.getByRole('button', { name: 'Add Lead' }))
-  await waitFor(() => expect(createLead).toHaveBeenCalledWith(expect.objectContaining({ branchId: west, price: 45.25, leadType: 'patient' })))
+  await waitFor(() => expect(createLead).toHaveBeenCalledWith(expect.objectContaining({ branchId: west, leadType: 'patient' })))
+  expect(jest.mocked(createLead).mock.calls.at(-1)![0]).not.toHaveProperty('price')
   expect(screen.queryByText('Retainer ($)')).not.toBeInTheDocument()
 })
 
-test('default branch can be restored after selecting another branch and blank Price remains null', async () => {
+test('default branch can be restored while Price stays omitted', async () => {
   render(<AddLeadModal isOpen onClose={jest.fn()} onSuccess={jest.fn()} context={AGENCY_LEAD_CONTEXT} branchesEnabled />)
   await waitFor(() => expect(screen.getByLabelText('Branch')).toBeEnabled())
   fillNames()
   fireEvent.change(screen.getByLabelText('Branch'), { target: { value: west } })
   fireEvent.change(screen.getByLabelText('Branch'), { target: { value: '' } })
   fireEvent.click(screen.getByRole('button', { name: 'Add Lead' }))
-  await waitFor(() => expect(createLead).toHaveBeenCalledWith(expect.objectContaining({ branchId: undefined, price: null })))
+  await waitFor(() => expect(createLead).toHaveBeenCalledWith(expect.objectContaining({ branchId: undefined })))
 })
 
-test('agency lead editing displays persisted Price, saves zero, and clears it to null', async () => {
-  const view = render(<AddLeadModal isOpen onClose={jest.fn()} onSuccess={jest.fn()} context={AGENCY_LEAD_CONTEXT} editLead={lead} />)
-  expect(screen.getByLabelText('Price ($)')).toHaveValue(30)
-  fireEvent.change(screen.getByLabelText('Price ($)'), { target: { value: '0' } })
-  fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
-  await waitFor(() => expect(updateLead).toHaveBeenLastCalledWith(main, expect.objectContaining({ price: 0 })))
-  view.rerender(<AddLeadModal isOpen onClose={jest.fn()} onSuccess={jest.fn()} context={AGENCY_LEAD_CONTEXT} editLead={{ ...lead, price: 0 }} />)
-  fireEvent.change(screen.getByLabelText('Price ($)'), { target: { value: '' } })
-  fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
-  await waitFor(() => expect(updateLead).toHaveBeenLastCalledWith(main, expect.objectContaining({ price: null })))
+test('agency lead editing hides Price and omits it from updates, preserving the stored value',async()=>{
+  render(<AddLeadModal isOpen onClose={jest.fn()} onSuccess={jest.fn()} context={AGENCY_LEAD_CONTEXT} editLead={lead} />)
+  expect(screen.queryByLabelText('Price ($)')).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button',{name:'Save Changes'}))
+  await waitFor(()=>expect(updateLead).toHaveBeenCalled())
+  expect(jest.mocked(updateLead).mock.calls.at(-1)![1]).not.toHaveProperty('price')
 })
 
 test('platform lead keeps one Price field and feature-off agency lead does not load branches', () => {
@@ -132,4 +129,15 @@ test('platform lead keeps one Price field and feature-off agency lead does not l
   view.rerender(<AddLeadModal isOpen onClose={jest.fn()} onSuccess={jest.fn()} context={AGENCY_LEAD_CONTEXT} />)
   expect(screen.queryByLabelText(/Branch/)).not.toBeInTheDocument()
   expect(branchOptionsAction).not.toHaveBeenCalled()
+})
+
+test('platform lead Price still supports zero and clearing to null',async()=>{
+  const view=render(<AddLeadModal isOpen onClose={jest.fn()} onSuccess={jest.fn()} context={ADMIN_LEAD_CONTEXT} editLead={lead} />)
+  fireEvent.change(screen.getByLabelText('Price ($)'),{target:{value:'0'}})
+  fireEvent.click(screen.getByRole('button',{name:'Save Changes'}))
+  await waitFor(()=>expect(updateLead).toHaveBeenLastCalledWith(main,expect.objectContaining({price:0})))
+  view.rerender(<AddLeadModal isOpen onClose={jest.fn()} onSuccess={jest.fn()} context={ADMIN_LEAD_CONTEXT} editLead={{...lead,price:0}} />)
+  fireEvent.change(screen.getByLabelText('Price ($)'),{target:{value:''}})
+  fireEvent.click(screen.getByRole('button',{name:'Save Changes'}))
+  await waitFor(()=>expect(updateLead).toHaveBeenLastCalledWith(main,expect.objectContaining({price:null})))
 })

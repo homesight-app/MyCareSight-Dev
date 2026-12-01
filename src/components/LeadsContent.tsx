@@ -17,6 +17,8 @@ import {
 } from "lucide-react";
 import RecordActionsMenu from "@/components/ui/RecordActionsMenu";
 import SortableColumnHeader from "@/components/ui/SortableColumnHeader";
+import { useAgencyBranchOptions } from "@/hooks/useAgencyBranchOptions";
+import Button from "@/components/ui/PrimaryButton";
 import { recordBranchLabel } from "@/lib/agency-branches";
 import AddLeadModal from "./AddLeadModal";
 import LeadsKanbanBoard from "./LeadsKanbanBoard";
@@ -74,6 +76,7 @@ function isConvertedLead(lead: Lead) {
 
 interface LeadsContentProps {
   branchesEnabled?: boolean;
+  initialBranchFilter?: string;
   leads: Lead[];
   totalCount?: number;
   page?: number;
@@ -95,6 +98,7 @@ interface LeadsContentProps {
 
 export default function LeadsContent({
   branchesEnabled = false,
+  initialBranchFilter = "",
   leads,
   totalCount = leads.length,
   page = 0,
@@ -114,6 +118,11 @@ export default function LeadsContent({
   stages,
 }: LeadsContentProps) {
   const router = useRouter();
+  const showBranchFilter = branchesEnabled && context.leadType === "patient";
+  const branchOptions = useAgencyBranchOptions(showBranchFilter);
+  const [branchFilter, setBranchFilter] = useState(initialBranchFilter);
+  useEffect(() => setBranchFilter(initialBranchFilter), [initialBranchFilter]);
+  const branchChoices = branchOptions.result?.success ? branchOptions.result.data : [];
   type SortKey =
     | "name"
     | "company"
@@ -192,6 +201,7 @@ export default function LeadsContent({
       serviceType?: string;
       source?: string;
       owner?: string;
+      branch?: string;
       sortKey?: string;
       sortDir?: string;
     }) => {
@@ -203,6 +213,7 @@ export default function LeadsContent({
         "serviceType",
         "source",
         "owner",
+        ...(showBranchFilter ? ["branch"] : []),
         "sortKey",
         "sortDir",
       ].forEach((key) => p.delete(key));
@@ -218,6 +229,7 @@ export default function LeadsContent({
         overrides.source !== undefined ? overrides.source : sourceFilter;
       const newOwner =
         overrides.owner !== undefined ? overrides.owner : ownerFilter;
+      const newBranch = overrides.branch !== undefined ? overrides.branch : branchFilter;
       const newSortKey =
         overrides.sortKey !== undefined ? overrides.sortKey : sortKey;
       const newSortDir =
@@ -228,6 +240,7 @@ export default function LeadsContent({
       if (newServiceType !== "all") p.set("serviceType", newServiceType);
       if (newSource !== "all") p.set("source", newSource);
       if (newOwner !== "all") p.set("owner", newOwner);
+      if (showBranchFilter && newBranch) p.set("branch", newBranch);
       if (newSortKey !== "created_at") p.set("sortKey", newSortKey);
       if (newSortDir !== "desc") p.set("sortDir", newSortDir);
       router.push(`?${p.toString()}`, { scroll: false });
@@ -239,6 +252,8 @@ export default function LeadsContent({
       serviceTypeFilter,
       sourceFilter,
       ownerFilter,
+      branchFilter,
+      showBranchFilter,
       sortKey,
       sortDir,
     ],
@@ -523,19 +538,35 @@ export default function LeadsContent({
               ))}
             </select>
           )}
+          {showBranchFilter && <>
+            <select aria-label="Filter leads by branch" value={branchFilter}
+              onChange={event => { setBranchFilter(event.target.value); pushParams({ branch: event.target.value, page: 0 }); }}
+              className="py-1.5 pl-2 pr-7 text-sm border border-gray-200 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none bg-white text-gray-600">
+              <option value="">All branches</option>
+              {branchChoices.map(branch => <option key={branch.id} value={branch.id}>{branch.name}{branch.status !== "active" ? " (inactive)" : ""}</option>)}
+              {branchFilter && !branchChoices.some(branch => branch.id === branchFilter) && <option value={branchFilter}>Selected branch</option>}
+            </select>
+            {branchOptions.loading && <span role="status" className="text-sm text-gray-500">Loading branch choices...</span>}
+            {!branchOptions.loading && branchOptions.result && !branchOptions.result.success && <span role="alert" className="text-sm text-red-600">
+              {branchOptions.result.error} <Button variant="secondary" size="sm" onClick={branchOptions.retry}>Retry branch choices</Button>
+            </span>}
+          </>}
           {(serviceTypeFilter !== "all" ||
             sourceFilter !== "all" ||
-            ownerFilter !== "all") && (
+            ownerFilter !== "all" ||
+            (showBranchFilter && !!branchFilter)) && (
             <button
               type="button"
               onClick={() => {
                 setServiceTypeFilter("all");
                 setSourceFilter("all");
                 setOwnerFilter("all");
+                if (showBranchFilter) setBranchFilter("");
                 pushParams({
                   serviceType: "all",
                   source: "all",
                   owner: "all",
+                  ...(showBranchFilter ? { branch: "" } : {}),
                   page: 0,
                 });
               }}
@@ -672,7 +703,7 @@ export default function LeadsContent({
                       </th>
                     );
                   })}
-                  {context.canAssign && (
+                  {context.canAssign && context.leadType === "agency" && (
                     <th
                       scope="col"
                       onClick={() => handleSort("price")}
@@ -743,7 +774,8 @@ export default function LeadsContent({
                       colSpan={
                         5 +
                         (context.leadType === "agency" ? 2 : 0) +
-                        (context.canAssign ? 2 : 0) +
+                        (context.canAssign ? 1 : 0) +
+                        (context.canAssign && context.leadType === "agency" ? 1 : 0) +
                         (context.billingVisible ? 1 : 0) +
                         (branchesEnabled && context.leadType === "patient"
                           ? 1
@@ -891,7 +923,7 @@ export default function LeadsContent({
                           </div>
                         )}
                       </td>
-                      {context.canAssign && (
+                      {context.canAssign && context.leadType === "agency" && (
                         <td className="px-4 py-3 text-sm text-gray-600 whitespace-nowrap">
                           {formatCurrency(lead.price)}
                         </td>

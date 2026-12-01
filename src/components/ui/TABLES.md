@@ -2,6 +2,8 @@
 
 Use the shared `DataTable` for new standard record tables. Existing tables do not need a bulk rewrite; the legacy building-block recipe below remains for their maintenance and specialized exceptions.
 
+The client-record switcher also uses this shell inside the existing Modal: search and 50-row pagination load only when the picker opens. Previous/Next IDs come from two agency-scoped indexed lookups in the primary record query; no navigation action or full client list is requested on mount. The feature owns its authorization, search, page state and tab-preserving destination. Service Contracts retains 25-row pages and deferred editor notes; its list SQL projects current lifecycle status and appends the read audit without locking or updating contract rows.
+
 ## Shared DataTable: first approved adoption
 
 The initial November 25 user-approved batch adds `src/components/ui/DataTable.tsx` for Branches, shared by the agency and admin portals. The separately approved Clients adoption is documented below. Inventory first confirmed that no generic shell existed: `LicenseTypesTable` owns license-specific workflows, `TemplateEditor`'s table toolbar edits rich-text tables, and `useTableState`/the existing UI controls are building blocks. No new library is required.
@@ -56,6 +58,14 @@ The existing service query still returns a 50-row authorized page and complete m
 Branch choices reuse `useAgencyBranchOptions` (100 maximum, per-mounted-agency deduplication, no polling/storage), load independently of service rows, and have local Retry without losing the selected UUID. Capability/membership checks, role-specific request branch selection, transaction context and all existing SQL remain unchanged. Generic list-load failure uses the shared Retry state. Cancellation preserves returned business errors in Sonner, clears busy state after thrown errors and refreshes the authoritative page on success. Pending expansion now exposes `aria-expanded`; row opening uses the shared native keyboard button. UAT must confirm these feature workflows and hosted performance; no live/10x benchmark is implied by synthetic fixtures.
 
 The toolbar correction's isolated browser coverage uses the actual request-flow component and modals through state/program selection, branch selection and submission with synthetic action adapters. A pre-existing limitation surfaced: Browse National with no state supplies an empty required `programBranchRequestSchema.state` and cannot submit through the branch form. State-selected requests work. This requires a separate national-program jurisdiction rule; the UI placement correction does not relax that validation.
+
+### Agency lead toolbar and client-list payload correction (November 30)
+
+The existing lead table keeps its feature-specific building blocks. Agency Price is hidden in the table/create/edit/details experience without deleting values; platform billing remains available. The branch filter shares the search/service/source/owner toolbar and existing bounded options hook, with local error/retry and page reset. It introduces no global cache or polling. The standalone filter above the agency lead page is removed. Keyboard and before/after visual review use synthetic fixtures.
+
+Clients DataTable still receives a server-filtered/sorted page capped at 50 plus the matching total. The route runs only page/filtered-count SQL reads; unused active/agency totals are no longer fetched. The repository projects list fields/representatives rather than `p.*`, avoiding clinical/document payloads, and uses the existing age helper for display. Creation/status behavior, branch filtering, representative ordering, stable IDs, authorization and loading/error handling remain. Unused count props remain optional for compatibility. No shared table API, schema or migration changes.
+
+Files: `LeadsContent.tsx`, `AddLeadModal.tsx`, `ClientsContent.tsx`, agency leads/clients routes, `src/lib/client-list.ts`, `src/lib/supabase/query/patients.ts`; tests in agency-branches, agency-client-list-page, agency-lead-list-page, record-branch-editors, go-live-intake-forms, lead-price-visibility, clients-data-table and the isolated browser harness. Synthetic 500-client checks cover capped pages, totals, no overlap and reduced payload. Live UAT latency/10x production workload remain unmeasured. Rollback is a code revert with no data transformation for this batch.
 
 The following documents existing direct usage; prefer the shared shell for new standard tables.
 

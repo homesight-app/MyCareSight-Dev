@@ -222,6 +222,25 @@
         "production",
         "environment-base"
       ]
+    },
+    {
+      "id": "049",
+      "name": "client-contract-editing",
+      "file": "049-client-contract-editing.sql",
+      "verifier": "049-verify-client-contract-editing.sql",
+      "checksumSha256": "ac06c5d06a73b28e874fefa3a1d25642bbaddb478bb7546698c89b511f9e2dad",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": []
+      },
+      "environments": [
+        "development",
+        "uat",
+        "production-staging",
+        "production",
+        "environment-base"
+      ]
     }
   ]
 }

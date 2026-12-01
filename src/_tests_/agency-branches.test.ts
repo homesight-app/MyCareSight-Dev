@@ -7,7 +7,7 @@ import { assignRecordBranches, branchOptions, changeBranchState, getRecordBranch
 import { getLeadStageCounts } from '@/lib/supabase/query/leads'
 import { getPatientsByAgencyId, getPatientCountsByAgencyId } from '@/lib/supabase/query/patients'
 import { getApplicationsWithProgramsPaginated } from '@/lib/supabase/query/playbooks'
-import { convertPatientLeadToClientAction, createLead, updateLead } from '@/app/actions/leads'
+import { convertPatientLeadToClientAction, convertStoredPatientLeadToClientAction, createLead, updateLead } from '@/app/actions/leads'
 import { createCareRecipientAction } from '@/app/actions/patients'
 import * as queries from '@/lib/supabase/query'
 import { assertAgencyCapability } from '@/lib/feature-access'
@@ -120,7 +120,7 @@ beforeAll(async () => {
       ADD COLUMN proposal_sent_date date, ADD COLUMN service_states text[];
     ALTER TABLE patients ADD COLUMN street_address text, ADD COLUMN city text, ADD COLUMN state text, ADD COLUMN zip_code text,
       ADD COLUMN emergency_contact_name text, ADD COLUMN emergency_phone text;
-    ALTER TABLE patients ADD COLUMN primary_diagnosis text, ADD COLUMN current_medications text, ADD COLUMN allergies text;
+    ALTER TABLE patients ADD COLUMN login_access boolean DEFAULT true, ADD COLUMN primary_diagnosis text, ADD COLUMN current_medications text, ADD COLUMN allergies text;
     CREATE TABLE patient_addresses(id uuid DEFAULT gen_random_uuid(), patient_id uuid REFERENCES patients,
       agency_id uuid, label text, street_address text, city text, state text, zip_code text, is_primary boolean);
     GRANT SELECT, INSERT ON patient_addresses TO mycaresight_app;
@@ -242,6 +242,87 @@ test('the actual lead conversion action preserves a non-default branch instead o
   expect(result.patient?.branch_id).toBe(west)
   expect(result.patient?.status).toBe('in_progress')
   expect((await db.query('SELECT converted_client_id, status FROM leads WHERE id=$1', [LEAD])).rows[0]).toMatchObject({ converted_client_id: result.patient?.id, status: 'archived' })
+})
+
+test('direct conversion uses locked lead attributes, preserves its branch and replays without another client',async()=>{
+  const west=await saveBranch(form)
+  await assignRecordBranches('lead',LEAD,[west])
+  jest.mocked(getSession).mockResolvedValue({user:{id:OWNER},profile:{role:'company_owner',agency_id:AGENCY}} as Awaited<ReturnType<typeof getSession>>)
+  await db.query(`UPDATE leads SET contact_first_name='Synthetic',contact_last_name='Stored',
+    contact_email='synthetic@example.test',contact_phone='(555) 555-0100',contact_address1='Synthetic Avenue',
+    contact_city='Synthetic City',contact_state='California',contact_zip='92056' WHERE id=$1`,[LEAD])
+  const result=await convertStoredPatientLeadToClientAction({leadId:LEAD})
+  expect(result.success).toBe(true)
+  expect(Object.keys(result.patient!)).toEqual(['id'])
+  expect((await db.query('SELECT first_name,last_name,status,branch_id FROM patients WHERE id=$1',[result.patient!.id])).rows[0])
+    .toEqual({first_name:'Synthetic',last_name:'Stored',status:'in_progress',branch_id:west})
+  expect(await convertStoredPatientLeadToClientAction({leadId:LEAD})).toEqual(result)
+  expect((await db.query('SELECT count(*)::int n FROM patients')).rows[0]).toEqual({n:2})
+  expect((await convertStoredPatientLeadToClientAction({leadId:LEAD,firstName:'Forged'})).success).toBe(false)
+})
+
+test('client detail projections omit unopened medical/documents and representative aggregation',async()=>{
+  await branchOptions()
+  await db.query("UPDATE patients SET primary_diagnosis='Synthetic medical text',current_medications='Synthetic medication',allergies='Synthetic allergy' WHERE id=$1",[CLIENT])
+  queryShapes=[]
+  const result=await getPatientByIdAndAgencyId(CLIENT,AGENCY,{tab:'contracts'})
+  expect(result.error).toBeNull()
+  expect(result.data).toMatchObject({id:CLIENT,branch_id:main,documents:[],patients_representatives:[]})
+  expect(result.data).not.toHaveProperty('primary_diagnosis')
+  expect(result.data).not.toHaveProperty('emergency_contact_name')
+  expect(queryShapes[0]).not.toContain('p.*')
+  expect(queryShapes[0]).not.toContain('FROM patients_representatives')
+  expect(queryShapes[0]).not.toContain('p.documents')
+  const medical=await getPatientByIdAndAgencyId(CLIENT,AGENCY,{tab:'medical'})
+  expect(medical.data.primary_diagnosis).toBe('Synthetic medical text')
+  const overview=await getPatientByIdAndAgencyId(CLIENT,AGENCY,{tab:'overview'})
+  expect(overview.data).toHaveProperty('emergency_contact_name')
+  expect(overview.data).not.toHaveProperty('primary_diagnosis')
+})
+
+test('direct conversion keeps the duplicate safeguard and does not create a client before confirmation',async()=>{
+  await branchOptions()
+  jest.mocked(getSession).mockResolvedValue({user:{id:OWNER},profile:{role:'company_owner',agency_id:AGENCY}} as Awaited<ReturnType<typeof getSession>>)
+  await db.query("UPDATE leads SET contact_first_name='Synthetic',contact_last_name='Duplicate',contact_email='duplicate@example.test' WHERE id=$1",[LEAD])
+  await db.query("UPDATE patients SET email_address='duplicate@example.test' WHERE id=$1",[CLIENT])
+  const result=await convertStoredPatientLeadToClientAction({leadId:LEAD})
+  expect(result.requiresDuplicateConfirmation).toBe(true)
+  expect((await db.query('SELECT count(*)::int n FROM patients')).rows[0]).toEqual({n:1})
+  expect((await convertStoredPatientLeadToClientAction({leadId:LEAD,confirmPossibleDuplicate:true})).success).toBe(true)
+})
+
+test('direct conversion rolls back client, address and lead changes when audit insertion fails',async()=>{
+  await branchOptions()
+  jest.mocked(getSession).mockResolvedValue({user:{id:OWNER},profile:{role:'company_owner',agency_id:AGENCY}} as Awaited<ReturnType<typeof getSession>>)
+  await db.query("UPDATE leads SET contact_first_name='Synthetic',contact_last_name='Rollback',contact_address1='Synthetic Avenue' WHERE id=$1",[LEAD])
+  await db.exec('RESET ROLE; REVOKE INSERT ON audit_log FROM mycaresight_app; SET LOCAL ROLE mycaresight_app')
+  expect((await convertStoredPatientLeadToClientAction({leadId:LEAD})).success).toBe(false)
+  expect((await db.query('SELECT count(*)::int n FROM patients')).rows[0]).toEqual({n:1})
+  expect((await db.query('SELECT count(*)::int n FROM patient_addresses')).rows[0]).toEqual({n:0})
+  expect((await db.query('SELECT converted_client_id,status FROM leads WHERE id=$1',[LEAD])).rows[0]).toEqual({converted_client_id:null,status:'active'})
+})
+
+test('direct conversion still returns its destination after post-commit cache invalidation fails',async()=>{
+  await branchOptions()
+  jest.mocked(getSession).mockResolvedValue({user:{id:OWNER},profile:{role:'company_owner',agency_id:AGENCY}} as Awaited<ReturnType<typeof getSession>>)
+  await db.query("UPDATE leads SET contact_first_name='Synthetic',contact_last_name='Cache' WHERE id=$1",[LEAD])
+  jest.mocked(revalidatePath).mockImplementationOnce(()=>{throw new Error('Synthetic cache failure')})
+  const result=await convertStoredPatientLeadToClientAction({leadId:LEAD})
+  expect(result.success).toBe(true)
+  expect((await db.query('SELECT converted_client_id FROM leads WHERE id=$1',[LEAD])).rows[0]).toEqual({converted_client_id:result.patient!.id})
+})
+
+test.each(['pending-membership','foreign-lead','missing-capability'])('direct conversion rejects %s without creating a client',async mode=>{
+  await branchOptions()
+  jest.mocked(getSession).mockResolvedValue({user:{id:OWNER},profile:{role:'company_owner',agency_id:AGENCY}} as Awaited<ReturnType<typeof getSession>>)
+  if(mode==='pending-membership'){
+    await db.exec('RESET ROLE')
+    await db.query("UPDATE user_agency_roles SET status='pending' WHERE user_id=$1",[OWNER])
+    await db.exec('SET LOCAL ROLE mycaresight_app')
+  }
+  if(mode==='missing-capability')jest.mocked(assertAgencyCapability).mockRejectedValueOnce(new Error('Synthetic missing entitlement'))
+  expect((await convertStoredPatientLeadToClientAction({leadId:mode==='foreign-lead'?id(21):LEAD})).success).toBe(false)
+  expect((await db.query('SELECT count(*)::int n FROM patients')).rows[0]).toEqual({n:1})
 })
 
 test.each(['closed_signed', 'closed_not_signed'])('the actual conversion gate recognizes %s using its configured outcome flag', async stage => {
@@ -428,6 +509,28 @@ test('feature-off client listing does not reference branch schema even with a st
   expect(result.error).toBeNull()
   expect(result.data).toHaveLength(1)
   expect(queryShapes.some(shape => /agency_branches|branch\.name/.test(shape))).toBe(false)
+})
+
+test('client list stays bounded at 50 and excludes clinical/document payloads across 500 synthetic clients',async()=>{
+  await branchOptions()
+  await db.query(`INSERT INTO patients(id,agency_id,first_name,last_name,status,date_of_birth,documents,primary_diagnosis)
+    SELECT md5('synthetic-client-'||n)::uuid,$1,'Synthetic','Client '||n,'active','1980-01-01'::date,
+      jsonb_build_array(jsonb_build_object('text',repeat('synthetic',1250))),'Synthetic clinical marker'
+    FROM generate_series(1,500) n`,[AGENCY])
+  queryShapes=[]
+  const result=await getPatientsByAgencyId(AGENCY,{pageSize:5000,status:'active'})
+  expect(result.error).toBeNull()
+  expect(result.data).toHaveLength(50)
+  expect(result.count).toBe(501)
+  expect(queryShapes).toHaveLength(2)
+  expect(queryShapes.some(query=>query.includes('SELECT p.*'))).toBe(false)
+  expect(result.data!.every(row=>!('documents' in row)&&!('primary_diagnosis' in row)&&!('current_medications' in row))).toBe(true)
+  expect(result.data!.every(row=>row.agency_id===AGENCY)).toBe(true)
+  const previousRows=(await db.query('SELECT * FROM patients WHERE agency_id=$1 AND status=$2 ORDER BY status DESC,created_at DESC,id LIMIT 50',[AGENCY,'active'])).rows
+  expect(Buffer.byteLength(JSON.stringify(result.data))).toBeLessThan(Buffer.byteLength(JSON.stringify(previousRows))/5)
+  const next=await getPatientsByAgencyId(AGENCY,{pageSize:50,status:'active',page:1})
+  expect(next.data).toHaveLength(50)
+  expect(new Set([...result.data!,...next.data!].map(row=>row.id)).size).toBe(100)
 })
 
 test('program branch filtering uses existence so shared links cannot multiply rows, counts or progress', async () => {

@@ -13,12 +13,14 @@ test.beforeAll(async () => {
   directory = fs.mkdtempSync(path.join(cache, 'go-live-intake-'))
   fs.writeFileSync(path.join(directory, 'baseline-client.tsx'), execFileSync('git', ['show', 'HEAD:src/components/AddNewClientModal.tsx'], { encoding: 'utf8', windowsHide: true }))
   fs.writeFileSync(path.join(directory, 'baseline-stages.tsx'), execFileSync('git', ['show', 'HEAD:src/components/AgencyLeadStageSettings.tsx'], { encoding: 'utf8', windowsHide: true }))
+  fs.writeFileSync(path.join(directory, 'baseline-leads.tsx'), execFileSync('git', ['show', 'HEAD:src/components/LeadsContent.tsx'], { encoding: 'utf8', windowsHide: true }).replaceAll('from "./', 'from "@/components/'))
   const loader = path.join(directory, 'loader.cjs'), adapters = path.join(directory, 'adapters.js'), entry = path.join(directory, 'entry.js')
   fs.writeFileSync(loader, `const ts=require(${JSON.stringify(require.resolve('typescript'))});module.exports=function(source){return ts.transpileModule(source,{fileName:this.resourcePath,compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2020}}).outputText}`)
   fs.writeFileSync(adapters, `
     export const id=n=>'96000000-0000-4000-8000-'+String(n).padStart(12,'0');
-    window.intakeReview={writes:[],options:0,closed:0,error:false,orders:[]};
-    export function useRouter(){return {refresh(){}}}
+    window.intakeReview={writes:[],options:0,closed:0,error:false,orders:[],routes:[]};
+    export function useRouter(){return {refresh(){},push(url){window.intakeReview.routes.push(url)}}}
+    export function useSearchParams(){return new URLSearchParams()}
     export function useSession(){return {data:{user:{id:id(20)}}}}
     export async function getAgencyIdFromProfile(){return {data:{agency_id:id(21)}}}
     export async function insertPatient(data){return {data:{...data,id:id(10)},error:null}}
@@ -28,6 +30,7 @@ test.beforeAll(async () => {
     export async function changeClientStatusAction(data){window.intakeReview.writes.push({kind:'status',data});return window.intakeReview.error?{success:false,error:'Synthetic save unavailable'}:{success:true,status:data.status,changed:true}}
     export async function createCareRecipientAction(data){window.intakeReview.writes.push({kind:'client',data});return window.intakeReview.error?{success:false,fieldErrors:{first_name:['Synthetic server validation']}}:{success:true,patient:{...data,id:id(10)}}}
     export async function convertPatientLeadToClientAction(data){window.intakeReview.writes.push({kind:'conversion',data});return {success:true,patient:{id:id(10)}}}
+    export async function convertStoredPatientLeadToClientAction(data){window.intakeReview.writes.push({kind:'direct-conversion',data});return {success:true,patient:{id:id(30)}}}
     export async function createLead(data){window.intakeReview.writes.push({kind:'lead',data});return {error:null,leadId:id(10)}}
     export async function updateLead(recordId,data){window.intakeReview.writes.push({kind:'edit',data});return {error:null}}
     export async function updatePatientLeadDetailsAction(){return {error:null}}
@@ -44,7 +47,7 @@ test.beforeAll(async () => {
   fs.writeFileSync(entry, `
     import React from 'react';import {createRoot} from 'react-dom/client';
     import Client from '@/components/AddNewClientModal';import Baseline from './baseline-client';import Lead from '@/components/AddLeadModal';
-    import StatusModal from '@/components/ClientStatusModal';import StageSettings from '@/components/AgencyLeadStageSettings';import BaselineStages from './baseline-stages';
+    import LeadTable from '@/components/LeadsContent';import LeadDetail from '@/components/LeadDetailContent';import BaselineLeadTable from './baseline-leads';import StatusModal from '@/components/ClientStatusModal';import StageSettings from '@/components/AgencyLeadStageSettings';import BaselineStages from './baseline-stages';
     import {AGENCY_LEAD_CONTEXT} from '@/lib/constants/lead-configs';import {id} from './adapters';
     const root=createRoot(document.getElementById('root'));
     const lead={id:id(10),contact_first_name:'Synthetic',contact_last_name:'Lead',contact_email:'',contact_phone:'',company_name:'',service_type:'',service_states:[],stage:'new',source:'Other',price:30,retainer_amount:null,retainer_paid_date:null,installments:null,installment_amount:null,signed_date:null,notes:'',branch_id:id(1),branch_name:'Main'};
@@ -52,7 +55,9 @@ test.beforeAll(async () => {
     const stageBase={color:'bg-gray-100 text-gray-600',is_entry:false,is_won:false,is_lost:false};
     const stages=[{...stageBase,id:'entry',key:'new',label:'New',sort_order:0,is_entry:true},{...stageBase,id:'contacted',key:'contacted',label:'Contacted',sort_order:10},{...stageBase,id:'quoted',key:'quoted',label:'Quoted',sort_order:20},{...stageBase,id:'won',key:'closed_signed',label:'Closed - Won',sort_order:90,is_won:true},{...stageBase,id:'lost',key:'closed_not_signed',label:'Closed - Lost',sort_order:91,is_lost:true}];
     function StatusHarness(){const [open,setOpen]=React.useState(false);return React.createElement('div',null,React.createElement('button',{onClick:()=>setOpen(true)},'Change status'),open?React.createElement(StatusModal,{patientId:id(10),currentStatus:'in_progress',onClose:()=>setOpen(false),onSaved:status=>{window.intakeReview.savedStatus=status;setOpen(false)}}):null)}
+    window.mountLeadTable=baseline=>root.render(React.createElement(baseline?BaselineLeadTable:LeadTable,{key:String(baseline),leads:[{...lead,lead_type:'patient',status:'active',created_at:'2026-01-01T00:00:00Z',lead_owner_id:null,proposal_sent_date:null}],context:{...AGENCY_LEAD_CONTEXT,agencyId:id(21)},branchesEnabled:true,initialSearch:'Synthetic',initialServiceType:'other',initialSource:'Phone'}));
     window.mountStatus=()=>root.render(React.createElement(StatusHarness));
+    window.mountLeadDetail=()=>root.render(React.createElement(LeadDetail,{lead:{...lead,lead_type:'patient',agency_id:id(21),status:'active',created_at:'2026-01-01T00:00:00Z',stage:'closed_signed'},context:AGENCY_LEAD_CONTEXT,notes:[],tasks:[],documents:[],currentUserId:id(20)}));
     window.mountIntake=mode=>root.render(mode.startsWith('stages')?React.createElement(mode==='stages-baseline'?BaselineStages:StageSettings,{key:mode,agencyId:id(21),initialStages:stages}):mode.startsWith('lead')?React.createElement(Lead,{key:mode,isOpen:true,onClose:done,onSuccess:done,context:AGENCY_LEAD_CONTEXT,branchesEnabled:true,canEditBranch:true,editLead:mode==='lead-edit'?lead:null}):React.createElement(mode==='client-baseline'?Baseline:Client,{key:mode,isOpen:true,onClose:done,onSuccess:done}));
   `)
   const alias: Record<string, string> = { 'next/navigation$': adapters, 'next-auth/react$': adapters, '@/lib/form-validation-toast$': adapters }
@@ -95,6 +100,15 @@ test('client intake accepts names alone and keyboard submission', async ({ page 
   expect(await page.evaluate(() => (window as any).intakeReview.writes)).toEqual([{ kind: 'client', data: expect.objectContaining({ first_name: 'Synthetic', last_name: 'Client', email_address: '', street_address: '' }) }])
 })
 
+test('lead conversion navigates straight to the new client without another form',async({page})=>{
+  await page.evaluate(()=>(window as any).mountLeadDetail())
+  await page.getByRole('button',{name:'Convert to Client',exact:true}).focus()
+  await page.keyboard.press('Enter')
+  await expect.poll(()=>page.evaluate(()=>(window as any).intakeReview.routes)).toEqual(['/pages/agency/clients/96000000-0000-4000-8000-000000000030'])
+  expect(await page.evaluate(()=>(window as any).intakeReview.writes)).toEqual([{kind:'direct-conversion',data:{leadId:'96000000-0000-4000-8000-000000000010',confirmPossibleDuplicate:false}}])
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+})
+
 test('supplied invalid email is associated inline; a server error keeps entered values', async ({ page }) => {
   await page.evaluate(() => (window as any).mountIntake('client'))
   await page.getByLabel('First Name').fill('Synthetic')
@@ -113,28 +127,29 @@ test('supplied invalid email is associated inline; a server error keeps entered 
   await expect(page.getByLabel('First Name')).toHaveValue('Synthetic')
 })
 
-test('lead creation selects an agency branch using the keyboard and saves Price', async ({ page }) => {
+test('lead creation selects an agency branch using the keyboard without a Price field', async ({ page }) => {
   await page.evaluate(() => (window as any).mountIntake('lead'))
   await expect(page.getByLabel(/^Branch/)).toBeEnabled()
   await page.getByLabel('First Name').fill('Synthetic')
   await page.getByLabel('Last Name').fill('Lead')
   await page.getByLabel('Branch', { exact: true }).focus()
   await page.keyboard.press('End'); await page.keyboard.press('Enter')
-  await page.getByLabel('Price ($)', { exact: true }).fill('125.50')
+  await expect(page.getByLabel('Price ($)', { exact: true })).toHaveCount(0)
   await page.getByRole('button', { name: 'Add Lead', exact: true }).click()
   await expect.poll(() => page.evaluate(() => (window as any).intakeReview.writes.length)).toBe(1)
-  expect(await page.evaluate(() => (window as any).intakeReview.writes[0])).toMatchObject({ kind: 'lead', data: { branchId: '96000000-0000-4000-8000-000000000002', price: 125.50 } })
+  expect(await page.evaluate(() => (window as any).intakeReview.writes[0])).toMatchObject({ kind: 'lead', data: { branchId: '96000000-0000-4000-8000-000000000002' } })
+  expect(await page.evaluate(() => (window as any).intakeReview.writes[0].data)).not.toHaveProperty('price')
   expect(await page.evaluate(() => (window as any).intakeReview.options)).toBe(1)
 })
 
-test('existing lead Price is editable to zero while its branch is preserved', async ({ page }) => {
+test('existing agency lead preserves its stored Price by omitting it from edits', async ({ page }) => {
   await page.evaluate(() => (window as any).mountIntake('lead-edit'))
-  await expect(page.getByLabel('Price ($)', { exact: true })).toHaveValue('30')
+  await expect(page.getByLabel('Price ($)', { exact: true })).toHaveCount(0)
   await expect(page.getByLabel(/^Branch/)).toBeEnabled()
-  await page.getByLabel('Price ($)', { exact: true }).fill('0')
   await page.getByRole('button', { name: 'Save Changes', exact: true }).click()
   await expect.poll(() => page.evaluate(() => (window as any).intakeReview.writes.length)).toBe(1)
-  expect(await page.evaluate(() => (window as any).intakeReview.writes[0])).toMatchObject({ kind: 'edit', data: { branchId: '96000000-0000-4000-8000-000000000001', price: 0 } })
+  expect(await page.evaluate(() => (window as any).intakeReview.writes[0])).toMatchObject({ kind: 'edit', data: { branchId: '96000000-0000-4000-8000-000000000001' } })
+  expect(await page.evaluate(() => (window as any).intakeReview.writes[0].data)).not.toHaveProperty('price')
 })
 
 test('synthetic before/after client form retains field order and removes optional required markers', async ({ page }, testInfo) => {
@@ -151,7 +166,7 @@ test('synthetic before/after client form retains field order and removes optiona
 
 test('stage reorder arrows use visible blue, darker hover and keyboard activation with unchanged locked stages', async ({ page }, testInfo) => {
   await page.evaluate(() => (window as any).mountIntake('stages-baseline'))
-  await expect(page.getByRole('button', { name: 'Closed - Won', exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Closed \u2013 Signed', exact: true })).toBeVisible()
   await page.screenshot({ path: testInfo.outputPath('synthetic-stages-before.png'), fullPage: true })
   await page.evaluate(() => (window as any).mountIntake('stages'))
   await expect(page.getByRole('button', { name: 'Closed – Signed', exact: true })).toBeDisabled()
@@ -211,4 +226,28 @@ test('cancel leaves status untouched; failed save keeps the dialog and entered r
   expect(await page.evaluate(()=>(window as any).intakeReview.savedStatus)).toBeUndefined()
   await page.keyboard.press('Escape')
   await expect(page.getByRole('dialog')).toHaveCount(0)
+})
+
+
+test('lead toolbar contains the branch filter and keeps search/filters while hiding Price',async({page})=>{
+  await page.evaluate(()=>(window as any).mountLeadTable(true))
+  await expect(page.getByRole('columnheader',{name:'Price',exact:true})).toBeVisible()
+  await page.screenshot({path:test.info().outputPath('synthetic-lead-table-before.png')})
+  await page.evaluate(()=>(window as any).mountLeadTable(false))
+  await expect(page.getByRole('columnheader',{name:'Price',exact:true})).toHaveCount(0)
+  const branch=page.getByRole('combobox',{name:'Filter leads by branch'})
+  await expect(branch).toBeVisible()
+  await expect(branch.getByRole('option',{name:'West',exact:true})).toHaveCount(1)
+  await expect.poll(()=>page.evaluate(()=>(window as any).intakeReview.options)).toBe(1)
+  await branch.focus()
+  await page.keyboard.press('ArrowDown');await page.keyboard.press('ArrowDown');await page.keyboard.press('Enter')
+  await expect(branch).toHaveValue('96000000-0000-4000-8000-000000000002')
+  await expect.poll(()=>page.evaluate(()=>(window as any).intakeReview.routes.length)).toBeGreaterThan(0)
+  const url=new URL(await page.evaluate(()=>(window as any).intakeReview.routes.at(-1)),'https://app.example.test')
+  expect(url.searchParams.get('branch')).toBe('96000000-0000-4000-8000-000000000002')
+  expect(url.searchParams.get('q')).toBe('Synthetic')
+  expect(url.searchParams.get('serviceType')).toBe('other')
+  expect(url.searchParams.get('source')).toBe('Phone')
+  expect(url.searchParams.has('page')).toBe(false)
+  await page.screenshot({path:test.info().outputPath('synthetic-lead-table-after.png')})
 })

@@ -36,12 +36,10 @@ export async function contractBillingOptionsAction() {
 export async function saveClientContractAction(input: unknown) {
   const parsed = serviceContractEditorFormSchema.safeParse(input)
   if (!parsed.success) return { success: false as const, fieldErrors: zodErrorToFieldErrors(parsed.error), error: 'Check the highlighted fields.' }
-  const { id, ...data } = parsed.data
-  // Effective date, unit, service type and weekly hours remain immutable on existing contracts.
-  const result = id ? await updateContractDetails(id, {
-    contract_name: data.contract_name, bill_rate: data.bill_rate, end_date: data.end_date,
-    note: data.note, bill_mileage: data.bill_mileage, mileage_bill_rate_per_mile: data.mileage_bill_rate_per_mile,
-  }) : await createServiceContract(data)
+  const { id, status, ...data } = parsed.data
+  const { patient_id, billing_code_id: _billingCode, ...editable } = data
+  // Identity, tenant and billing code are never reassigned through this editor.
+  const result = id ? await updateContractDetails(id, {...editable, status}, patient_id) : await createServiceContract(data)
   if (result.error || !result.data) return { success: false as const, error: result.error?.message ?? 'Unable to save contract.' }
   invalidate()
   return { success: true as const, data: result.data }

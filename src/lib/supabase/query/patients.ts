@@ -1,3 +1,5 @@
+import { CLIENT_LIST_PAGE_SIZE } from '@/lib/client-list'
+import { ageFromDateOfBirth } from '@/lib/age-from-date-of-birth'
 import { agencyBranchesEnabled } from '@/lib/agency-branches'
 import type { ClientListSortKey } from '@/lib/client-list'
 import sql from '@/db'
@@ -115,14 +117,18 @@ export type GetPatientsByAgencyIdOpts = {
   status?: string
 }
 
-/** Current authorized agency page; sorting/filtering precede LIMIT, with a stable ID tie-break.
+/** Current authorized agency page: at most 50 list-only rows, never medical/document payloads.
+ * Sorting/filtering precede LIMIT, with a stable ID tie-break.
  * The separate count query does not load representative or branch metadata. */
 export async function getPatientsByAgencyId(
   agencyId: string,
   opts?: GetPatientsByAgencyIdOpts
 ) {
-  const page     = opts?.page     ?? 0
-  const pageSize = opts?.pageSize ?? 50
+  const requestedPage = opts?.page ?? 0
+  const requestedSize = opts?.pageSize ?? CLIENT_LIST_PAGE_SIZE
+  const page = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 0
+  const pageSize = Number.isFinite(requestedSize)
+    ? Math.min(CLIENT_LIST_PAGE_SIZE, Math.max(1, Math.trunc(requestedSize))) : CLIENT_LIST_PAGE_SIZE
   const from = page * pageSize
   const searchTerm = opts?.search?.trim() ?? ''
   const statusFilter = opts?.status && opts.status !== 'all' ? opts.status : null
@@ -158,8 +164,10 @@ export async function getPatientsByAgencyId(
 
     const [dataRows, countRows] = await Promise.all([
       sql`
-        SELECT p.*,
-          ${showBranch ? sql`branch.name AS branch_name,` : sql``}
+        SELECT p.id, p.agency_id, p.first_name, p.last_name, p.date_of_birth,
+          p.gender, p.class, p.phone_number, p.email_address, p.emergency_contact_name,
+          p.emergency_phone, p.status, p.created_at,
+          ${showBranch ? sql`p.branch_id, branch.name AS branch_name,` : sql``}
           COALESCE(
             (
               SELECT json_agg(json_build_object(
@@ -192,7 +200,9 @@ export async function getPatientsByAgencyId(
     ])
 
     return {
-      data: normalizeDatabaseRows(dataRows, PATIENT_TEMPORAL_CONTRACT) as unknown as any[],
+      data: normalizeDatabaseRows(dataRows, PATIENT_TEMPORAL_CONTRACT).map(row => ({
+        ...row, age: ageFromDateOfBirth(row.date_of_birth as string | null),
+      })) as unknown as any[],
       count: countRows[0]?.count ?? 0,
       error: null,
     }
@@ -355,12 +365,23 @@ export async function getPatientByIdAndOwnerIds(patientId: string, ownerIds: str
 }
 
 /** Get patient by id and agency_id (agency-wide detail page access). */
-export async function getPatientByIdAndAgencyId(patientId: string, agencyId: string) {
+export async function getPatientByIdAndAgencyId(patientId: string, agencyId: string, options?: {tab:string}) {
   try {
     const rows = await sql`
-      SELECT p.*,
+      SELECT ${options ? sql`p.id,p.agency_id,p.first_name,p.last_name,p.date_of_birth,p.gender,p.class,p.status,p.created_at,
+        p.street_address,p.city,p.state,p.zip_code,p.phone_number,p.email_address,p.login_access,
+        (SELECT n.id FROM public.patients n WHERE n.agency_id=p.agency_id
+          AND (coalesce(n.last_name,''),coalesce(n.first_name,''),n.id)<(coalesce(p.last_name,''),coalesce(p.first_name,''),p.id)
+          ORDER BY coalesce(n.last_name,'') DESC,coalesce(n.first_name,'') DESC,n.id DESC LIMIT 1) AS previous_client_id,
+        (SELECT n.id FROM public.patients n WHERE n.agency_id=p.agency_id
+          AND (coalesce(n.last_name,''),coalesce(n.first_name,''),n.id)>(coalesce(p.last_name,''),coalesce(p.first_name,''),p.id)
+          ORDER BY coalesce(n.last_name,''),coalesce(n.first_name,''),n.id LIMIT 1) AS next_client_id,
+        ${agencyBranchesEnabled()?sql`p.branch_id,`:sql``}
+        ${options.tab==='overview'?sql`p.emergency_contact_name,p.emergency_phone,`:sql``}
+        ${options.tab==='medical'?sql`p.primary_diagnosis,p.current_medications,p.allergies,`:sql``}
+        ${options.tab==='documents'?sql`p.documents`:sql`NULL::jsonb AS documents`}` : sql`p.*`},
         ${agencyBranchesEnabled() ? sql`branch.name AS branch_name,` : sql``}
-        COALESCE(
+        ${options ? sql`'[]'::json AS patients_representatives` : sql`COALESCE(
           (
             SELECT json_agg(json_build_object(
               'id', r.id,
@@ -373,7 +394,7 @@ export async function getPatientByIdAndAgencyId(patientId: string, agencyId: str
             WHERE r.patient_id = p.id
           ),
           '[]'
-        ) AS patients_representatives
+        ) AS patients_representatives`}
       FROM patients p
       ${agencyBranchesEnabled() ? sql`LEFT JOIN public.agency_branches branch ON branch.id = p.branch_id AND branch.agency_id = p.agency_id` : sql``}
       WHERE p.id = ${patientId}

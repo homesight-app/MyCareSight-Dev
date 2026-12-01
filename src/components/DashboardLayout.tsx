@@ -3,7 +3,6 @@
 import { useState, useEffect } from 'react'
 import { usePathname } from 'next/navigation'
 import {
-  Home,
   UserCircle,
   Users,
   UserCog,
@@ -97,7 +96,6 @@ export default function DashboardLayout({
   }
 
   const allOwnerItems: (MenuItemDef & { capability?: CapabilityKey })[] = [
-    { href: '/pages/agency',                  label: 'Home',           icon: Home,          title: 'Home' },
     { href: '/pages/agency/leads',            label: 'Leads',          icon: Target,        title: 'Leads',          capability: 'client_management' },
     { href: '/pages/agency/clients',          label: 'Clients',        icon: UserCircle,    title: 'Clients',        capability: 'client_management' },
     { href: '/pages/agency/certifications',   label: 'Certifications', icon: Award,         title: 'Certifications', capability: 'agency_compliance' },

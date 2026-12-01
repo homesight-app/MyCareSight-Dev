@@ -98,7 +98,10 @@ async function applyThroughRunner() {
     },
     {
       json: (value: unknown) => JSON.stringify(value),
-      unsafe: async (sql: string) => (await db.exec(sql)).at(-1)?.rows ?? [],
+      unsafe: async (sql: string) => {
+        const results = (await db.exec(sql)).map(result => Object.assign(result.rows, { columns: result.fields }))
+        return results.length === 1 ? results[0] : results
+      },
       begin: async (run: (transaction: unknown) => Promise<unknown>) => {
         await db.exec('BEGIN')
         try { const result = await run(tag); await db.exec('COMMIT'); return result }
@@ -119,6 +122,7 @@ async function applyThroughRunner() {
       migrationsDirectory: control.migrationsDirectory,
       readTargetConfiguration: () => control.readTargetConfiguration(environment),
       validateMigrationControl: control.validateMigrationControl,
+      extractVerifierRows: control.extractVerifierRows,
       validateVerifierRows: (...args: unknown[]) => {
         control.validateVerifierRows(...args)
         if (forceVerifierFailure) throw new Error('Synthetic verifier failure')

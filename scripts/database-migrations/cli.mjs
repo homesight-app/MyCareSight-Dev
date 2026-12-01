@@ -6,6 +6,7 @@ import {
   migrationsDirectory,
   readTargetConfiguration,
   validateMigrationControl,
+  extractVerifierRows,
   validateVerifierRows,
 } from './migration-control.mjs'
 
@@ -144,7 +145,7 @@ async function applyMigration(transaction, migration, target) {
   await transaction.unsafe(migrationSql)
   const verifierResult = await transaction.unsafe(verifierSql)
   validateVerifierRows(
-    Array.from(verifierResult),
+    extractVerifierRows(verifierResult, migration.id),
     migration.verifierExpectations,
     migration.id
   )

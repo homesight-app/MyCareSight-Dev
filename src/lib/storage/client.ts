@@ -63,13 +63,17 @@ export async function uploadFile(
 /** Remove one or more blobs from an Azure Blob Storage container. */
 export async function removeFiles(
   bucket: string,
-  paths: string[]
+  paths: string[],
+  options?: { strict?: boolean }
 ): Promise<{ error: Error | null }> {
   if (paths.length === 0) return { error: null }
   try {
     const container = containerClient(bucket)
     await measureStorageOperation('delete', 'unknown', () =>
-      Promise.all(paths.map(p => container.deleteBlob(p).catch(() => null)))
+      Promise.all(paths.map(p => container.deleteBlob(p).catch(error => {
+        if (options?.strict && (error as { statusCode?: number })?.statusCode !== 404) throw error
+        return null
+      })))
     )
     return { error: null }
   } catch (err) {

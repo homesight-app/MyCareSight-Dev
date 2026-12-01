@@ -1,3 +1,4 @@
+import { approvedProjection } from '@/lib/database-projection'
 import sql from '@/db'
 import { normalizeDatabaseRow, normalizeDatabaseRows } from '@/lib/database-date-contract'
 
@@ -558,7 +559,8 @@ export async function getApplicationsByAssignedExpertIdSelect(
   select = 'id, application_name, state, status, progress_percentage, created_at'
 ) {
   try {
-    const rows = await sql.unsafe(`SELECT ${select} FROM applications WHERE assigned_expert_id = $1 ORDER BY created_at DESC`, [expertUserId])
+    const columns = approvedProjection(select, 'id, application_name, state, status, progress_percentage, created_at, company_owner_id')
+    const rows = await sql`SELECT ${sql(columns)} FROM applications WHERE assigned_expert_id = ${expertUserId} ORDER BY created_at DESC`
     return { data: normalizeApplicationRows(rows) as unknown as any[], error: null }
   } catch (err) {
     return { data: null, error: err as Error }

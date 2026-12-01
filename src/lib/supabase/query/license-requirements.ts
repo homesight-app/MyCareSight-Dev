@@ -1,3 +1,4 @@
+import { approvedProjection } from '@/lib/database-projection'
 import sql from '@/db'
 
 const LR_STEPS_COLUMNS = 'id, license_requirement_id, step_name, step_order, description, created_at, is_expert_step, phase, estimated_days, is_required, instructions'
@@ -641,7 +642,8 @@ export async function getLicenseTypesByState(state: string) {
 /** Get license types ordered by state then name (optional select for list page). */
 export async function getLicenseTypesOrderedByStateAndName(select = LICENSE_TYPES_COLUMNS) {
   try {
-    const rows = await sql.unsafe(`SELECT ${select} FROM license_types ORDER BY state ASC, name ASC`)
+    const columns = approvedProjection(select, LICENSE_TYPES_COLUMNS)
+    const rows = await sql`SELECT ${sql(columns)} FROM license_types ORDER BY state ASC, name ASC`
     return { data: rows as unknown as any[], error: null }
   } catch (err) {
     return { data: null, error: err as Error }
@@ -653,7 +655,8 @@ export async function getLicenseTypesActive(
   select = LICENSE_TYPES_COLUMNS
 ) {
   try {
-    const rows = await sql.unsafe(`SELECT ${select} FROM license_types WHERE is_active = true ORDER BY state ASC, name ASC`)
+    const columns = approvedProjection(select, LICENSE_TYPES_COLUMNS)
+    const rows = await sql`SELECT ${sql(columns)} FROM license_types WHERE is_active = true ORDER BY state ASC, name ASC`
     return { data: rows as unknown as any[], error: null }
   } catch (err) {
     return { data: null, error: err as Error }

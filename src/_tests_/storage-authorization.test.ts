@@ -129,6 +129,20 @@ test('an active platform expert can download an agency document they are allowed
   expect(await authorizeStoredObject(STORAGE_BUCKET.AGENCY, `${AGENCY}/synthetic.pdf`)).not.toBeNull()
 })
 
+test('pre-creation license uploads require an active platform actor and an existing agency', async () => {
+  expect(await authorizeStorageUpload('license-creation-document', AGENCY)).toBeNull()
+  login(STAFF)
+  expect(await authorizeStorageUpload('license-creation-document', AGENCY)).toBeNull()
+  login(ADMIN)
+  expect(await authorizeStorageUpload('license-creation-document', AGENCY)).toMatchObject({
+    agencyId: AGENCY, recordId: AGENCY, tableName: 'agencies', bucket: 'application-documents',
+    pathPrefix: `agency-${AGENCY}/license-uploads/`,
+  })
+  expect(await authorizeStorageUpload('license-creation-document', id(999))).toBeNull()
+  await db.query(`UPDATE user_profiles SET is_active=false WHERE id=$1`, [ADMIN])
+  expect(await authorizeStorageUpload('license-creation-document', AGENCY)).toBeNull()
+})
+
 test('the upload repository locks and reads one exact agency/object without leaking a different agency record', async () => {
   await db.exec('BEGIN')
   try {

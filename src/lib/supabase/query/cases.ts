@@ -1,3 +1,4 @@
+import { approvedProjection } from '@/lib/database-projection'
 import sql from '@/db'
 import { normalizeDatabaseRow, normalizeDatabaseRows } from '@/lib/database-date-contract'
 
@@ -64,9 +65,9 @@ export async function getCasesByClientIds(
 ) {
   if (clientIds.length === 0) return { data: [], error: null }
   try {
-    // select parameter is a trusted column list (not user input); use sql.unsafe only for this internal use
+    const columns = approvedProjection(select, 'id, case_id, client_id, business_name, owner_name, state, status, progress_percentage, expert_id, documents_count, steps_count, last_activity, started_date, created_at, updated_at')
     const rows = await sql`
-      SELECT ${sql.unsafe(select)} FROM cases WHERE client_id = ANY(${clientIds as any}) LIMIT 500
+      SELECT ${sql(columns)} FROM cases WHERE client_id = ANY(${clientIds as any}) LIMIT 500
     `
     return { data: normalizeDatabaseRows(rows, CASE_TEMPORAL_CONTRACT) as unknown as any[], error: null }
   } catch (err) {

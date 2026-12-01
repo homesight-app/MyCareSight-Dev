@@ -1,3 +1,4 @@
+import { approvedProjection } from '@/lib/database-projection'
 import sql from '@/db'
 
 type ExpertStateRow = {
@@ -114,7 +115,8 @@ export async function getLicensingExpertsByUserIds(userIds: string[]) {
 export async function getLicensingExpertsByIds(ids: string[], select = 'id, user_id, first_name, last_name') {
   if (ids.length === 0) return { data: [], error: null }
   try {
-    const rows = await sql`SELECT ${sql.unsafe(select)} FROM licensing_experts WHERE id IN ${sql(ids)}`
+    const columns = approvedProjection(select, LICENSING_EXPERTS_COLUMNS)
+    const rows = await sql`SELECT ${sql(columns)} FROM licensing_experts WHERE id IN ${sql(ids)}`
     return { data: rows as unknown as any[], error: null }
   } catch (err) {
     return { data: null, error: { message: err instanceof Error ? err.message : String(err), code: '', details: '', hint: '', name: 'Error' } }

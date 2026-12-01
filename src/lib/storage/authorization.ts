@@ -256,6 +256,17 @@ export async function authorizeStorageUpload(
     return null
   }
 
+  if (purpose === 'license-creation-document') {
+    if (!['admin', 'expert'].includes(actor.role)) return null
+    const rows = await sql<{ id: string }[]>`
+      SELECT id FROM public.agencies WHERE id = ${resourceId}::uuid LIMIT 1
+    `
+    return rows[0] ? {
+      agencyId: resourceId, recordId: resourceId, tableName: 'agencies',
+      bucket: STORAGE_BUCKET.APPLICATION, pathPrefix: `agency-${resourceId}/license-uploads/`,
+    } : null
+  }
+
   if (purpose === 'agency-document') {
     const rows = await sql<{ id: string }[]>`
       SELECT agency.id FROM public.agencies agency

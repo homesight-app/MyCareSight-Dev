@@ -1,4 +1,8 @@
 import sql from '@/db'
+import { withActorContext } from '@/db'
+import { lockLicenseDocumentUpload } from '@/lib/repositories/license-document-uploads'
+import { STORAGE_BUCKET, STORAGE_UPLOAD_MAX_BYTES } from '@/lib/storage/contracts'
+import { licenseDocumentCommitSchema } from '@/lib/schemas/license-document-upload'
 import { normalizeDatabaseRow, normalizeDatabaseRows } from '@/lib/database-date-contract'
 
 const LICENSE_COLS = 'id, company_owner_id, state, license_name, license_number, status, activated_date, expiry_date, renewal_due_date, created_at, updated_at, agency_id, issuing_body, first_issued_date, previous_version_id, category_id, subcategory_id'
@@ -26,17 +30,94 @@ export async function insertLicenseReturning(
 }
 
 /** Insert a license_document. */
-export async function insertLicenseDocument(
-  data: Record<string, unknown>
-) {
+class LicenseDocumentCommitError extends Error {}
+
+export async function insertLicenseDocument(data: Record<string, unknown>) {
   try {
-    await sql`INSERT INTO license_documents ${sql(data, ...Object.keys(data) as any)}`
+    const parsed = licenseDocumentCommitSchema.safeParse(data)
+    if (!parsed.success)
+      throw new LicenseDocumentCommitError('Invalid license document.')
+    const { getSession } = await import('@/lib/auth')
+    const session = await getSession()
+    if (!session)
+      throw new LicenseDocumentCommitError(
+        'Not authenticated or invalid document.'
+      )
+    const path = parsed.data.document_url
+    await withActorContext(session.user.id, async () => {
+      await sql`SELECT set_config('app.current_user_role', ${session.profile?.role ?? ''}, true),
+        set_config('app.current_agency_id', ${session.profile?.agency_id ?? ''}, true)`
+      const { authorizeStorageUpload } = await import('@/lib/storage/authorization')
+      const authorized = await authorizeStorageUpload(
+        'license-document',
+        parsed.data.license_id
+      )
+      if (!authorized)
+        throw new LicenseDocumentCommitError('Document not authorized.')
+      await lockLicenseDocumentUpload(path)
+      const creationAgency = /^agency-([0-9a-f-]{36})\/license-uploads\//i.exec(
+        path
+      )?.[1]
+      if (creationAgency) {
+        const [license] =
+          await sql`SELECT id FROM public.licenses WHERE id = ${data.license_id as string}::uuid
+          AND agency_id = ${creationAgency}::uuid LIMIT 1`
+        if (!license)
+          throw new LicenseDocumentCommitError(
+            'Upload does not belong to this agency.'
+          )
+      }
+      const uploadLicense = /^([0-9a-f-]{36})\/[0-9a-f-]{36}\.[a-z0-9]+$/i.exec(
+        path
+      )?.[1]
+      // The existing single-document action still generates license-{id}/... keys.
+      // Those keys need the same parent check; other arbitrary prefixes are not uploads.
+      const legacyLicense = /^license-([0-9a-f-]{36})\/[^/]+$/i.exec(path)?.[1]
+      if (!creationAgency && !uploadLicense && !legacyLicense)
+        throw new LicenseDocumentCommitError('Invalid license document.')
+      const parentLicense = uploadLicense ?? legacyLicense
+      if (
+        parentLicense &&
+        parentLicense.toLowerCase() !== parsed.data.license_id.toLowerCase()
+      )
+        throw new LicenseDocumentCommitError(
+          'Upload does not belong to this license.'
+        )
+      // A cleanup that wins the lock must prevent a late commit referencing deleted bytes.
+      if (
+        /^agency-[0-9a-f-]+\/license-uploads\//i.test(path) ||
+        /^[0-9a-f-]{36}\/[0-9a-f-]{36}\.[a-z0-9]+$/i.test(path)
+      ) {
+        const { getFileMetadata } = await import('@/lib/storage/client')
+        if (
+          !(await getFileMetadata(
+            STORAGE_BUCKET.APPLICATION,
+            path,
+            STORAGE_UPLOAD_MAX_BYTES
+          ))
+        ) {
+          throw new LicenseDocumentCommitError(
+            'Upload is unavailable. Upload the file again.'
+          )
+        }
+      }
+      await sql`INSERT INTO license_documents ${sql(parsed.data, ...(Object.keys(parsed.data) as any))}`
+      await sql`INSERT INTO public.audit_log(agency_id,table_name,record_id,action,performed_by_user_id,details)
+        VALUES (${authorized.agencyId}::uuid,'license_documents',${parsed.data.license_id}::uuid,'CREATE',${session.user.id}::uuid,
+          ${JSON.stringify({ operation: 'commit_license_document' })}::jsonb)`
+    })
     return { data: null, error: null }
   } catch (err) {
-    return { data: null, error: err as Error }
+    return {
+      data: null,
+      error: new Error(
+        err instanceof LicenseDocumentCommitError
+          ? err.message
+          : 'Unable to save license document.'
+      ),
+    }
   }
 }
-
 /** Update license by id (e.g. expiry_date). */
 export async function updateLicenseById(
   licenseId: string,

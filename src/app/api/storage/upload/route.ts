@@ -8,6 +8,7 @@ import { reportUploadFailure } from '@/lib/storage/diagnostics'
 import { STORAGE_UPLOAD_FILE_EXTENSIONS, STORAGE_UPLOAD_MAX_BYTES, type UploadPurpose } from '@/lib/storage/contracts'
 import { STORAGE_BUCKET } from '@/lib/storage/contracts'
 import { findAgencyDocumentUpload, lockAgencyDocumentUpload } from '@/lib/repositories/agency-documents'
+import { cleanupLicenseUpload, LicenseUploadCleanupError } from '@/lib/storage/license-upload-cleanup'
 
 const MAX_MULTIPART_REQUEST_BYTES = STORAGE_UPLOAD_MAX_BYTES + 256 * 1024
 const PURPOSES = new Set<UploadPurpose>([
@@ -102,6 +103,16 @@ export async function DELETE(request: Request) {
   const claim = readStorageCleanupToken(body.cleanupToken)
   if (!claim || claim.actorId !== session.user.id || claim.path !== body.path) {
     return Response.json({ error: 'Not found' }, { status: 404 })
+  }
+
+  if (claim.bucket === STORAGE_BUCKET.APPLICATION && ['agencies', 'licenses'].includes(claim.tableName)) {
+    try {
+      await cleanupLicenseUpload(body)
+      return Response.json({ success: true })
+    } catch (error) {
+      return Response.json({ error: error instanceof LicenseUploadCleanupError ? error.message : 'File cleanup failed' },
+        { status: error instanceof LicenseUploadCleanupError ? error.status : 500 })
+    }
   }
 
   if (claim.bucket === STORAGE_BUCKET.AGENCY) {

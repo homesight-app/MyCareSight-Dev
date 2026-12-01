@@ -1,3 +1,4 @@
+import { CLIENT_STATUSES, type ClientStatus } from '@/lib/client-status'
 /**
  * Normalize a freshly inserted patient row into the agency clients table row shape (including age).
  */
@@ -32,7 +33,7 @@ export interface ClientsListPatient {
   representative_2_name: string | null
   representative_2_relationship: string | null
   representative_2_phone: string | null
-  status: 'active' | 'inactive' | 'pending'
+  status: ClientStatus
   created_at: string
   patients_representatives: RepresentativeEmbed[]
 }
@@ -44,7 +45,7 @@ export function mapInsertedPatientToListPatient(raw: Record<string, unknown>): C
     ? databaseDate(raw.date_of_birth)
     : ''
 
-  const st = raw.status === 'inactive' || raw.status === 'pending' ? raw.status : 'active'
+  const st: ClientStatus = CLIENT_STATUSES.includes(raw.status as ClientStatus) ? raw.status as ClientStatus : 'in_progress'
 
   return {
     id: String(raw.id ?? ''),

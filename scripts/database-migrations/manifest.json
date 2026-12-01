@@ -177,6 +177,51 @@
         "production",
         "environment-base"
       ]
+    },
+    {
+      "id": "047",
+      "name": "agency-lead-outcomes",
+      "file": "047-agency-lead-outcomes.sql",
+      "verifier": "047-verify-agency-lead-outcomes.sql",
+      "checksumSha256": "d2e7d29d217d05b89d712160a03a4d57f0e6151d13bebf995004086c0c7183b9",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": [
+          "stages_needing_update",
+          "ambiguous_stages",
+          "legacy_lead_codes",
+          "unmapped_outcome_leads"
+        ]
+      },
+      "environments": [
+        "development",
+        "uat",
+        "production-staging",
+        "production",
+        "environment-base"
+      ]
+    },
+    {
+      "id": "048",
+      "name": "client-lifecycle-statuses",
+      "file": "048-client-lifecycle-statuses.sql",
+      "verifier": "048-verify-client-lifecycle-statuses.sql",
+      "checksumSha256": "70b530dd23d30ae0d61cd7a149c9bfa2b8c106e65cc3684fbc450f90bfe1cb2a",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": [
+          "invalid_client_statuses"
+        ]
+      },
+      "environments": [
+        "development",
+        "uat",
+        "production-staging",
+        "production",
+        "environment-base"
+      ]
     }
   ]
 }

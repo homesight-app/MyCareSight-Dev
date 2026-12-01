@@ -4,6 +4,7 @@ import { assertAgencyReportsPageAccess } from '@/lib/agency-reports-access'
 import { readAgencyLeadStageCounts } from '@/lib/repositories/agency-lead-reads'
 import * as q from '@/lib/supabase/query'
 import PageHeader from '@/components/ui/PageHeader'
+import { AGENCY_LEAD_OUTCOME_LABELS } from '@/lib/constants/lead-configs'
 
 export default async function LeadPipelineReportPage() {
   const session = await getSession()
@@ -53,7 +54,7 @@ export default async function LeadPipelineReportPage() {
         </div>
         <div className="bg-white rounded-xl border border-gray-200 p-5 text-center">
           <p className="text-3xl font-bold text-red-600">{lostTotal}</p>
-          <p className="text-sm text-gray-500 mt-1">Lost</p>
+          <p className="text-sm text-gray-500 mt-1">{AGENCY_LEAD_OUTCOME_LABELS.notSigned}</p>
         </div>
       </div>
 
@@ -107,7 +108,7 @@ export default async function LeadPipelineReportPage() {
       {lostStages.length > 0 && (
         <div className="bg-white rounded-xl border border-gray-200 overflow-hidden">
           <div className="px-5 py-4 border-b border-gray-100">
-            <h2 className="text-sm font-semibold text-gray-900">Lost / Closed</h2>
+            <h2 className="text-sm font-semibold text-gray-900">{AGENCY_LEAD_OUTCOME_LABELS.notSigned}</h2>
           </div>
           <table className="min-w-full divide-y divide-gray-100">
             <thead className="bg-gray-50">

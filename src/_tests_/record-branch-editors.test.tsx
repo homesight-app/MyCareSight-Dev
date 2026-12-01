@@ -107,6 +107,29 @@ test('platform sales lead edit does not load or show agency branch choices', asy
   expect(branchOptionsAction).not.toHaveBeenCalled()
 })
 
+test('the agency list Add Lead entry point passes branch availability to its existing modal', async () => {
+  render(<LeadsContent leads={[]} context={AGENCY_LEAD_CONTEXT} branchesEnabled />)
+  expect(branchOptionsAction).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: 'Add Lead' }))
+  await waitFor(() => expect(screen.getByLabelText('Branch')).toBeEnabled())
+  expect(branchOptionsAction).toHaveBeenCalledTimes(1)
+  expect(screen.getByLabelText('Price ($)')).toBeInTheDocument()
+})
+
+test('agency list fallback tab counts use the new closed outcome codes', () => {
+  const fixture = { ...lead, lead_type: 'patient', status: 'active', created_at: '2026-01-01T00:00:00Z', lead_owner_id: null, proposal_sent_date: null }
+  const common = { color: 'bg-gray-100 text-gray-600', is_entry: false, is_won: false, is_lost: false }
+  render(<LeadsContent leads={[fixture, { ...fixture, id: main, stage: 'closed_signed' }, { ...fixture, id: west, stage: 'closed_not_signed' }]}
+    context={AGENCY_LEAD_CONTEXT} stages={[
+      { ...common, id: 'new', key: 'new', label: 'New', sort_order: 0, is_entry: true },
+      { ...common, id: 'signed', key: 'closed_signed', label: 'Closed – Signed', sort_order: 90, is_won: true },
+      { ...common, id: 'not-signed', key: 'closed_not_signed', label: 'Closed – Not Signed', sort_order: 91, is_lost: true },
+    ]} />)
+  expect(screen.getByRole('button', { name: /^Active\s*1$/ })).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: /^Closed – Signed\s*1$/ })).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: /^Closed – Not Signed\s*1$/ })).toBeInTheDocument()
+})
+
 test('the existing lead table shows Branch and reuses accessible server sorting without fetching options', () => {
   const row = { ...lead, lead_type: 'patient', status: 'active', created_at: '2026-01-01T00:00:00Z', lead_owner_id: null, proposal_sent_date: null }
   render(<LeadsContent leads={[row]} context={AGENCY_LEAD_CONTEXT} branchesEnabled />)

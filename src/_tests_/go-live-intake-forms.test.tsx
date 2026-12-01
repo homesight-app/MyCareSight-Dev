@@ -1,0 +1,135 @@
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import AddNewClientModal from '@/components/AddNewClientModal'
+import AddLeadModal from '@/components/AddLeadModal'
+import { createCareRecipientAction } from '@/app/actions/patients'
+import { convertPatientLeadToClientAction, createLead, updateLead } from '@/app/actions/leads'
+import { branchOptionsAction } from '@/app/actions/agency-branches'
+import { AGENCY_LEAD_CONTEXT, ADMIN_LEAD_CONTEXT } from '@/lib/constants/lead-configs'
+
+jest.mock('@/app/actions/patients', () => ({ createCareRecipientAction: jest.fn() }))
+jest.mock('@/app/actions/users', () => ({ createAgencyAdminAccount: jest.fn() }))
+jest.mock('@/app/actions/leads', () => ({
+  createLead: jest.fn(), updateLead: jest.fn(), convertPatientLeadToClientAction: jest.fn(), updatePatientLeadDetailsAction: jest.fn(),
+  getLeadCollaboratorOptionsAction: jest.fn().mockResolvedValue({ data: [], currentUserId: null }),
+}))
+jest.mock('@/app/actions/agency-branches', () => ({ branchOptionsAction: jest.fn() }))
+jest.mock('@/app/actions/agencies', () => ({ getActiveAgencyOptionsAction: jest.fn().mockResolvedValue({ data: [] }) }))
+jest.mock('@/app/actions/agency-lead-stages', () => ({ getAgencyLeadStagesAction: jest.fn().mockResolvedValue({ data: [] }) }))
+jest.mock('@/app/actions/agency-people', () => ({ getPeopleForAgency: jest.fn().mockResolvedValue({ keyStaff: [] }) }))
+jest.mock('@/lib/form-validation-toast', () => ({ showValidationToast: jest.fn(), showSuccessToast: jest.fn() }))
+jest.mock('next/navigation', () => ({ useRouter: () => ({ refresh: jest.fn() }) }))
+
+const main = '10000000-0000-4000-8000-000000000001', west = '10000000-0000-4000-8000-000000000002'
+const lead = {
+  id: main, contact_first_name: 'Synthetic', contact_last_name: 'Lead', contact_email: '', contact_phone: '',
+  company_name: '', service_type: '', service_states: [], stage: 'new', source: 'Other', price: 30,
+  retainer_amount: null, retainer_paid_date: null, installments: null, installment_amount: null,
+  signed_date: null, notes: '', branch_id: main, branch_name: 'Main',
+}
+
+beforeEach(() => {
+  jest.clearAllMocks()
+  jest.mocked(createCareRecipientAction).mockResolvedValue({ success: true, patient: { id: main } })
+  jest.mocked(createLead).mockResolvedValue({ error: null, leadId: main })
+  jest.mocked(updateLead).mockResolvedValue({ error: null })
+  jest.mocked(branchOptionsAction).mockResolvedValue({ success: true, data: [
+    { id: main, name: 'Main', status: 'active', is_default: true },
+    { id: west, name: 'West', status: 'active', is_default: false },
+  ] })
+})
+
+function fillNames() {
+  fireEvent.change(screen.getByLabelText(/First Name/), { target: { value: 'Synthetic' } })
+  fireEvent.change(screen.getByLabelText(/Last Name/), { target: { value: 'Intake' } })
+}
+
+test('names-only client creation uses the shared schema, with only the two name controls required', async () => {
+  const success = jest.fn()
+  render(<AddNewClientModal isOpen onClose={jest.fn()} onSuccess={success} />)
+  expect([...document.querySelectorAll('[required]')].map(element => element.id)).toEqual(['first_name', 'last_name'])
+  fillNames()
+  fireEvent.click(screen.getByRole('button', { name: 'Add Client' }))
+  await waitFor(() => expect(createCareRecipientAction).toHaveBeenCalledWith(expect.objectContaining({ first_name: 'Synthetic', last_name: 'Intake', phone_number: '', email_address: '', street_address: '' })))
+  expect(success).toHaveBeenCalledWith({ id: main })
+})
+
+test('empty names and invalid optional email are inline errors and never submit', async () => {
+  render(<AddNewClientModal isOpen onClose={jest.fn()} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Add Client' }))
+  await screen.findByText('First name is required.')
+  expect(screen.getByText('Last name is required.')).toBeInTheDocument()
+  fillNames()
+  fireEvent.change(screen.getByLabelText('Email Address'), { target: { value: 'invalid' } })
+  fireEvent.blur(screen.getByLabelText('Email Address'))
+  await waitFor(() => expect(screen.getByLabelText('Email Address')).toHaveAttribute('aria-invalid', 'true'))
+  fireEvent.click(screen.getByRole('button', { name: 'Add Client' }))
+  expect(createCareRecipientAction).not.toHaveBeenCalled()
+})
+
+test('server field errors preserve entered client data; reopening starts a fresh form', async () => {
+  jest.mocked(createCareRecipientAction).mockResolvedValueOnce({ success: false, fieldErrors: { first_name: ['Synthetic server validation'] } })
+  const view = render(<AddNewClientModal isOpen onClose={jest.fn()} />)
+  fillNames()
+  fireEvent.click(screen.getByRole('button', { name: 'Add Client' }))
+  await screen.findByText('Synthetic server validation')
+  expect(screen.getByLabelText(/First Name/)).toHaveValue('Synthetic')
+  view.rerender(<AddNewClientModal isOpen={false} onClose={jest.fn()} />)
+  view.rerender(<AddNewClientModal isOpen onClose={jest.fn()} />)
+  expect(screen.getByLabelText(/First Name/)).toHaveValue('')
+})
+
+test('lead conversion retains duplicate confirmation and clears it when the information changes', async () => {
+  jest.mocked(convertPatientLeadToClientAction).mockResolvedValue({ success: false, error: 'Synthetic duplicate', requiresDuplicateConfirmation: true })
+  render(<AddNewClientModal isOpen onClose={jest.fn()} conversionLeadId={main} prefill={{ firstName: 'Synthetic', lastName: 'Lead' }} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Convert to In-Progress' }))
+  await screen.findByRole('button', { name: 'Convert Anyway' })
+  fireEvent.change(screen.getByLabelText('City'), { target: { value: 'Synthetic City' } })
+  expect(screen.getByRole('button', { name: 'Convert to In-Progress' })).toBeInTheDocument()
+  expect(createCareRecipientAction).not.toHaveBeenCalled()
+})
+
+test('new agency lead lazily loads branch choices and submits selected branch plus Price', async () => {
+  const view = render(<AddLeadModal isOpen={false} onClose={jest.fn()} onSuccess={jest.fn()} context={AGENCY_LEAD_CONTEXT} branchesEnabled />)
+  expect(branchOptionsAction).not.toHaveBeenCalled()
+  view.rerender(<AddLeadModal isOpen onClose={jest.fn()} onSuccess={jest.fn()} context={AGENCY_LEAD_CONTEXT} branchesEnabled />)
+  await waitFor(() => expect(screen.getByLabelText('Branch')).toBeEnabled())
+  expect(branchOptionsAction).toHaveBeenCalledTimes(1)
+  expect(screen.getByLabelText('Branch')).toHaveValue('')
+  fillNames()
+  fireEvent.change(screen.getByLabelText('Branch'), { target: { value: west } })
+  fireEvent.change(screen.getByLabelText('Price ($)'), { target: { value: '45.25' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Add Lead' }))
+  await waitFor(() => expect(createLead).toHaveBeenCalledWith(expect.objectContaining({ branchId: west, price: 45.25, leadType: 'patient' })))
+  expect(screen.queryByText('Retainer ($)')).not.toBeInTheDocument()
+})
+
+test('default branch can be restored after selecting another branch and blank Price remains null', async () => {
+  render(<AddLeadModal isOpen onClose={jest.fn()} onSuccess={jest.fn()} context={AGENCY_LEAD_CONTEXT} branchesEnabled />)
+  await waitFor(() => expect(screen.getByLabelText('Branch')).toBeEnabled())
+  fillNames()
+  fireEvent.change(screen.getByLabelText('Branch'), { target: { value: west } })
+  fireEvent.change(screen.getByLabelText('Branch'), { target: { value: '' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Add Lead' }))
+  await waitFor(() => expect(createLead).toHaveBeenCalledWith(expect.objectContaining({ branchId: undefined, price: null })))
+})
+
+test('agency lead editing displays persisted Price, saves zero, and clears it to null', async () => {
+  const view = render(<AddLeadModal isOpen onClose={jest.fn()} onSuccess={jest.fn()} context={AGENCY_LEAD_CONTEXT} editLead={lead} />)
+  expect(screen.getByLabelText('Price ($)')).toHaveValue(30)
+  fireEvent.change(screen.getByLabelText('Price ($)'), { target: { value: '0' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+  await waitFor(() => expect(updateLead).toHaveBeenLastCalledWith(main, expect.objectContaining({ price: 0 })))
+  view.rerender(<AddLeadModal isOpen onClose={jest.fn()} onSuccess={jest.fn()} context={AGENCY_LEAD_CONTEXT} editLead={{ ...lead, price: 0 }} />)
+  fireEvent.change(screen.getByLabelText('Price ($)'), { target: { value: '' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+  await waitFor(() => expect(updateLead).toHaveBeenLastCalledWith(main, expect.objectContaining({ price: null })))
+})
+
+test('platform lead keeps one Price field and feature-off agency lead does not load branches', () => {
+  const view = render(<AddLeadModal isOpen onClose={jest.fn()} onSuccess={jest.fn()} context={ADMIN_LEAD_CONTEXT} branchesEnabled />)
+  expect(screen.getAllByLabelText('Price ($)')).toHaveLength(1)
+  expect(screen.queryByLabelText(/Branch/)).not.toBeInTheDocument()
+  view.rerender(<AddLeadModal isOpen onClose={jest.fn()} onSuccess={jest.fn()} context={AGENCY_LEAD_CONTEXT} />)
+  expect(screen.queryByLabelText(/Branch/)).not.toBeInTheDocument()
+  expect(branchOptionsAction).not.toHaveBeenCalled()
+})

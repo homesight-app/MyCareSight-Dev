@@ -19,6 +19,8 @@ import { leadConversionSchema, patientLeadDetailsSchema } from '@/lib/schemas/pa
 import { zodErrorToFieldErrors } from '@/lib/validation'
 import { leadCreateSchema, leadUpdateSchema } from '@/lib/schemas/lead'
 import { BranchError, saveRecordAttributesWithBranch } from '@/lib/repositories/agency-branches'
+import { assertAgencyCapability } from '@/lib/feature-access'
+import { AGENCY_LEAD_OUTCOME_LABELS } from '@/lib/constants/lead-configs'
 
 type LeadCollaborator = {
   id: string
@@ -185,6 +187,7 @@ export async function getAdminLeadOwnerOptionsAction() {
 export async function createLead(payload: {
   leadType: 'agency' | 'patient'
   agencyId?: string
+  branchId?: string
   contactFirstName: string
   contactLastName: string
   contactEmail?: string
@@ -218,6 +221,8 @@ export async function createLead(payload: {
   }
   const agencyId = payload.leadType === 'patient' ? actor.agencyId : null
   if (payload.leadType === 'patient' && !agencyId) return { error: 'An active agency membership is required' }
+  const useBranches = payload.leadType === 'patient' && agencyBranchesEnabled()
+  if (payload.branchId !== undefined && !useBranches) return { error: 'Branch selection is not available for this lead.' }
 
   const ownerId = payload.leadOwnerId === undefined
     ? actor.id
@@ -229,23 +234,29 @@ export async function createLead(payload: {
   try {
     const data = await withUserContext(actor.id, actor.role, agencyId, async () => {
       const tx = sql
-      const [created] = await tx<{ id: string }[]>`
+      if (agencyId) await assertAgencyCapability(agencyId, 'client_management')
+      if (payload.branchId !== undefined) {
+        const [branch] = await tx`SELECT id FROM public.agency_branches
+          WHERE id = ${payload.branchId}::uuid AND agency_id = ${agencyId}::uuid AND status = 'active' FOR SHARE`
+        if (!branch) throw new BranchError('Choose an active branch belonging to your agency.')
+      }
+      const [created] = await tx<{ id: string; branch_id?: string }[]>`
         INSERT INTO leads (
           lead_type, agency_id, created_by, assigned_to,
           contact_first_name, contact_last_name, contact_email, contact_phone,
           company_name, service_type, stage, price,
           retainer_amount, retainer_paid_date, installments, installment_amount,
           signed_date, notes, source, converted_agency_id, lead_owner_id,
-          service_states, status, updated_at
+          service_states, status, updated_at ${useBranches ? sql`, branch_id` : sql``}
         ) VALUES (
           ${payload.leadType}, ${agencyId}, ${actor.id}, ${payload.assignedTo ?? null},
           ${payload.contactFirstName}, ${payload.contactLastName}, ${payload.contactEmail ?? null}, ${payload.contactPhone ?? null},
           ${payload.companyName ?? null}, ${payload.serviceType ?? null}, ${payload.stage ?? 'new'}, ${payload.price ?? null},
           ${payload.retainerAmount ?? null}, ${payload.retainerPaidDate ?? null}, ${payload.installments ?? null}, ${payload.installmentAmount ?? null},
           ${payload.signedDate ?? null}, ${payload.notes ?? null}, ${payload.source ?? null}, ${payload.convertedAgencyId ?? null}, ${ownerId},
-          ${payload.serviceStates ?? null}, 'active', ${new Date().toISOString()}
+          ${payload.serviceStates ?? null}, 'active', ${new Date().toISOString()} ${useBranches ? sql`, ${payload.branchId ?? null}::uuid` : sql``}
         )
-        RETURNING id
+        RETURNING id ${useBranches ? sql`, branch_id` : sql``}
       `
       if (!created) throw new Error('Insert failed')
       await tx`
@@ -253,7 +264,7 @@ export async function createLead(payload: {
           agency_id, table_name, record_id, action, performed_by_user_id, details
         ) VALUES (
           ${agencyId}::uuid, 'leads', ${created.id}::uuid, 'ASSIGN_OWNER', ${actor.id}::uuid,
-          ${tx.json({ owner_user_id: ownerId, operation: 'lead_created' })}::jsonb
+          ${tx.json({ owner_user_id: ownerId, operation: 'lead_created', ...(useBranches ? { branch_id: created.branch_id } : {}) })}::jsonb
         )
       `
       return created
@@ -262,6 +273,7 @@ export async function createLead(payload: {
     revalidateLeadPaths()
     return { error: null, leadId: data.id }
   } catch (err: any) {
+    if (err instanceof BranchError) return { error: 'Check the highlighted fields.', fieldErrors: { branchId: [err.message] } }
     return { error: 'Failed to create lead. Refresh before retrying.' }
   }
 }
@@ -844,7 +856,7 @@ export async function convertPatientLeadToClientAction(input: unknown): Promise<
         LIMIT 1
       `
       if (wonStage && lead.stage !== wonStage.key) {
-        return { success: false, error: 'Move the lead to the won stage before converting it to a client' }
+        return { success: false, error: `Move the lead to ${AGENCY_LEAD_OUTCOME_LABELS.signed} before converting it to a client` }
       }
       const email = parsed.data.email?.trim() || null
       const phone = parsed.data.phone?.trim() || null
@@ -872,7 +884,7 @@ export async function convertPatientLeadToClientAction(input: unknown): Promise<
         ) VALUES (
           ${agencyId}::uuid, ${parsed.data.firstName}, ${parsed.data.lastName}, ${phone ?? ''}, ${email ?? ''},
           ${parsed.data.streetAddress ?? ''}, ${parsed.data.city ?? ''}, ${parsed.data.state ?? ''}, ${parsed.data.zipCode ?? ''},
-          '', '', 'pending' ${agencyBranchesEnabled() ? sql`, (SELECT branch_id FROM public.leads WHERE id = ${parsed.data.leadId}::uuid AND agency_id = ${agencyId}::uuid)` : sql``}
+          '', '', 'in_progress' ${agencyBranchesEnabled() ? sql`, (SELECT branch_id FROM public.leads WHERE id = ${parsed.data.leadId}::uuid AND agency_id = ${agencyId}::uuid)` : sql``}
         ) RETURNING *
       `
       if (details?.poc_name?.trim()) {
@@ -908,7 +920,7 @@ export async function convertPatientLeadToClientAction(input: unknown): Promise<
         ) VALUES (
           ${agencyId}::uuid, ${patient.id}::uuid, 'leads', ${parsed.data.leadId}::uuid,
           'CONVERT_TO_CLIENT', ${session.user.id}::uuid,
-          ${sql.json({ document_count: documentCount?.count ?? 0, client_status: 'pending', duplicate_override: Boolean(duplicate) })}::jsonb
+          ${sql.json({ document_count: documentCount?.count ?? 0, client_status: 'in_progress', duplicate_override: Boolean(duplicate) })}::jsonb
         )
       `
       const representatives = details?.poc_name?.trim()

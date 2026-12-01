@@ -24,6 +24,7 @@ const pgError = (err: unknown) => ({
 /** Insert a patient and return the new row shaped like agency client list reads (with representatives). */
 export async function insertPatient(data: Record<string, unknown>) {
   try {
+    data = { ...data, status: 'in_progress' }
     const keys = Object.keys(data) as (keyof typeof data)[]
     const rows = await sql`
       INSERT INTO patients ${sql(data as Record<string, unknown>, ...keys)}
@@ -216,12 +217,9 @@ export async function getPatientCountsByAgencyId(agencyId: string, branchId?: st
 
 /** Update patient status by id. */
 export async function updatePatientStatus(patientId: string, status: string) {
-  try {
-    await sql`UPDATE patients SET status = ${status} WHERE id = ${patientId}`
-    return { data: null, error: null }
-  } catch (err) {
-    return { data: null, error: pgError(err) }
-  }
+  void patientId
+  void status
+  return { data: null, error: { message: 'Use the client status-change workflow.', code: '', details: '', hint: '', name: 'Error' } }
 }
 
 /** Update patient login_access by id. */
@@ -240,6 +238,9 @@ export async function updatePatient(
   data: { first_name?: string; last_name?: string; gender?: string | null; date_of_birth?: string }
 ) {
   try {
+    if (Object.keys(data).some(key => !['first_name', 'last_name', 'gender', 'date_of_birth'].includes(key))) {
+      throw new Error('Unsupported patient field. Use the dedicated workflow.')
+    }
     const keys = Object.keys(data) as (keyof typeof data)[]
     await sql`UPDATE patients SET ${sql(data as Record<string, unknown>, ...keys)} WHERE id = ${patientId}`
     return { data: null, error: null }
@@ -254,6 +255,9 @@ export async function updatePatientMedical(
   data: { primary_diagnosis?: string | null; current_medications?: string | null; allergies?: string | null }
 ) {
   try {
+    if (Object.keys(data).some(key => !['primary_diagnosis', 'current_medications', 'allergies'].includes(key))) {
+      throw new Error('Unsupported patient field. Use the dedicated workflow.')
+    }
     const keys = Object.keys(data) as (keyof typeof data)[]
     await sql`UPDATE patients SET ${sql(data as Record<string, unknown>, ...keys)} WHERE id = ${patientId}`
     return { data: null, error: null }

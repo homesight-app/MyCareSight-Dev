@@ -7,7 +7,11 @@ import { assignRecordBranches, branchOptions, changeBranchState, getRecordBranch
 import { getLeadStageCounts } from '@/lib/supabase/query/leads'
 import { getPatientsByAgencyId, getPatientCountsByAgencyId } from '@/lib/supabase/query/patients'
 import { getApplicationsWithProgramsPaginated } from '@/lib/supabase/query/playbooks'
-import { convertPatientLeadToClientAction, updateLead } from '@/app/actions/leads'
+import { convertPatientLeadToClientAction, createLead, updateLead } from '@/app/actions/leads'
+import { createCareRecipientAction } from '@/app/actions/patients'
+import * as queries from '@/lib/supabase/query'
+import { assertAgencyCapability } from '@/lib/feature-access'
+import { revalidatePath } from 'next/cache'
 import { branchFormSchema } from '@/lib/schemas/agency-branches'
 import { saveRecordAttributesWithBranch } from '@/lib/repositories/agency-branches'
 import { saveClientPersonalInfo } from '@/lib/repositories/client-personal-info'
@@ -16,8 +20,12 @@ import { getPatientByIdAndAgencyId } from '@/lib/supabase/query/patients'
 
 jest.mock('server-only', () => ({}), { virtual: true })
 jest.mock('@/lib/auth', () => ({ getSession: jest.fn() }))
-jest.mock('next/cache', () => ({ revalidatePath: jest.fn() }))
-jest.mock('@/lib/supabase/query', () => ({}))
+jest.mock('next/cache', () => ({ revalidatePath: jest.fn(), revalidateTag: jest.fn() }))
+jest.mock('@/lib/supabase/query', () => ({
+  insertPatient: jest.fn((...args: unknown[]) => jest.requireActual('@/lib/supabase/query/patients').insertPatient(...args)),
+  insertPatientAddress: jest.fn((...args: unknown[]) => jest.requireActual('@/lib/supabase/query/patient-addresses').insertPatientAddress(...args)),
+  insertAuditLog: jest.fn((...args: unknown[]) => jest.requireActual('@/lib/supabase/query/audit-log').insertAuditLog(...args)),
+}))
 jest.mock('@/lib/storage', () => ({ STORAGE_BUCKET: {} }))
 jest.mock('@/lib/storage/client', () => ({ removeFiles: jest.fn() }))
 jest.mock('@/lib/feature-access', () => ({ assertAgencyCapability: jest.fn().mockResolvedValue(undefined) }))
@@ -27,6 +35,11 @@ jest.mock('@/db', () => {
   const tag = (strings: TemplateStringsArray, ...values: unknown[]) => {
     if (!Array.isArray(strings)) {
       const fields = Object.entries(strings)
+      if (values.length) return {
+        strings: fields.map(([key], index) => index === 0
+          ? `(${fields.map(([column]) => `"${column}"`).join(', ')}) VALUES (` : ', ').concat([')']),
+        values: fields.map(([, value]) => value),
+      }
       return { strings: fields.map(([key], index) => `${index ? ', ' : ''}"${key}" = `).concat(['']), values: fields.map(([, value]) => value) }
     }
     return { strings, values,
@@ -107,6 +120,10 @@ beforeAll(async () => {
       ADD COLUMN proposal_sent_date date, ADD COLUMN service_states text[];
     ALTER TABLE patients ADD COLUMN street_address text, ADD COLUMN city text, ADD COLUMN state text, ADD COLUMN zip_code text,
       ADD COLUMN emergency_contact_name text, ADD COLUMN emergency_phone text;
+    ALTER TABLE patients ADD COLUMN primary_diagnosis text, ADD COLUMN current_medications text, ADD COLUMN allergies text;
+    CREATE TABLE patient_addresses(id uuid DEFAULT gen_random_uuid(), patient_id uuid REFERENCES patients,
+      agency_id uuid, label text, street_address text, city text, state text, zip_code text, is_primary boolean);
+    GRANT SELECT, INSERT ON patient_addresses TO mycaresight_app;
     CREATE TABLE agency_lead_stages(agency_id uuid, key text, is_won boolean);
     CREATE TABLE patient_lead_details(lead_id uuid, poc_name text, poc_phone text, poc_relationship text, poc_email text);
     CREATE TABLE lead_documents(lead_id uuid);
@@ -165,6 +182,20 @@ test('backfills defaults and office metadata without assigning platform sales le
   expect((await db.query(`SELECT branch_id FROM leads WHERE id=$1`, [id(21)])).rows[0]).toMatchObject({ branch_id: null })
 })
 
+test('agency active pagination/counts exclude both new closed outcome codes while specific stage filters still find them', async () => {
+  await branchOptions()
+  await db.query(`INSERT INTO leads(id,agency_id,lead_type,stage) VALUES
+    ($1,$3,'patient','closed_signed'),($2,$3,'patient','closed_not_signed')`, [id(801), id(802), AGENCY])
+  expect(await getLeadStageCounts({ leadType: 'patient', agencyId: AGENCY })).toEqual({
+    all: 3, active: 1, archived: 0, new: 1, closed_signed: 1, closed_not_signed: 1,
+  })
+  const active = await getLeadsPaginated({ leadType: 'patient', agencyId: AGENCY, stageFilter: 'active', page: 0, pageSize: 50 })
+  expect(active.data).toMatchObject([{ id: LEAD }])
+  expect(active.count).toBe(1)
+  const notSigned = await getLeadsPaginated({ leadType: 'patient', agencyId: AGENCY, stageFilter: 'closed_not_signed', page: 0, pageSize: 50 })
+  expect(notSigned.data).toMatchObject([{ id: id(802) }])
+})
+
 test('branch editing preserves legacy full state names as well as abbreviations', async () => {
   const parsed = branchFormSchema.parse({ ...form, state: 'California' })
   const branch = await saveBranch(parsed)
@@ -209,7 +240,19 @@ test('the actual lead conversion action preserves a non-default branch instead o
   const result = await convertPatientLeadToClientAction({ leadId: LEAD, firstName: 'Synthetic', lastName: 'Intake' })
   expect(result.success).toBe(true)
   expect(result.patient?.branch_id).toBe(west)
+  expect(result.patient?.status).toBe('in_progress')
   expect((await db.query('SELECT converted_client_id, status FROM leads WHERE id=$1', [LEAD])).rows[0]).toMatchObject({ converted_client_id: result.patient?.id, status: 'archived' })
+})
+
+test.each(['closed_signed', 'closed_not_signed'])('the actual conversion gate recognizes %s using its configured outcome flag', async stage => {
+  await db.exec('RESET ROLE')
+  await db.query("INSERT INTO agency_lead_stages(agency_id,key,is_won) VALUES ($1,'closed_signed',true),($1,'closed_not_signed',false)", [AGENCY])
+  await db.query('UPDATE leads SET stage=$1 WHERE id=$2', [stage, LEAD])
+  await db.exec('SET LOCAL ROLE mycaresight_app')
+  jest.mocked(getSession).mockResolvedValue({ user: { id: OWNER }, profile: { role: 'company_owner', agency_id: AGENCY } } as Awaited<ReturnType<typeof getSession>>)
+  const result = await convertPatientLeadToClientAction({ leadId: LEAD, firstName: 'Synthetic', lastName: 'Intake' })
+  expect(result.success).toBe(stage === 'closed_signed')
+  if (stage === 'closed_not_signed') expect(result.error).toContain('Closed – Signed')
 })
 
 test('coordinators retain agency-wide reads but cannot manage branches or assignments', async () => {
@@ -648,4 +691,93 @@ test('the actual Edit Lead action commits attributes and branch and returns safe
   const result = await updateLead(LEAD, { contactFirstName: 'Rejected', branchId: main })
   expect(result.error).toBe('Failed to update lead. Refresh before retrying.')
   expect((await getLeadById(LEAD)).data).toMatchObject({ contact_first_name: 'Synthetic revised', branch_id: west })
+})
+
+
+describe('go-live minimal client and lead creation', () => {
+  beforeEach(async () => { await branchOptions() })
+  const minimumClient = { first_name: 'Synthetic', last_name: 'Intake' }
+  const minimumLead = { leadType: 'patient' as const, contactFirstName: 'Synthetic', contactLastName: 'Prospect', leadOwnerId: null }
+
+  test('creates a names-only client with a default branch, no fabricated date or empty address record', async () => {
+    const result = await createCareRecipientAction({ ...minimumClient, agency_id: OTHER, status: 'inactive', branch_id: id(999) })
+    expect(result.success).toBe(true)
+    expect(result.patient).toMatchObject({ ...minimumClient, agency_id: AGENCY, branch_id: main, date_of_birth: null, status: 'in_progress' })
+    expect((await db.query('SELECT * FROM patient_addresses')).rows).toHaveLength(0)
+    const audit = (await db.query<{details: unknown}>('SELECT details FROM audit_log WHERE record_id=$1', [result.patient!.id])).rows
+    expect(audit).toEqual([{ details: { operation: 'create_client' } }])
+  })
+
+  test('requires both trimmed names and validates supplied optional contact information before writing', async () => {
+    for (const invalid of [{ ...minimumClient, first_name: '  ' }, { ...minimumClient, last_name: '' }, { ...minimumClient, email_address: 'invalid' }, { ...minimumClient, phone_number: '123' }, { ...minimumClient, date_of_birth: '2026-02-30' }]) {
+      const result = await createCareRecipientAction(invalid)
+      expect(result.success).toBe(false)
+      expect(result.fieldErrors).toBeDefined()
+    }
+    expect((await db.query('SELECT count(*)::int AS count FROM patients')).rows[0]).toEqual({ count: 1 })
+  })
+
+  test('saves an optional partial address in the same agency and rolls back client creation on address failure', async () => {
+    const result = await createCareRecipientAction({ ...minimumClient, street_address: 'Synthetic Street' })
+    expect(result.success).toBe(true)
+    expect((await db.query('SELECT patient_id,agency_id,city FROM patient_addresses')).rows).toEqual([{ patient_id: result.patient!.id, agency_id: AGENCY, city: '' }])
+    jest.mocked(queries.insertPatientAddress).mockResolvedValueOnce({ data: null, error: { message: 'Synthetic failure', code: '', details: '', hint: '', name: 'Error' } })
+    expect((await createCareRecipientAction({ ...minimumClient, street_address: 'Another synthetic street' })).success).toBe(false)
+    expect((await db.query('SELECT count(*)::int AS count FROM patients')).rows[0]).toEqual({ count: 2 })
+  })
+
+  test('audit failure rolls back the client; cache failure after commit does not report a failed save', async () => {
+    jest.mocked(queries.insertAuditLog).mockResolvedValueOnce({ error: new Error('Synthetic audit failure') })
+    expect((await createCareRecipientAction(minimumClient)).success).toBe(false)
+    expect((await db.query('SELECT count(*)::int AS count FROM patients')).rows[0]).toEqual({ count: 1 })
+    jest.mocked(revalidatePath).mockImplementationOnce(() => { throw new Error('Synthetic cache failure') })
+    expect((await createCareRecipientAction(minimumClient)).success).toBe(true)
+  })
+
+  test('client creation fails closed for missing membership, unauthenticated users and unavailable capability', async () => {
+    await db.exec('RESET ROLE')
+    await db.query("UPDATE user_agency_roles SET status='pending' WHERE user_id=$1", [OWNER])
+    await db.exec('SET LOCAL ROLE mycaresight_app')
+    expect((await createCareRecipientAction(minimumClient)).success).toBe(false)
+    jest.mocked(getSession).mockResolvedValue(null)
+    expect((await createCareRecipientAction(minimumClient)).success).toBe(false)
+    login(COORDINATOR)
+    jest.mocked(assertAgencyCapability).mockRejectedValueOnce(new Error('Synthetic capability denied'))
+    expect((await createCareRecipientAction(minimumClient)).success).toBe(false)
+    expect((await db.query('SELECT count(*)::int AS count FROM patients')).rows[0]).toEqual({ count: 1 })
+  })
+
+  test('new agency leads persist the selected branch and price including zero; omitted branch uses the default', async () => {
+    const branch = await saveBranch(form)
+    const selected = await createLead({ ...minimumLead, agencyId: OTHER, branchId: branch, price: 42.25 })
+    expect(selected.error).toBeNull()
+    const fallback = await createLead({ ...minimumLead, price: 0 })
+    expect(fallback.error).toBeNull()
+    const rows = (await db.query('SELECT agency_id,branch_id,price::float AS price FROM leads WHERE id=ANY($1::uuid[]) ORDER BY price', [[selected.leadId, fallback.leadId]])).rows
+    expect(rows).toEqual([{ agency_id: AGENCY, branch_id: main, price: 0 }, { agency_id: AGENCY, branch_id: branch, price: 42.25 }])
+  })
+
+  test.each(['closed_signed', 'closed_not_signed'])('new lead creation persists %s exactly as selected', async stage => {
+    const created = await createLead({ ...minimumLead, stage })
+    expect(created.error).toBeNull()
+    expect((await db.query('SELECT stage FROM leads WHERE id=$1', [created.leadId])).rows[0]).toEqual({ stage })
+  })
+
+  test('new lead branch rejects foreign, inactive and malformed choices without leaving a lead behind', async () => {
+    login(FOREIGN)
+    const foreign = await saveBranch(form)
+    login()
+    const inactive = await saveBranch(form)
+    await changeBranchState(inactive, 'deactivate')
+    for (const branchId of [foreign, inactive, 'invalid']) expect((await createLead({ ...minimumLead, branchId })).error).toBeTruthy()
+    expect((await db.query('SELECT count(*)::int AS count FROM leads')).rows[0]).toEqual({ count: 2 })
+  })
+
+  test('creation does not silently ignore a branch while the feature is off or for a platform sales lead', async () => {
+    delete process.env.AGENCY_BRANCHES_ENABLED
+    expect((await createLead({ ...minimumLead, branchId: main })).error).toBeTruthy()
+    process.env.AGENCY_BRANCHES_ENABLED = 'true'
+    login(id(4))
+    expect((await createLead({ ...minimumLead, leadType: 'agency', branchId: main })).error).toBeTruthy()
+  })
 })

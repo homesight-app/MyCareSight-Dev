@@ -1,4 +1,6 @@
 'use client'
+import ClientStatusModal from './ClientStatusModal'
+import { clientStatusLabel, type ClientStatus } from '@/lib/client-status'
 
 import ClientPersonalInfo from './ClientPersonalInfo'
 import ClientDetailTabs from './ClientDetailTabs'
@@ -235,7 +237,7 @@ interface SmallClient {
   representative_2_name: string | null
   representative_2_relationship: string | null
   representative_2_phone: string | null
-  status: 'active' | 'inactive' | 'pending'
+  status: ClientStatus
   login_access?: boolean
   documents?: PatientDocument[] | null
   created_at: string
@@ -780,6 +782,7 @@ export default function ClientDetailContent({ client, allClients, representative
   }
 
   const formatDate = (dateString: string) => {
+    if (!dateString) return 'N/A'
     const date = parseDateOnly(dateString)
     return date.toLocaleDateString('en-US', {
       month: 'long',
@@ -789,6 +792,7 @@ export default function ClientDetailContent({ client, allClients, representative
   }
 
   const formatShortDate = (dateString: string) => {
+    if (!dateString) return 'N/A'
     const date = parseDateOnly(dateString)
     return date.toLocaleDateString('en-US', {
       month: '2-digit',
@@ -805,23 +809,7 @@ export default function ClientDetailContent({ client, allClients, representative
     return toLocalDateString(d)
   }
 
-  const handleStatusToggle = async (newStatus: 'active' | 'inactive') => {
-    setClientStatus(newStatus)
-    
-    try {
-      const { error } = await q.updatePatientStatus(client.id, newStatus)
-
-      if (error) {
-        console.error('Error updating status:', error)
-        setClientStatus(client.status) // Revert on error
-      } else {
-        router.refresh()
-      }
-    } catch (error) {
-      console.error('Error updating status:', error)
-      setClientStatus(client.status) // Revert on error
-    }
-  }
+  const [statusModalOpen, setStatusModalOpen] = useState(false)
 
   const handleLoginAccessToggle = async (checked: boolean) => {
     setLoginAccess(checked)
@@ -3514,7 +3502,7 @@ export default function ClientDetailContent({ client, allClients, representative
                   ? 'bg-green-100 text-green-800' 
                   : 'bg-gray-100 text-gray-800'
               }`}>
-                {clientStatus === 'active' ? 'Active' : clientStatus === 'pending' ? 'Intake' : 'Inactive'}
+                {clientStatusLabel(clientStatus)}
               </span>
               {localClient.class && (
                 <span className="px-3 py-1 bg-blue-100 text-blue-800 text-xs font-semibold rounded">
@@ -3587,17 +3575,15 @@ export default function ClientDetailContent({ client, allClients, representative
                   <div className="flex items-center justify-between">
                     <div>
                       <p className="text-sm font-medium text-gray-900">Client Status</p>
-                      <p className="text-xs text-gray-500">Set whether this client is actively receiving care</p>
+                      <p className="text-xs text-gray-500">Manage the client lifecycle status</p>
                     </div>
-                    <label className="relative inline-flex items-center cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={clientStatus === 'active'}
-                        onChange={(e) => handleStatusToggle(e.target.checked ? 'active' : 'inactive')}
-                        className="sr-only peer"
-                      />
-                      <div className="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-blue-300 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-600"></div>
-                    </label>
+                    <Button variant="secondary" onClick={() => setStatusModalOpen(true)} aria-label="Change client status">
+                      {clientStatusLabel(clientStatus)}
+                    </Button>
+                    {statusModalOpen && <ClientStatusModal patientId={client.id} currentStatus={clientStatus}
+                      onClose={() => setStatusModalOpen(false)} onSaved={status => {
+                        setClientStatus(status); setStatusModalOpen(false); router.refresh()
+                      }} />}
                   </div>
                   {/* <div className="flex items-center justify-between">
                     <div>

@@ -1,6 +1,7 @@
 import { agencyBranchesEnabled } from '@/lib/agency-branches'
 import sql from '@/db'
 import { normalizeDatabaseRow, normalizeDatabaseRows } from '@/lib/database-date-contract'
+import { agencyLeadStageLabel, AGENCY_LEAD_OUTCOME_KEYS, AGENCY_LEAD_OUTCOME_LABELS, leadTerminalStageKeys, type AgencyLeadStage } from '@/lib/constants/lead-configs'
 
 const LEAD_TEMPORAL_CONTRACT = {
   dates: ['retainer_paid_date', 'signed_date', 'proposal_sent_date'] as const,
@@ -101,7 +102,7 @@ function buildLeadFilterFragments(opts: GetLeadsPaginatedOpts) {
   } else if (opts.stageFilter === 'active') {
     frags.push(sql`l.status = 'active'`)
     frags.push(sql`l.converted_at IS NULL`)
-    frags.push(sql`l.stage NOT IN ('on_hold', 'unresponsive', 'lost', 'signed')`)
+    frags.push(sql`l.stage <> ALL(${leadTerminalStageKeys(opts.leadType)}::text[])`)
   } else if (opts.stageFilter && opts.stageFilter !== 'all') {
     frags.push(sql`l.status = 'active'`)
     frags.push(sql`l.converted_at IS NULL`)
@@ -215,14 +216,14 @@ export async function getLeadStageCounts(
     `
 
     const allRows = rows as unknown as { stage: string; status: string; is_converted: boolean; row_count: number }[]
-    const TERMINAL = ['on_hold', 'unresponsive', 'lost', 'signed']
+    const terminalStages = leadTerminalStageKeys(opts.leadType)
     const counts: Record<string, number> = { all: 0, active: 0, archived: 0 }
     for (const row of allRows) {
       const count = Number(row.row_count)
       if (row.status === 'archived' || row.is_converted) counts.archived += count
       else {
         counts.all += count
-        if (!TERMINAL.includes(row.stage)) counts.active += count
+        if (!terminalStages.includes(row.stage)) counts.active += count
         counts[row.stage] = (counts[row.stage] ?? 0) + count
       }
     }
@@ -531,13 +532,13 @@ export async function getLeadNotesByLeadIds(leadIds: string[]) {
 
 export async function getAgencyLeadStages(agencyId: string) {
   try {
-    const rows = await sql`
+    const rows = await sql<AgencyLeadStage[]>`
       SELECT id, agency_id, key, label, color, sort_order, is_entry, is_won, is_lost, created_at
       FROM agency_lead_stages
       WHERE agency_id = ${agencyId}
       ORDER BY sort_order ASC
     `
-    return { data: rows as unknown as any[], error: null }
+    return { data: rows.map(stage => ({ ...stage, label: agencyLeadStageLabel(stage) })), error: null }
   } catch (err) {
     return { data: null, error: { message: err instanceof Error ? err.message : String(err), code: '', details: '', hint: '', name: 'Error' } }
   }
@@ -547,8 +548,8 @@ const DEFAULT_AGENCY_STAGES = [
   { key: 'new',         label: 'New',           color: 'bg-gray-100 text-gray-600',      sort_order: 0,  is_entry: true,  is_won: false, is_lost: false },
   { key: 'contacted',   label: 'Contacted',     color: 'bg-blue-100 text-blue-700',      sort_order: 10, is_entry: false, is_won: false, is_lost: false },
   { key: 'quoted',      label: 'Quoted',        color: 'bg-indigo-100 text-indigo-700',  sort_order: 20, is_entry: false, is_won: false, is_lost: false },
-  { key: 'closed_won',  label: 'Closed - Won',  color: 'bg-green-100 text-green-700',   sort_order: 90, is_entry: false, is_won: true,  is_lost: false },
-  { key: 'closed_lost', label: 'Closed - Lost', color: 'bg-red-100 text-red-600',       sort_order: 91, is_entry: false, is_won: false, is_lost: true  },
+  { key: AGENCY_LEAD_OUTCOME_KEYS.signed,    label: AGENCY_LEAD_OUTCOME_LABELS.signed,    color: 'bg-green-100 text-green-700', sort_order: 90, is_entry: false, is_won: true,  is_lost: false },
+  { key: AGENCY_LEAD_OUTCOME_KEYS.notSigned, label: AGENCY_LEAD_OUTCOME_LABELS.notSigned, color: 'bg-red-100 text-red-600',     sort_order: 91, is_entry: false, is_won: false, is_lost: true  },
 ]
 
 export async function seedDefaultAgencyLeadStages(agencyId: string) {

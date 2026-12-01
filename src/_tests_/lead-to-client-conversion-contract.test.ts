@@ -23,7 +23,7 @@ describe('lead-to-client intake conversion contract', () => {
     expect(action).toContain('convertPatientLeadToClientAction')
     expect(action).toContain('withUserContext')
     expect(action).toContain("'CONVERT_TO_CLIENT'")
-    expect(action).toContain("'', '', 'pending'")
+    expect(action).toContain("'', '', 'in_progress'")
     expect(action).toContain('FOR UPDATE')
     expect(action).not.toMatch(/emergency_phone, status, start_date/)
   })

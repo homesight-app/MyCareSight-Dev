@@ -11,7 +11,7 @@ export const leadFormSchema = z.object({
   branchId: z.uuid('Choose a valid branch').optional(),
   stage: z.string(),
   source: z.string(),
-  price: z.string().optional(),
+  price: z.string().optional().refine(value => !value?.trim() || Number.isFinite(Number(value)), 'Enter a valid price.'),
   retainerAmount: z.string().optional(),
   retainerPaidDate: z.string().optional(),
   installments: z.string().optional(),
@@ -41,7 +41,7 @@ export const leadUpdateSchema = leadFormSchema.pick({ contactFirstName: true, co
   proposalSentDate: z.string().nullable().optional(), serviceStates: z.array(z.string()).nullable().optional(),
 })
 
-export const leadCreateSchema = leadUpdateSchema.omit({ branchId: true }).extend({
+export const leadCreateSchema = leadUpdateSchema.extend({
   leadType: z.enum(['agency', 'patient']), agencyId: z.uuid().optional(),
   contactFirstName: leadFormSchema.shape.contactFirstName, contactLastName: leadFormSchema.shape.contactLastName,
   stage: z.string().optional(), notes: z.string().optional(), source: z.string().optional(),

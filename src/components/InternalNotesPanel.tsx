@@ -20,6 +20,7 @@ import type { InternalNoteSubjectType } from '@/lib/supabase/query/internal-note
 import { noteEditorSchema, type NoteEditorInput } from '@/lib/schemas/internal-notes'
 
 interface NoteRow {
+  is_status_reason?: boolean
   id: string
   content: string
   created_at: string
@@ -46,6 +47,7 @@ interface AssociatedNoteRow {
 }
 
 type UnifiedNote = {
+  is_status_reason?: boolean
   id: string
   content: string
   created_at: string
@@ -617,7 +619,8 @@ export default function InternalNotesPanel({
                   </span>
                 )}
               </div>
-              {note.source === 'direct' && canManage && editingId !== note.id && (
+              {note.source === 'direct' && note.is_status_reason && <span className="text-xs text-gray-500">Status history</span>}
+              {note.source === 'direct' && !note.is_status_reason && canManage && editingId !== note.id && (
                 <div className="flex items-center gap-1 flex-shrink-0">
                   <button
                     onClick={() => startEdit(note)}

@@ -1,3 +1,4 @@
+import { CLIENT_STATUSES } from '@/lib/client-status'
 import { z } from 'zod'
 import { agencyBranchesEnabled } from '@/lib/agency-branches'
 import { CLIENT_LIST_SORT_KEYS } from '@/lib/client-list'
@@ -32,7 +33,7 @@ export default async function ClientsPage({
 
   const page         = Math.max(0, parseInt(params.page ?? '0') || 0)
   const search       = params.q ?? ''
-  const statusFilter = params.status ?? 'active'
+  const statusFilter = z.enum([...CLIENT_STATUSES, 'all']).catch('active').parse(params.status === 'pending' ? 'in_progress' : params.status)
   const requestedSort = z.enum(CLIENT_LIST_SORT_KEYS).catch('created_at').parse(params.sortKey)
   const sortKey = requestedSort === 'branch_name' && !branchesEnabled ? 'created_at' : requestedSort
   const sortDir = params.sortDir === 'asc' ? 'asc' : 'desc'

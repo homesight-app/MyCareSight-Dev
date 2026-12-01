@@ -732,7 +732,7 @@ export default function LeadDetailContent({ lead, notes, tasks, documents, conte
                       <p className="mt-2 text-xs text-gray-400">
                         {context.conversionAction === 'agency'
                           ? 'Creates a shell agency record.'
-                          : 'Creates an Intake client and preserves this lead history.'}
+                          : 'Creates an In-Progress client and preserves this lead history.'}
                       </p>
                     </div>
                   )}

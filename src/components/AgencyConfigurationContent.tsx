@@ -359,7 +359,7 @@ export default function AgencyConfigurationContent({ initialConfig, agencyId, us
                   Lead Pipeline Stages
                 </h2>
                 <p className="text-sm text-gray-500 mt-1">
-                  Configure the stages your team uses to track patient leads. New, Closed&nbsp;–&nbsp;Won, and Closed&nbsp;–&nbsp;Lost are fixed; add custom stages in between.
+                  Configure the stages your team uses to track patient leads. New, Closed – Signed, and Closed – Not Signed are fixed; add custom stages in between.
                 </p>
               </div>
               <AgencyLeadStageSettings agencyId={agencyId} initialStages={stages} />

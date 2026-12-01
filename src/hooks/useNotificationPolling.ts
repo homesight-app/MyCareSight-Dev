@@ -26,6 +26,8 @@ export function useNotificationPolling({ enabled, scopeKey, dropdownOpen, loadBa
     let disposed = false
     let lastActivity = Date.now()
     let lastCompleted = Date.now()
+    let activityVersion = 0
+    let coveredActivity = 0
     let failures = 0
     let timer: ReturnType<typeof setTimeout> | undefined
     let focusTimer: ReturnType<typeof setTimeout> | undefined
@@ -37,17 +39,21 @@ export function useNotificationPolling({ enabled, scopeKey, dropdownOpen, loadBa
     const schedule = () => {
       clearTimeout(timer)
       if (disposed || !visible() || requests.badge || requests.dropdown) return
-      timer = setTimeout(() => { void refresh(latest.current.dropdownOpen ? 'dropdown' : 'badge') }, Math.max(0, interval() - (Date.now() - lastCompleted)))
+      if (!latest.current.dropdownOpen && activityVersion <= coveredActivity) return
+      timer = setTimeout(() => {
+        if (latest.current.dropdownOpen || activityVersion > coveredActivity) void refresh(latest.current.dropdownOpen ? 'dropdown' : 'badge')
+      }, Math.max(0, interval() - (Date.now() - lastCompleted)))
     }
     const refresh = (kind: Kind): Promise<boolean> => {
       if (disposed || !visible()) return Promise.resolve(false)
       const existing = requests[kind] ?? (kind === 'badge' ? requests.dropdown : undefined)
       if (existing) return existing
       clearTimeout(timer)
+      const startedActivity = activityVersion
       const request = Promise.resolve().then(() => disposed ? false : kind === 'dropdown' ? latest.current.loadDropdown() : latest.current.loadBadge())
         .catch(() => false)
         .then(success => {
-          if (!disposed) { lastCompleted = Date.now(); failures = success ? 0 : failures + 1 }
+          if (!disposed) { lastCompleted = Date.now(); coveredActivity = startedActivity; failures = success ? 0 : failures + 1 }
           return success
         }).finally(() => {
           delete requests[kind]
@@ -58,9 +64,9 @@ export function useNotificationPolling({ enabled, scopeKey, dropdownOpen, loadBa
     }
     runner.current = refresh
     const activity = () => {
-      const wasIdle = Date.now() - lastActivity >= NOTIFICATION_IDLE_AFTER_MS
       lastActivity = Date.now()
-      if (wasIdle) schedule()
+      activityVersion++
+      schedule()
     }
     const onReturn = () => {
       clearTimeout(focusTimer)

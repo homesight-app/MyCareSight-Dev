@@ -17,11 +17,14 @@ const categories = {
 } as const
 type KnownCode = keyof typeof categories
 type Category = typeof categories[KnownCode]
-export type DatabaseFailureDiagnostic = { codes: KnownCode[]; categories: Category[]; unclassified: boolean; truncated: boolean }
+const transportOperations = ['connect','getaddrinfo','read','write'] as const
+type TransportOperation = typeof transportOperations[number]
+export type DatabaseFailureDiagnostic = { codes: KnownCode[]; categories: Category[]; unclassified: boolean; truncated: boolean; transportOperations?:TransportOperation[] }
 
 /** Bounded walk through data properties only. Getters, cycles and arbitrary strings never reach logs. */
 export function classifyDatabaseFailure(error: unknown): DatabaseFailureDiagnostic {
   const codes = new Set<KnownCode>(), seen = new Set<object>()
+  const operations = new Set<TransportOperation>()
   const pending = [{ value: error, depth: 0 }]
   let unclassified = false, truncated = false, visited = 0
   while (pending.length && visited < 16) {
@@ -37,6 +40,8 @@ export function classifyDatabaseFailure(error: unknown): DatabaseFailureDiagnost
         return descriptor?.value
       }
       const code=own('code'), cause=own('cause'), errors=own('errors')
+      const operation=own('syscall')
+      if(typeof operation==='string' && (transportOperations as readonly string[]).includes(operation)) operations.add(operation as TransportOperation)
       if (typeof code==='string' && Object.prototype.hasOwnProperty.call(categories,code)) codes.add(code as KnownCode)
       else if (code!==undefined) unclassified=true
       let children=0
@@ -54,7 +59,8 @@ export function classifyDatabaseFailure(error: unknown): DatabaseFailureDiagnost
     } catch { unclassified=true }
   }
   if (pending.length) truncated=true
-  return {codes:[...codes].sort(),categories:[...new Set([...codes].map(code=>categories[code]))].sort(),unclassified:unclassified||codes.size===0,truncated}
+  return {codes:[...codes].sort(),categories:[...new Set([...codes].map(code=>categories[code]))].sort(),unclassified:unclassified||codes.size===0,truncated,
+    ...(operations.size?{transportOperations:[...operations].sort()}:{}),}
 }
 
 type Stage = 'session-validity-read' | 'current-identity-read' | 'session-context'

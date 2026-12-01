@@ -114,6 +114,7 @@ beforeEach(async()=>{
   await mockDb.query('INSERT INTO application_documents VALUES ($1,$2)',[DOC,APP])
   await mockDb.query('INSERT INTO application_playbook_items VALUES ($1,$2)',[ITEM,APP])
   await mockDb.exec(read('002-stage-missing-application-tables.sql'))
+  await mockDb.exec('ALTER TABLE internal_notes ADD COLUMN is_status_reason boolean NOT NULL DEFAULT false')
   const rows=[
     [notes.patient,'patient',PATIENT,AGENCY,null,null],
     [notes.caregiver,'caregiver',CAREGIVER,AGENCY,PATIENT,null],

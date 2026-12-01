@@ -1,16 +1,17 @@
+import { CLIENT_STATUSES } from '@/lib/client-status'
 import { z } from 'zod'
 import { agencyBranchesEnabled } from '@/lib/agency-branches'
-import { CLIENT_LIST_SORT_KEYS } from '@/lib/client-list'
+import { CLIENT_LIST_PAGE_SIZE, CLIENT_LIST_SORT_KEYS } from '@/lib/client-list'
 import { redirect } from 'next/navigation'
 import { getSession } from '@/lib/auth'
 import { withUserContext } from '@/db'
-import * as q from '@/lib/supabase/query'
+import { getPatientsByAgencyId } from '@/lib/supabase/query/patients'
 import ClientsContent from '@/components/ClientsContent'
 import FeatureGate from '@/components/FeatureGate'
 import { requireAgencyCapability } from '@/lib/feature-access'
 import FeatureLockedPage from '@/components/FeatureLockedPage'
 
-const PAGE_SIZE = 50
+const PAGE_SIZE = CLIENT_LIST_PAGE_SIZE
 
 export default async function ClientsPage({
   searchParams,
@@ -32,7 +33,7 @@ export default async function ClientsPage({
 
   const page         = Math.max(0, parseInt(params.page ?? '0') || 0)
   const search       = params.q ?? ''
-  const statusFilter = params.status ?? 'active'
+  const statusFilter = z.enum([...CLIENT_STATUSES, 'all']).catch('active').parse(params.status === 'pending' ? 'in_progress' : params.status)
   const requestedSort = z.enum(CLIENT_LIST_SORT_KEYS).catch('created_at').parse(params.sortKey)
   const sortKey = requestedSort === 'branch_name' && !branchesEnabled ? 'created_at' : requestedSort
   const sortDir = params.sortDir === 'asc' ? 'asc' : 'desc'
@@ -40,14 +41,11 @@ export default async function ClientsPage({
   const agencyId = (session!.profile as { agency_id?: string | null } | null)?.agency_id ?? null
   const role = session!.profile?.role ?? ''
 
-  const [clientsResult, counts] = agencyId
+  const clientsResult = agencyId
     ? await withUserContext(session!.user.id, role, agencyId, () =>
-        Promise.all([
-          q.getPatientsByAgencyId(agencyId, { page, pageSize: PAGE_SIZE, search, status: statusFilter, branchId, sortKey, sortDir }),
-          q.getPatientCountsByAgencyId(agencyId, branchId),
-        ])
+        getPatientsByAgencyId(agencyId, { page, pageSize: PAGE_SIZE, search, status: statusFilter, branchId, sortKey, sortDir })
       )
-    : [{ data: [], count: 0, error: null }, { total: 0, active: 0 }]
+    : { data: [], count: 0, error: null }
 
   const clients = clientsResult.data ?? []
   const totalCount = clientsResult.count ?? 0
@@ -63,8 +61,6 @@ export default async function ClientsPage({
         error={clientsResult.error ? 'Unable to load clients. Please try again.' : null}
         clients={clients}
         totalCount={totalCount}
-        activeCount={counts.active}
-        totalAllCount={counts.total}
         page={page}
         pageSize={PAGE_SIZE}
         search={search}

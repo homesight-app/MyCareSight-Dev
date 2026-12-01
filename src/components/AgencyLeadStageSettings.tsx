@@ -1,14 +1,14 @@
 'use client'
 
-import { useState, useOptimistic } from 'react'
-import { Lock, Trash2, ChevronUp, ChevronDown, Plus, GripVertical } from 'lucide-react'
+import { useState } from 'react'
+import { Lock, Trash2, ChevronUp, ChevronDown, Plus } from 'lucide-react'
 import {
   createAgencyLeadStageAction,
   updateAgencyLeadStageAction,
   deleteAgencyLeadStageAction,
   reorderAgencyLeadStagesAction,
 } from '@/app/actions/agency-lead-stages'
-import type { AgencyLeadStage } from '@/lib/constants/lead-configs'
+import { agencyLeadStageLabel, type AgencyLeadStage } from '@/lib/constants/lead-configs'
 
 const COLOR_PRESETS = [
   { label: 'Gray',   value: 'bg-gray-100 text-gray-600',    swatch: 'bg-gray-400' },
@@ -27,7 +27,7 @@ interface Props {
 }
 
 export default function AgencyLeadStageSettings({ agencyId, initialStages }: Props) {
-  const [stages, setStages] = useState<AgencyLeadStage[]>(initialStages)
+  const [stages, setStages] = useState<AgencyLeadStage[]>(() => initialStages.map(stage => ({ ...stage, label: agencyLeadStageLabel(stage) })))
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editLabel, setEditLabel] = useState('')
   const [labelError, setLabelError] = useState('')
@@ -176,16 +176,20 @@ export default function AgencyLeadStageSettings({ agencyId, initialStages }: Pro
                 <button
                   type="button"
                   disabled={!canMoveUp || isSaving}
+                  aria-label={`Move ${stage.label} up`}
+                  title={`Move ${stage.label} up`}
                   onClick={() => moveStage(stage.id, 'up')}
-                  className="text-gray-300 hover:text-gray-600 disabled:opacity-20 disabled:cursor-not-allowed"
+                  className="text-primary hover:text-primary-hover rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus disabled:text-foreground-subtle disabled:hover:text-foreground-subtle disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
                 >
                   <ChevronUp className="w-3.5 h-3.5" />
                 </button>
                 <button
                   type="button"
                   disabled={!canMoveDown || isSaving}
+                  aria-label={`Move ${stage.label} down`}
+                  title={`Move ${stage.label} down`}
                   onClick={() => moveStage(stage.id, 'down')}
-                  className="text-gray-300 hover:text-gray-600 disabled:opacity-20 disabled:cursor-not-allowed"
+                  className="text-primary hover:text-primary-hover rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus disabled:text-foreground-subtle disabled:hover:text-foreground-subtle disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
                 >
                   <ChevronDown className="w-3.5 h-3.5" />
                 </button>
@@ -254,7 +258,7 @@ export default function AgencyLeadStageSettings({ agencyId, initialStages }: Pro
               {/* Lock / Delete */}
               <div className="flex-shrink-0 flex items-center gap-1">
                 {isLocked ? (
-                  <span title={stage.is_entry ? 'Entry stage — locked' : stage.is_won ? 'Conversion gate — locked' : 'Closed-Lost — locked'}>
+                  <span title={stage.is_entry ? 'Entry stage — locked' : stage.is_won ? 'Closed – Signed — conversion gate, locked' : 'Closed – Not Signed — locked'}>
                     <Lock className="w-3.5 h-3.5 text-gray-300" />
                   </span>
                 ) : (
@@ -283,7 +287,7 @@ export default function AgencyLeadStageSettings({ agencyId, initialStages }: Pro
       </button>
 
       <p className="text-xs text-gray-400">
-        Click a stage label to rename it. Click a color swatch to change color. Locked stages (New, Closed&nbsp;–&nbsp;Won, Closed&nbsp;–&nbsp;Lost) cannot be renamed or deleted.
+        Click a stage label to rename it. Click a color swatch to change color. Locked stages (New, Closed – Signed, Closed – Not Signed) cannot be renamed or deleted.
       </p>
     </div>
   )

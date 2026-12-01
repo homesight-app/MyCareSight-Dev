@@ -45,6 +45,7 @@ describe('DashboardLayout role-specific navigation', () => {
     expect(screen.getByRole('region', { name: 'HomeSights Services' })).toBeInTheDocument()
     expect(screen.getByText('My Services')).toBeInTheDocument()
     expect(screen.getByText('Templates')).toBeInTheDocument()
+    expect(screen.queryByText('Home')).not.toBeInTheDocument()
 
     rerender(
       <DashboardLayout

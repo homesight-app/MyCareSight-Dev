@@ -25,6 +25,22 @@ export type AgencyLeadStage = {
   is_lost: boolean
 }
 
+export const AGENCY_LEAD_OUTCOME_KEYS = { signed: 'closed_signed', notSigned: 'closed_not_signed' } as const
+export const AGENCY_LEAD_OUTCOME_LABELS = { signed: 'Closed – Signed', notSigned: 'Closed – Not Signed' } as const
+
+export function leadTerminalStageKeys(leadType: 'agency' | 'patient'): readonly string[] {
+  return leadType === 'patient'
+    ? [AGENCY_LEAD_OUTCOME_KEYS.signed, AGENCY_LEAD_OUTCOME_KEYS.notSigned]
+    : ['on_hold', 'unresponsive', 'lost', 'signed']
+}
+
+/** Conversion uses outcome flags; the shared labels apply to every agency lead surface. */
+export function agencyLeadStageLabel(stage: Pick<AgencyLeadStage, 'label' | 'is_won' | 'is_lost'>): string {
+  if (stage.is_won && !stage.is_lost) return AGENCY_LEAD_OUTCOME_LABELS.signed
+  if (stage.is_lost && !stage.is_won) return AGENCY_LEAD_OUTCOME_LABELS.notSigned
+  return stage.label
+}
+
 export const AGENCY_SERVICE_TYPES = [
   { key: 'non_skilled',           label: 'Non-Skilled' },
   { key: 'skilled_achc',          label: 'Skilled; ACHC Accred' },

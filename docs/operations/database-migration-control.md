@@ -128,6 +128,10 @@ The command compares the URL hostname and database before connecting, then verif
 
 The runner opens one database transaction, takes a transaction-scoped advisory lock, and uses `SET LOCAL ROLE mycaresight_schema_owner`. For each pending migration it executes the immutable SQL, evaluates its declared verifier expectations, and inserts the ledger row in that same transaction. Any SQL error, false verifier assertion, nonzero required count, checksum mismatch, target mismatch, or ledger error rolls back the entire run.
 
+Postgres.js can return multiple Result arrays for a verifier with maintenance commands plus an assertion SELECT. The runner extracts exactly one assertion result set and ignores only results without columns or rows. Multiple assertion SELECTs, including empty SELECTs, fail closed; ordinary single-SELECT verifiers retain the same checks. The final assertion must still contain exactly one row with all required booleans true and counters zero.
+
+If an earlier runner reports `Migration 047 verifier must return exactly one row`, do not edit SQL/checksums or manually mark it applied. That version misinterpreted the driver's multiple results and failed before ledger insertion/commit. Commit the runner correction, update `MIGRATION_RELEASE_SHA` to the new local commit, restore the private migrator URL if the operator shell cleared it, and run status before retrying the normal Development apply. Confirm the expected pending IDs, no drift and the existing baseline. Inspect ledger metadata first if the failure was instead a connection/commit error. The runner does not adopt a reported manual success as a receipt.
+
 If the ledger does not exist, the runner applies only migration 038 and stops. The reviewed `037-baseline-legacy-state` record must exist before it will apply 039 or later migrations. This prevents an automated job from treating the repository inventory checksum as proof that every legacy change ran in a target.
 
 Ledgers that were created manually before this runner may still be owned by `neondb_owner`. Run `scripts/database-bootstrap/002-ledger-owner-repair.sql` once as `neondb_owner`, then require every assertion in `002-verify-ledger-owner-repair.sql` to be true. New ledgers created by the runner are already owned by `mycaresight_schema_owner` because migration 038 executes after the local role change.
@@ -165,6 +169,43 @@ canonical rows are inserted, unrelated additional rows are not overwritten,
 and a second execution is a no-op. License offerings, platform pricing, Feature
 Plans, agencies, users, and operational records require separate business or
 cutover decisions.
+
+## Agency lead outcomes (047)
+
+Migration 047 registers `closed_signed` / Closed – Signed and `closed_not_signed` / Closed – Not Signed through the existing controlled deployment sequence. It changes the agency stage definitions and matching patient-context lead values atomically, preserves IDs/flags/order/status/timestamps, and records content-free system audit events. The runner validates the registered checksum, runs the verifier, and writes the 047 ledger receipt in the same transaction. Runtime roles gain no access; narrowly scoped owner maintenance policies are removed by the verifier before commit. The verifier holds only aggregate counters in a temporary relation which is dropped on commit.
+
+The operator reports running the earlier `scripts/manual/agency-lead-outcomes/001-rename-labels.sql` in Dev. **Do not undo that change or insert an artificial ledger row.** Run the normal controlled apply after committing this release and configuring its exact target/release SHA. Migration 047 is idempotent: on the already-correct Dev state it performs no data/audit rewrites, verifies the resulting codes/labels and policy cleanup, and adds the normal ledger receipt. If Dev received only the earlier label-only version, it completes the remaining code migration before verifying. A reported manual success never replaces verification. Once the receipt exists, later runner invocations skip 047; filename/checksum drift stops deployment.
+
+With the existing approved migration configuration loaded privately for the intended environment, local operator commands are:
+
+```powershell
+npm.cmd run db:migrations:validate
+npm.cmd run db:migrations:status
+npm.cmd run db:migrations:apply
+npm.cmd run db:migrations:status
+```
+
+`apply` requires the matching committed `MIGRATION_RELEASE_SHA` and applies **all** pending migrations approved for that environment, not just 047. Review `status` before applying. Do not point a production connection at an uncommitted local checkout or substitute an older SHA. Existing Dev/UAT/staging/Production promotion and approval boundaries remain; their configured workflows already call the runner before deploying the matching artifact. Keep stage/lead writes paused across the migration/application boundary, then refresh open sessions before resuming writes. No new workflow, credential or automatic production deployment is introduced.
+
+These files must run through the runner; do not execute either managed SQL file independently. The historical manual copies are retained only as execution provenance/test fixtures. They are superseded for deployment. This registration covers the outcome change; older manual agency-branch foundation scripts are not retroactively certified or recorded by migration 047 and remain a separate reconciliation gap.
+
+## Client lifecycle migration 048
+
+Migration 048 and its registered verifier run only through the controlled runner. It replaces patient Intake (`pending`) with `in_progress`, adds `on_hold`, preserves Active/Inactive, and defaults new clients to In-Progress. Pending-client updates receive content-free system audit entries; no historical reasons are invented. It adds an agency/status/created-at/ID listing index, `internal_notes.is_status_reason` and a trigger retaining those notes unchanged. Other domains' pending/status values are unchanged.
+
+Use the same committed application/migration SHA, review normal migration status (**apply includes all pending approved migrations**), take the normal recovery point, then apply in Dev before UAT and later environments. Pause client creation/conversion/status writes across migration/deployment: old code can submit pending or mislabel new statuses. Deploy matching code before resuming; refresh open browser sessions. Do not modify migration 044 or bypass the ledger with manual SQL. Codex has not applied these files to any live environment.
+
+Acceptance: direct/converted clients start In-Progress; four status filters/badges agree; On Hold/Inactive require a reason in client Notes; cancel or note/audit failure leaves status unchanged; stale edits fail; another agency cannot mutate the client; reason notes cannot be overwritten/deleted; completed request replay creates no duplicates. Scheduling/EVV/billing records remain unchanged. SQL/verifier/ledger failures roll back data and maintenance policies. After commit prefer a forward fix; old-code rollback needs separately reviewed restoration preserving new history, not an automatic status down-map.
+
+Implementation files for this batch:
+
+- Shared model/form/write path: `src/lib/client-status.ts`, `src/lib/schemas/client-status.ts`, `src/lib/repositories/client-status.ts`, `src/app/actions/client-status.ts`, `src/components/ClientStatusModal.tsx`.
+- Client entry points/display: `src/app/actions/patients.ts`, `src/app/actions/leads.ts`, `src/components/AddNewClientModal.tsx`, `src/components/LeadDetailContent.tsx`, `src/components/ClientsContent.tsx`, `src/components/ClientDetailContent.tsx`, `src/app/pages/agency/clients/page.tsx`, `src/lib/map-inserted-patient-to-list-row.ts`, `src/lib/supabase/query/patients.ts`.
+- Notes/history: `src/lib/repositories/internal-note-reads.ts`, `src/lib/repositories/internal-note-writes.ts`, `src/components/InternalNotesPanel.tsx`.
+- Database/documentation: both migration 048 SQL files, `scripts/database-migrations/manifest.json`, this runbook and `docs/hipaa/compliance-log.md`. Earlier migration SQL/checksums remain unchanged.
+- Regression coverage: new `src/_tests_/client-lifecycle.test.ts` and `client-status-action.test.ts`; updated agency-branches, agency-client-list-page, clients-data-table, internal-note-reads, internal-note-panel, database-migration-control, go-live-intake-forms and lead-to-client-conversion-contract tests; status-dialog browser coverage in `e2e-isolated/go-live-intake.browser.ts`.
+
+Performance/accessibility: client result pages remain capped at 50, with existing server-side search/sort/branch filters. The new index supports agency/status ordering; no new whole-list download, polling or notes prefetch is added. Dialog status/reason selection is local until save, with inline field errors, required labels, keyboard focus containment/return and Escape/cancel. Browser review uses synthetic records only. The existing Notes panel remains capped at 500 notes; no 10x load benchmark or live environment end-to-end acceptance was run.
 
 ## GitHub enablement gate
 

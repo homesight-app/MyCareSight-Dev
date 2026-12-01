@@ -9,6 +9,9 @@ const endpoint = '/api/session/status'
 // Next dev compiles this route on first use, before its database work can begin.
 // Keep the normal budget for subsequent requests and every production request.
 const initialCheckTimeoutMs = process.env.NODE_ENV === 'development' ? 60_000 : 10_000
+// A failed browser request cannot receive a later server recovery. Revalidate with
+// bounded GETs while blocked; never replay activity/logout or poll a healthy tab.
+const recoveryDelaysMs = [5000, 10_000] as const
 type Phase = 'normal' | 'warning' | 'unavailable' | 'ending'
 const protectedPath = (path: string) => /^\/pages\/(admin|expert|agency|caregiver)(\/|$)/.test(path)
 
@@ -23,6 +26,7 @@ function SessionMonitor({ children }: { children: React.ReactNode }) {
   const [remaining, setRemaining] = useState(0)
   const [absolute, setAbsolute] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [recovering, setRecovering] = useState(false)
   const dialog = useRef<HTMLDialogElement>(null)
   const action = useRef<HTMLButtonElement>(null)
   const refresh = useRef<(activity?: boolean) => Promise<void>>(async () => {})
@@ -43,6 +47,8 @@ function SessionMonitor({ children }: { children: React.ReactNode }) {
     let activeController: AbortController | null = null
     let heartbeat: ReturnType<typeof setTimeout> | undefined
     let returnTimer: ReturnType<typeof setTimeout> | undefined
+    let recoveryTimer: ReturnType<typeof setTimeout> | undefined
+    let recoveryAttempt = 0
     let warningCheckedFor = 0
     let expiredCheckedFor = 0
     let firstCheck = true
@@ -55,6 +61,9 @@ function SessionMonitor({ children }: { children: React.ReactNode }) {
       ending = true
       setPhase('ending')
       clearTimeout(heartbeat)
+      clearTimeout(recoveryTimer)
+      activeController?.abort()
+      setRecovering(false)
       const controller = new AbortController()
       const timeout = setTimeout(() => controller.abort(), 5000)
       void fetch(endpoint, { method: 'DELETE', credentials: 'same-origin', cache: 'no-store', signal: controller.signal }).then(result => {
@@ -70,6 +79,7 @@ function SessionMonitor({ children }: { children: React.ReactNode }) {
     const check = (activity = false): Promise<void> => {
       if (disposed || ending) return Promise.resolve()
       if (pending) return pending
+      clearTimeout(recoveryTimer)
       const controller = new AbortController()
       activeController = controller
       const timeoutMs = firstCheck ? initialCheckTimeoutMs : 10_000
@@ -77,6 +87,7 @@ function SessionMonitor({ children }: { children: React.ReactNode }) {
       let timedOut = false
       let failureStage: 'network' | 'http' | 'response' = 'network'
       let httpStatus: number | undefined
+      let retryable = true
       const timeout = setTimeout(() => { timedOut = true; controller.abort() }, timeoutMs)
       const started = Date.now()
       if (activity) { lastSent = started; pendingActivity = false }
@@ -89,12 +100,23 @@ function SessionMonitor({ children }: { children: React.ReactNode }) {
           if (result.status === 401) { end(true); return }
           failureStage = 'http'
           httpStatus = result.status
-          if (!result.ok) throw new Error('unavailable')
+          retryable = false
+          if (!result.ok) {
+            // Configuration/origin and malformed responses need correction, not retries.
+            if (result.status === 503) {
+              const body = await result.json().catch(() => null)
+              retryable = body?.status === 'unavailable'
+                && (body.stage === 'session-read' || body.stage === 'activity-write')
+            } else retryable = result.status === 502 || result.status === 504
+            throw new Error('unavailable')
+          }
           failureStage = 'response'
           const value = await result.json() as SessionDeadline
           if (![value.serverNow, value.expiresAt, value.absoluteExpiresAt].every(Number.isFinite)
             || value.expiresAt > value.absoluteExpiresAt) throw new Error('unavailable')
           deadline = value
+          recoveryAttempt = 0
+          setRecovering(false)
           // Include request time conservatively rather than extending a deadline by network latency.
           receivedAt = started
           setAbsolute(value.expiresAt === value.absoluteExpiresAt)
@@ -111,6 +133,15 @@ function SessionMonitor({ children }: { children: React.ReactNode }) {
               ...(httpStatus === undefined ? {} : { httpStatus }),
             })
             setPhase('unavailable')
+            const delay = recoveryDelaysMs[recoveryAttempt]
+            if (retryable && delay !== undefined && document.visibilityState === 'visible') {
+              recoveryAttempt++
+              setRecovering(true)
+              recoveryTimer = setTimeout(() => {
+                if (!disposed && !ending && document.visibilityState === 'visible') void check()
+                else if (!disposed) setRecovering(false)
+              }, delay)
+            } else setRecovering(false)
           }
         } finally {
           clearTimeout(timeout)
@@ -120,7 +151,10 @@ function SessionMonitor({ children }: { children: React.ReactNode }) {
       pending = request
       return request
     }
-    refresh.current = check
+    refresh.current = (activity = false) => {
+      if (!pending) recoveryAttempt = 0 // Only an explicit user retry/Stay signed in starts another recovery allowance.
+      return check(activity)
+    }
     const tick = () => {
       if (!deadline || ending || disposed) return
       const left = remainingMs()
@@ -154,20 +188,20 @@ function SessionMonitor({ children }: { children: React.ReactNode }) {
     }
     const onReturn = () => {
       clearTimeout(returnTimer)
-      if (document.visibilityState !== 'visible') { clearTimeout(heartbeat); return }
+      if (document.visibilityState !== 'visible') { clearTimeout(heartbeat); clearTimeout(recoveryTimer); setRecovering(false); return }
       // Focus is verification, not user activity. An idle/background tab cannot extend a session.
       tick()
       returnTimer = setTimeout(() => { void check() }, 250)
     }
     const onMessage = (event: MessageEvent) => {
-      if (event.data === 'signed-out') { ending = true; setPhase('ending'); window.location.replace('/pages/auth/login'); return }
+      if (event.data === 'signed-out') { ending = true; clearTimeout(recoveryTimer); activeController?.abort(); setPhase('ending'); window.location.replace('/pages/auth/login'); return }
       if (event.data === 'activity' && document.visibilityState === 'visible') {
         clearTimeout(returnTimer)
         returnTimer = setTimeout(() => { void check() }, 250)
       }
     }
     channel?.addEventListener('message', onMessage)
-    const events = ['pointerdown', 'pointermove', 'keydown', 'input', 'scroll', 'touchstart']
+    const events = ['pointerdown', 'keydown', 'input', 'scroll', 'touchstart']
     for (const event of events) window.addEventListener(event, activity, { passive: true })
     window.addEventListener('focus', onReturn)
     document.addEventListener('visibilitychange', onReturn)
@@ -179,6 +213,7 @@ function SessionMonitor({ children }: { children: React.ReactNode }) {
       clearInterval(timer)
       clearTimeout(heartbeat)
       clearTimeout(returnTimer)
+      clearTimeout(recoveryTimer)
       channel?.close()
       for (const event of events) window.removeEventListener(event, activity)
       window.removeEventListener('focus', onReturn)
@@ -220,7 +255,8 @@ function SessionMonitor({ children }: { children: React.ReactNode }) {
           ? 'Your eight-hour session limit is approaching. Save your work and sign in again.'
           : 'You have been inactive. Stay signed in to continue working, or you will be signed out. Unsaved changes will be lost.'
           : phase === 'ending' ? 'Returning to the login screen.'
-          : 'We cannot confirm your session. Editing is paused. Retry when your connection is available.'}
+          : recovering ? 'We are checking your session again. Your unsaved work is still here. Editing is paused until verification succeeds.'
+          : 'We cannot confirm your session. Your unsaved work is still here. Editing is paused. Retry verification or sign out.'}
       </p>
       {phase === 'warning' && <p className="mt-3" role="status">Time remaining: {Math.ceil(remaining / 60)} minute{Math.ceil(remaining / 60) === 1 ? '' : 's'}.</p>}
       <div className="mt-5 flex flex-wrap gap-3">

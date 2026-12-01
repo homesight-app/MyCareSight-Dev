@@ -14,6 +14,8 @@ import { readClientContractPage, readClientContractForEdit } from '@/lib/reposit
 import { patientServiceContractUiPhase } from '@/lib/patient-service-contract-effective'
 import { listClientContractsAction, saveClientContractAction, changeClientContractAction } from '@/app/actions/client-contracts'
 import { revalidatePath } from 'next/cache'
+import { readClientNavigation } from '@/lib/repositories/client-navigation'
+import { withCareOperationsManager } from '@/lib/repositories/visit-financial-reads'
 
 jest.mock('server-only', () => ({}), { virtual: true })
 jest.mock('@/lib/auth', () => ({ getSession: jest.fn() }))
@@ -74,7 +76,7 @@ beforeEach(async () => {
     ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO mycaresight_app;
     CREATE TABLE user_profiles(id uuid PRIMARY KEY,role text,agency_id uuid,is_active boolean);
     CREATE TABLE user_agency_roles(user_id uuid,agency_id uuid,role text,status text);
-    CREATE TABLE patients(id uuid PRIMARY KEY,agency_id uuid NOT NULL);
+    CREATE TABLE patients(id uuid PRIMARY KEY,agency_id uuid NOT NULL,first_name text DEFAULT 'Synthetic',last_name text DEFAULT 'Client');
     CREATE TABLE billing_codes(id uuid PRIMARY KEY);
     CREATE TABLE agencies(id uuid PRIMARY KEY,plan_id uuid);
     CREATE TABLE capability_catalog(key text PRIMARY KEY,is_active boolean);
@@ -103,7 +105,7 @@ afterAll(async () => { await db?.close() })
 
 const contract = (patient_id=PATIENT) => ({
   patient_id,contract_name:'Current plan',contract_type:'billing',service_type:'non_skilled' as const,
-  billing_code_id:CODE,bill_rate:42,bill_unit_type:'hour' as const,weekly_hours_limit:20,
+  billing_code_id:null,bill_rate:42,bill_unit_type:'hour' as const,weekly_hours_limit:20,
   effective_date:'2026-01-01',end_date:null,note:null,bill_mileage:false,mileage_bill_rate_per_mile:null,
 })
 
@@ -117,6 +119,42 @@ test('creates and reads an agency-scoped contract with identifier-only audits', 
   expect(audits.rows).toHaveLength(2)
   expect(JSON.stringify(audits.rows)).not.toContain('Current plan')
   expect(JSON.stringify(audits.rows)).not.toContain('42')
+})
+
+test('Client Management alone manages service contracts without gaining Care Operations',async()=>{
+  await db.exec("DELETE FROM plan_capabilities WHERE capability_key='care_operations'")
+  const created=await createServiceContract(contract())
+  expect(created.error).toBeNull()
+  expect(created.data?.billing_code_id).toBeNull()
+  expect((await readServiceContracts(PATIENT)).data).toHaveLength(1)
+  expect((await readClientContractPage({patientId:PATIENT,asOf:'2026-11-01'})).totalCount).toBe(1)
+  expect((await readClientContractForEdit(PATIENT,created.data!.id)).id).toBe(created.data!.id)
+  expect((await updateContractDetails(created.data!.id,{contract_name:'Synthetic edited'})).error).toBeNull()
+  expect((await setContractStatus(created.data!.id,'inactive')).error).toBeNull()
+  expect((await readWeeklyHours(PATIENT)).error).toBeTruthy()
+  expect((await createWeeklyHours({patient_id:PATIENT,total_hours:5,effective_date:'2026-01-01'})).error).toBeTruthy()
+  await expect(withCareOperationsManager(async()=>true)).rejects.toThrow()
+  expect((await deleteContract(created.data!.id)).error).toBeNull()
+})
+
+test('new billing-code assignment is rejected while editing preserves a legacy code',async()=>{
+  expect((await createServiceContract({...contract(),billing_code_id:CODE})).error?.message).toContain('not enabled')
+  const created=await createServiceContract(contract())
+  await db.query('UPDATE patient_service_contracts SET billing_code_id=$1 WHERE id=$2',[CODE,created.data!.id])
+  await db.exec("DELETE FROM plan_capabilities WHERE capability_key='care_operations'")
+  const result=await saveClientContractAction({...contract(),id:created.data!.id,billing_code_id:CODE,contract_name:'Legacy edited'})
+  expect(result.success).toBe(true)
+  expect((await db.query('SELECT billing_code_id FROM patient_service_contracts WHERE id=$1',[created.data!.id])).rows[0]).toEqual({billing_code_id:CODE})
+})
+
+test('Client Management cannot use contract endpoints to access legacy weekly-hours operations',async()=>{
+  const legacy=await createWeeklyHours({patient_id:PATIENT,total_hours:5,effective_date:'2026-01-01'})
+  expect(legacy.error).toBeNull()
+  await db.exec("DELETE FROM plan_capabilities WHERE capability_key='care_operations'")
+  await expect(readClientContractForEdit(PATIENT,legacy.data!.id)).rejects.toThrow()
+  expect((await updateContractDetails(legacy.data!.id,{note:'Synthetic'})).error).toBeTruthy()
+  expect((await setContractStatus(legacy.data!.id,'inactive')).error).toBeTruthy()
+  expect((await deleteContract(legacy.data!.id)).error).toBeTruthy()
 })
 
 test('rejects cross-agency patients and inactive memberships', async () => {
@@ -143,7 +181,7 @@ test('delete rolls back when its audit cannot be written', async () => {
   expect((await db.query('SELECT 1 FROM patient_service_contracts')).rows).toHaveLength(1)
 })
 
-test.each(['care-only','client-only','none'])('%s cannot read or mutate contracts through old or new entry points', async mode => {
+test.each(['care-only','none'])('%s cannot read or mutate contracts through old or new entry points', async mode => {
   const created=await createServiceContract(contract())
   if(mode!=='care-only')await db.exec("DELETE FROM plan_capabilities WHERE capability_key='care_operations'")
   if(mode!=='client-only')await db.exec("DELETE FROM plan_capabilities WHERE capability_key='client_management'")
@@ -206,8 +244,8 @@ test('list/editor enforce client scope under forced RLS and audit failure cannot
   await expect(readClientContractPage({patientId:PATIENT,asOf:'2026-02-01'})).rejects.toThrow()
 })
 
-test('shared form validation returns field errors without writes; action updates preserve immutable contract attributes',async()=>{
-  const invalid=await saveClientContractAction({...contract(),billing_code_id:null})
+test('shared validation rejects billing assignments and edits persist service type and weekly hours',async()=>{
+  const invalid=await saveClientContractAction({...contract(),billing_code_id:CODE})
   expect(invalid.success).toBe(false)
   if(!invalid.success&&'fieldErrors' in invalid)expect(invalid.fieldErrors?.billing_code_id).toBeDefined()
   expect((await db.query('SELECT 1 FROM patient_service_contracts')).rows).toHaveLength(0)
@@ -217,14 +255,14 @@ test('shared form validation returns field errors without writes; action updates
   const edited=await saveClientContractAction({...contract(),id:created.data.id,service_type:'skilled',weekly_hours_limit:100,bill_rate:55})
   expect(edited.success).toBe(true)
   const row=(await db.query<{service_type:string;weekly_hours_limit:number;bill_rate:number}>('SELECT service_type,weekly_hours_limit,bill_rate FROM patient_service_contracts')).rows[0]
-  expect(row.service_type).toBe('non_skilled');expect(Number(row.weekly_hours_limit)).toBe(20);expect(Number(row.bill_rate)).toBe(55)
+  expect(row.service_type).toBe('skilled');expect(Number(row.weekly_hours_limit)).toBe(100);expect(Number(row.bill_rate)).toBe(55)
   expect(revalidatePath).toHaveBeenCalledWith('/pages/agency/care-visits')
   expect(revalidatePath).toHaveBeenCalledWith('/pages/agency/reports/payroll-billing')
 })
 
 test('actions suppress provider errors and cannot report successful changes after access is removed',async()=>{
   const created=await createServiceContract(contract())
-  await db.exec("DELETE FROM plan_capabilities WHERE capability_key='care_operations'")
+  await db.exec("DELETE FROM plan_capabilities WHERE capability_key='client_management'")
   expect((await listClientContractsAction({patientId:PATIENT,asOf:'2026-02-01'})).success).toBe(false)
   expect((await changeClientContractAction(created.data!.id,'delete')).success).toBe(false)
   expect(revalidatePath).not.toHaveBeenCalled()
@@ -249,4 +287,50 @@ test('013 installs forced RLS, exact policies, scoped grants, and the timeline i
       to_regclass('public.patient_service_contracts_agency_patient_timeline_idx') IS NOT NULL index_ready
     FROM pg_class c WHERE c.oid='public.patient_service_contracts'::regclass`)).rows)
   expect(state).toEqual({forced:true,policies:4,agency_update:false,index_ready:true})
+})
+
+test('contract list computes current status without row locks or modifying stored contracts',async()=>{
+  await db.query(`INSERT INTO patient_service_contracts(agency_id,patient_id,contract_type,service_type,effective_date,status)
+    VALUES($1,$2,'Private Pay','non_skilled','2020-01-01','scheduled')`,[AGENCY,PATIENT])
+  const page=await readClientContractPage({patientId:PATIENT,asOf:'2026-11-30'})
+  expect(page.rows[0]).toMatchObject({status:'active',phase:'current'})
+  expect((await db.query('SELECT status FROM patient_service_contracts')).rows[0]).toEqual({status:'scheduled'})
+  expect((await db.query("SELECT count(*)::int n FROM audit_log WHERE details->>'operation'='list_client_contracts'")).rows[0]).toEqual({n:1})
+})
+
+test('full contract edits retain identity/code, validate date order and leave other date boundaries and financial snapshots alone',async()=>{
+  const created=await createServiceContract(contract())
+  await db.exec("CREATE TABLE visit_financials(contract_id uuid,snapshot jsonb)")
+  await db.query("INSERT INTO visit_financials VALUES($1,'{\"syntheticRate\":42}')",[created.data!.id])
+  const change={...contract(),id:created.data!.id,contract_type:'Insurance',service_type:'skilled',bill_unit_type:'visit',
+    weekly_hours_limit:33,effective_date:'2020-02-01',end_date:'2030-01-01',status:'inactive',bill_rate:70,note:'Synthetic edit',bill_mileage:true,mileage_bill_rate_per_mile:1.5}
+  const result=await saveClientContractAction(change)
+  expect(result.success).toBe(true)
+  if(!result.success)throw Error('Synthetic edit failed')
+  expect(result.data).toMatchObject({id:created.data!.id,patient_id:PATIENT,billing_code_id:null,contract_type:'Insurance',
+    service_type:'skilled',bill_unit_type:'visit',effective_date:'2020-02-01',end_date:'2030-01-01',status:'inactive',note:'Synthetic edit'})
+  expect(Number(result.data.weekly_hours_limit)).toBe(33)
+  expect((await db.query('SELECT snapshot FROM visit_financials')).rows[0]).toEqual({snapshot:{syntheticRate:42}})
+  expect((await saveClientContractAction({...change,effective_date:'2031-01-01'})).success).toBe(false)
+  expect((await saveClientContractAction({...change,patient_id:FOREIGN_PATIENT})).success).toBe(false)
+})
+
+test('client navigation is tenant-scoped, stable and bounded; unopened picker loads no client list',async()=>{
+  await db.query(`INSERT INTO patients(id,agency_id,first_name,last_name)
+    SELECT gen_random_uuid(),$1,'Synthetic',lpad(n::text,4,'0') FROM generate_series(1,125)n`,[AGENCY])
+  const neighbors=await readClientNavigation({patientId:PATIENT})
+  expect(neighbors.rows).toEqual([]);expect(neighbors.totalCount).toBe(0)
+  const a=await readClientNavigation({patientId:PATIENT,includeList:true}),b=await readClientNavigation({patientId:PATIENT,includeList:true,page:1})
+  expect(a.rows).toHaveLength(50);expect(b.rows).toHaveLength(50);expect(a.totalCount).toBe(126)
+  expect(new Set([...a.rows,...b.rows].map(r=>r.id)).size).toBe(100)
+  expect(a.rows[0].id).not.toBe(FOREIGN_PATIENT)
+  expect(Object.keys(a.rows[0]).sort()).toEqual(['first_name','id','last_name'])
+  const found=await readClientNavigation({patientId:PATIENT,includeList:true,search:'0125'})
+  expect(found.rows).toHaveLength(1)
+  await expect(readClientNavigation({patientId:FOREIGN_PATIENT})).rejects.toThrow()
+  failAudit=true
+  await expect(readClientNavigation({patientId:PATIENT})).rejects.toThrow()
+  failAudit=false
+  await db.exec("UPDATE user_agency_roles SET status='pending'")
+  await expect(readClientNavigation({patientId:PATIENT})).rejects.toThrow()
 })

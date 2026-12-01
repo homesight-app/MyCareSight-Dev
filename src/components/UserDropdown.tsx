@@ -3,7 +3,8 @@
 import { useState, useRef, useEffect } from 'react'
 import Link from 'next/link'
 import { usePathname } from 'next/navigation'
-import { User, Key, ChevronDown } from 'lucide-react'
+import { User, Key, ChevronDown, LogOut } from 'lucide-react'
+import { signOut } from '@/app/actions/auth'
 import ChangePasswordModal from './ChangePasswordModal'
 
 interface UserDropdownProps {
@@ -89,6 +90,8 @@ export default function UserDropdown({
     <div className="relative" ref={dropdownRef}>
       {/* User Info Button */}
       <button
+        type="button"
+        aria-expanded={isOpen}
         onClick={() => setIsOpen(!isOpen)}
         className="flex items-center gap-2 sm:gap-3 cursor-pointer hover:bg-slate-100 px-2 md:px-3 py-2 rounded-lg transition-colors"
       >
@@ -130,6 +133,12 @@ export default function UserDropdown({
               <Key className="w-5 h-5 text-gray-400" />
               <span>Change Password</span>
             </button>
+            <form action={signOut}>
+              <button type="submit" className="w-full flex items-center gap-3 px-4 py-3 text-gray-700 hover:bg-gray-50 transition-colors text-left">
+                <LogOut className="w-5 h-5 text-gray-400" />
+                <span>Logout</span>
+              </button>
+            </form>
           </div>
         </div>
       )}

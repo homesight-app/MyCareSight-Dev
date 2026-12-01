@@ -47,7 +47,7 @@ async function loadAgencyClientDetailBundleUncached(
   const allowed = await getAgencyAllowedCapabilities(agencyId)
   if (!allowed.includes('client_management') || (isCareOperationsClientTab(requestedTab) && !allowed.includes('care_operations'))) return null
 
-  const client = await dataOrThrow(q.getPatientByIdAndAgencyId(patientId, agencyId), null)
+  const client = await dataOrThrow(q.getPatientByIdAndAgencyId(patientId, agencyId, { tab: requestedTab }), null)
   if (!client) return null
 
   const needsAdls = requestedTab === 'adls' || requestedTab === 'schedule'
@@ -69,7 +69,7 @@ async function loadAgencyClientDetailBundleUncached(
     skilledTaskCatalog,
     convertedLeadDocuments,
   ] = await Promise.all([
-    dataOrThrow(q.getPatientsByAgencyIdMinimal(agencyId), []),
+    Promise.resolve([]),
     requestedTab === 'representatives'
       ? dataOrThrow(q.getRepresentativesByPatientId(patientId), [])
       : Promise.resolve([]),

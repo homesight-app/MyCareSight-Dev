@@ -107,13 +107,76 @@ test('platform sales lead edit does not load or show agency branch choices', asy
   expect(branchOptionsAction).not.toHaveBeenCalled()
 })
 
-test('the existing lead table shows Branch and reuses accessible server sorting without fetching options', () => {
+test('the agency list Add Lead entry point passes branch availability to its existing modal', async () => {
+  render(<LeadsContent leads={[]} context={AGENCY_LEAD_CONTEXT} branchesEnabled />)
+  await waitFor(() => expect(branchOptionsAction).toHaveBeenCalledTimes(1))
+  fireEvent.click(screen.getByRole('button', { name: 'Add Lead' }))
+  await waitFor(() => expect(screen.getByLabelText('Branch')).toBeEnabled())
+  expect(branchOptionsAction).toHaveBeenCalledTimes(2)
+  expect(screen.queryByLabelText('Price ($)')).not.toBeInTheDocument()
+})
+
+test('agency list fallback tab counts use the new closed outcome codes', () => {
+  const fixture = { ...lead, lead_type: 'patient', status: 'active', created_at: '2026-01-01T00:00:00Z', lead_owner_id: null, proposal_sent_date: null }
+  const common = { color: 'bg-gray-100 text-gray-600', is_entry: false, is_won: false, is_lost: false }
+  render(<LeadsContent leads={[fixture, { ...fixture, id: main, stage: 'closed_signed' }, { ...fixture, id: west, stage: 'closed_not_signed' }]}
+    context={AGENCY_LEAD_CONTEXT} stages={[
+      { ...common, id: 'new', key: 'new', label: 'New', sort_order: 0, is_entry: true },
+      { ...common, id: 'signed', key: 'closed_signed', label: 'Closed – Signed', sort_order: 90, is_won: true },
+      { ...common, id: 'not-signed', key: 'closed_not_signed', label: 'Closed – Not Signed', sort_order: 91, is_lost: true },
+    ]} />)
+  expect(screen.getByRole('button', { name: /^Active\s*1$/ })).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: /^Closed – Signed\s*1$/ })).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: /^Closed – Not Signed\s*1$/ })).toBeInTheDocument()
+})
+
+test('the lead table shares one branch-options request between sorting and the inline filter', async () => {
   const row = { ...lead, lead_type: 'patient', status: 'active', created_at: '2026-01-01T00:00:00Z', lead_owner_id: null, proposal_sent_date: null }
   render(<LeadsContent leads={[row]} context={AGENCY_LEAD_CONTEXT} branchesEnabled />)
   expect(screen.getByRole('button', { name: 'Sort by Branch' }).closest('th')).toHaveAttribute('aria-sort', 'none')
   expect(screen.getByText('Main')).toBeInTheDocument()
   fireEvent.click(screen.getByRole('button', { name: 'Sort by Branch' }))
   expect(push.mock.calls[0][0]).toContain('sortKey=branch_name')
+  await waitFor(() => expect(branchOptionsAction).toHaveBeenCalledTimes(1))
+  expect(screen.getByRole('combobox', { name: 'Filter leads by branch' })).toBeVisible()
+  expect(screen.queryByText('Price')).not.toBeInTheDocument()
+})
+
+test('inline lead branch filter resets paging and preserves the other toolbar filters',async()=>{
+  window.history.replaceState({},'', '?page=3')
+  const row={...lead,lead_type:'patient',status:'active',created_at:'2026-01-01T00:00:00Z',lead_owner_id:null,proposal_sent_date:null}
+  render(<StrictMode><LeadsContent leads={[row]} context={AGENCY_LEAD_CONTEXT} branchesEnabled
+    initialSearch="Synthetic" initialServiceType="other" initialSource="Phone" initialSortKey="name" initialSortDir="asc" /></StrictMode>)
+  const filter=screen.getByRole('combobox',{name:'Filter leads by branch'})
+  await waitFor(()=>expect(filter.querySelectorAll('option')).toHaveLength(3))
+  expect(branchOptionsAction).toHaveBeenCalledTimes(1)
+  fireEvent.change(filter,{target:{value:west}})
+  const params=new URLSearchParams(push.mock.calls.at(-1)![0])
+  expect(params.get('branch')).toBe(west)
+  expect(params.has('page')).toBe(false)
+  expect(params.get('q')).toBe('Synthetic')
+  expect(params.get('serviceType')).toBe('other')
+  expect(params.get('source')).toBe('Phone')
+  expect(params.get('sortKey')).toBe('name')
+  fireEvent.click(screen.getByRole('button',{name:'Clear filters'}))
+  expect(new URLSearchParams(push.mock.calls.at(-1)![0]).has('branch')).toBe(false)
+  window.history.replaceState({},'', '/')
+})
+
+test('branch option failures are local, keep an applied branch visible, and offer retry',async()=>{
+  jest.mocked(branchOptionsAction).mockResolvedValueOnce({success:false,error:'Synthetic branch load failure'})
+  render(<LeadsContent leads={[]} context={AGENCY_LEAD_CONTEXT} branchesEnabled initialBranchFilter={west} />)
+  await screen.findByText('Synthetic branch load failure')
+  expect(screen.getByRole('combobox',{name:'Filter leads by branch'})).toHaveValue(west)
+  fireEvent.click(screen.getByRole('button',{name:'Retry branch choices'}))
+  await screen.findByRole('option',{name:'West'})
+  expect(branchOptionsAction).toHaveBeenCalledTimes(2)
+})
+
+test('platform lead table retains Price and has no agency branch-filter request',()=>{
+  render(<LeadsContent leads={[]} context={ADMIN_LEAD_CONTEXT} branchesEnabled />)
+  expect(screen.getByText('Price')).toBeVisible()
+  expect(screen.queryByRole('combobox',{name:'Filter leads by branch'})).not.toBeInTheDocument()
   expect(branchOptionsAction).not.toHaveBeenCalled()
 })
 

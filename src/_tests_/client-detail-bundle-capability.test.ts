@@ -14,7 +14,7 @@ jest.mock('@/lib/supabase/query', () => {
     getPatientServiceContractsByPatientId: rows(), getPatientSkilledCarePlanTasks: rows(), getPatientSkilledDaySchedulesByPatientId: rows(), getTaskCatalogSkilledTasks: rows() }
 })
 beforeEach(() => { jest.clearAllMocks(); jest.mocked(getAgencyAllowedCapabilities).mockResolvedValue(['client_management']) })
-test.each(['contracts','schedule','adls','skilled-tasks'] as const)('bundle rejects unauthorized %s payload independently of the route', async tab => {
+test.each(['schedule','adls','skilled-tasks'] as const)('bundle rejects unauthorized %s payload independently of the route', async tab => {
   expect(await getCachedAgencyClientDetailBundle('synthetic-patient','synthetic-user',tab)).toBeNull()
   expect(q.getPatientByIdAndAgencyId).not.toHaveBeenCalled()
   expect(q.getAdlsByPatientId).not.toHaveBeenCalled()
@@ -27,10 +27,11 @@ test('Overview keeps existing client attributes but does not load either care ta
   expect(q.getTaskCatalogSkilledTasks).not.toHaveBeenCalled()
   expect(q.getPatientContractedHoursByPatientId).not.toHaveBeenCalled()
   expect(q.getPatientServiceContractsByPatientId).not.toHaveBeenCalled()
+  expect(q.getPatientsByAgencyIdMinimal).not.toHaveBeenCalled()
+  expect(q.getPatientByIdAndAgencyId).toHaveBeenCalledWith('synthetic-patient','synthetic-agency',{tab:'overview'})
 })
 
 test('Contracts streams its shell and leaves all history loading to the bounded table', async () => {
-  jest.mocked(getAgencyAllowedCapabilities).mockResolvedValue(['client_management','care_operations'])
   expect(await getCachedAgencyClientDetailBundle('synthetic-patient','synthetic-user','contracts')).toBeTruthy()
   expect(q.getPatientServiceContractsByPatientId).not.toHaveBeenCalled()
   expect(q.getPatientContractedHoursByPatientId).not.toHaveBeenCalled()

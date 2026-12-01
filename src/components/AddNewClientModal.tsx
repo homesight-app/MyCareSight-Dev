@@ -4,17 +4,16 @@ import { useState, useEffect } from 'react'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { X, Plus } from 'lucide-react'
-import * as q from '@/app/actions/query-bridge'
 import { useRouter } from 'next/navigation'
-import { useSession } from 'next-auth/react'
 import { createAgencyAdminAccount } from '@/app/actions/users'
 import { US_STATES } from '@/lib/constants'
-import { isValidUSPhone, isValidEmail, PHONE_ERROR, EMAIL_ERROR } from '@/lib/validation'
 import PhoneInput from '@/components/ui/PhoneInput'
 import EmailInput from '@/components/ui/EmailInput'
 import { showValidationToast, showSuccessToast } from '@/lib/form-validation-toast'
 import { agencyAdminFormSchema, type AgencyAdminFormData } from '@/lib/schemas/client'
 import { convertPatientLeadToClientAction } from '@/app/actions/leads'
+import { createCareRecipientAction } from '@/app/actions/patients'
+import { careRecipientCreateSchema, careRecipientDefaults, type CareRecipientCreateData } from '@/lib/schemas/care-recipient'
 
 type AddNewClientModalMode = 'agency_admin' | 'care_recipient'
 
@@ -36,15 +35,16 @@ interface AddNewClientModalProps {
     state?: string
     zipCode?: string
   }
-  /** Enables the transactional lead conversion flow and creates the client in Intake status. */
+  /** Enables the transactional lead conversion flow and creates the client in In-Progress status. */
   conversionLeadId?: string | null
 }
 
 export default function AddNewClientModal({ isOpen, onClose, onSuccess, mode = 'care_recipient', prefill, conversionLeadId }: AddNewClientModalProps) {
   const router = useRouter()
-  const { data: session } = useSession()
   const [isLoading, setIsLoading] = useState(false)
   const [duplicateWarning, setDuplicateWarning] = useState<string | null>(null)
+  const { firstName: prefillFirstName, lastName: prefillLastName, email: prefillEmail, phone: prefillPhone,
+    streetAddress: prefillStreet, city: prefillCity, state: prefillState, zipCode: prefillZip } = prefill ?? {}
 
   // ─── Agency admin form (RHF + Zod) ───────────────────────────────────────
   const {
@@ -98,67 +98,36 @@ export default function AddNewClientModal({ isOpen, onClose, onSuccess, mode = '
     }
   }
 
-  // ─── Care recipient form (existing controlled state) ─────────────────────
-  const [formData, setFormData] = useState({
-    first_name: '',
-    last_name: '',
-    date_of_birth: '',
-    street_address: '',
-    city: '',
-    state: '',
-    zip_code: '',
-    phone_number: '',
-    email_address: '',
-    emergency_contact_name: '',
-    emergency_phone: '',
-    primary_diagnosis: '',
-    current_medications: '',
-    allergies: '',
-    gender: '',
-    class: ''
+  const {
+    register: careRegister, handleSubmit: careHandleSubmit, reset: resetCareForm,
+    setError: setCareError, formState: { errors: careErrors },
+  } = useForm<CareRecipientCreateData>({
+    resolver: zodResolver(careRecipientCreateSchema), mode: 'onBlur', defaultValues: careRecipientDefaults,
   })
 
   useEffect(() => {
-    if (!isOpen || !prefill) return
-    setFormData(prev => ({
-      ...prev,
-      first_name:    prefill.firstName ?? '',
-      last_name:     prefill.lastName ?? '',
-      email_address: prefill.email ?? '',
-      phone_number:  prefill.phone ?? '',
-      street_address: prefill.streetAddress ?? '',
-      city: prefill.city ?? '',
-      state: prefill.state ?? '',
-      zip_code: prefill.zipCode ?? '',
-    }))
+    if (!isOpen) return
+    resetCareForm({
+      ...careRecipientDefaults,
+      first_name: prefillFirstName ?? '', last_name: prefillLastName ?? '',
+      email_address: prefillEmail ?? '', phone_number: prefillPhone ?? '',
+      street_address: prefillStreet ?? '', city: prefillCity ?? '',
+      state: prefillState ?? '', zip_code: prefillZip ?? '',
+    })
     setDuplicateWarning(null)
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, conversionLeadId])
+  }, [isOpen, conversionLeadId, prefillFirstName, prefillLastName, prefillEmail, prefillPhone, prefillStreet, prefillCity, prefillState, prefillZip, resetCareForm])
+
+  const careField = (name: keyof CareRecipientCreateData) => ({
+    ...careRegister(name), 'aria-invalid': Boolean(careErrors[name]),
+    'aria-describedby': careErrors[name] ? name + '-error' : undefined,
+  })
+  const careError = (name: keyof CareRecipientCreateData) => careErrors[name]
+    ? <p id={name + '-error'} role="alert" className="mt-1 text-sm text-red-600">{careErrors[name]?.message}</p>
+    : null
 
   if (!isOpen) return null
 
-  const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => {
-    const { name, value } = e.target
-    setDuplicateWarning(null)
-    setFormData(prev => ({ ...prev, [name]: value }))
-  }
-
-  const handleCareRecipientSubmit = async (e: React.FormEvent) => {
-    e.preventDefault()
-
-    if (formData.phone_number && !isValidUSPhone(formData.phone_number)) {
-      showValidationToast({ error: `Phone number: ${PHONE_ERROR}` })
-      return
-    }
-    if (formData.emergency_phone && !isValidUSPhone(formData.emergency_phone)) {
-      showValidationToast({ error: `Emergency phone: ${PHONE_ERROR}` })
-      return
-    }
-    if (formData.email_address && !isValidEmail(formData.email_address)) {
-      showValidationToast({ error: EMAIL_ERROR })
-      return
-    }
-
+  const handleCareRecipientSubmit = async (formData: CareRecipientCreateData) => {
     setIsLoading(true)
 
     try {
@@ -180,10 +149,14 @@ export default function AddNewClientModal({ isOpen, onClose, onSuccess, mode = '
           return
         }
         if (!result.success || !result.patient) {
-          showValidationToast({
-            error: result.error ?? (result.fieldErrors ? undefined : 'Unable to convert this lead.'),
-            fieldErrors: result.fieldErrors,
+          const conversionFields: Record<string, keyof CareRecipientCreateData> = {
+            firstName: 'first_name', lastName: 'last_name', phone: 'phone_number', email: 'email_address',
+            streetAddress: 'street_address', city: 'city', state: 'state', zipCode: 'zip_code',
+          }
+          if (result.fieldErrors) Object.entries(result.fieldErrors).forEach(([key, messages]) => {
+            if (conversionFields[key]) setCareError(conversionFields[key], { message: messages[0] })
           })
+          else showValidationToast({ error: result.error ?? 'Unable to convert this lead.' })
           return
         }
         showSuccessToast('Lead converted to client intake')
@@ -192,82 +165,16 @@ export default function AddNewClientModal({ isOpen, onClose, onSuccess, mode = '
         onClose()
         return
       }
-      const user = session?.user
-      if (!user) {
-        showValidationToast({ error: 'You must be logged in to add a client' })
-        setIsLoading(false)
+      const result = await createCareRecipientAction(formData)
+      if (!result.success) {
+        if (result.fieldErrors) Object.entries(result.fieldErrors).forEach(([key, messages]) =>
+          setCareError(key as keyof CareRecipientCreateData, { message: messages[0] }))
+        else showValidationToast({ error: result.error ?? 'Unable to create client.' })
         return
       }
-
-      const { data: up } = await q.getAgencyIdFromProfile(user.id)
-      if (!up?.agency_id) {
-        showValidationToast({ error: 'Your account is not linked to an agency. Please contact the administrator.' })
-        setIsLoading(false)
-        return
-      }
-
-      const { data: insertedPatient, error: insertError } = await q.insertPatient({
-        agency_id: up.agency_id,
-        first_name: formData.first_name,
-        last_name: formData.last_name,
-        date_of_birth: formData.date_of_birth || null,
-        street_address: formData.street_address,
-        city: formData.city,
-        state: formData.state,
-        zip_code: formData.zip_code,
-        phone_number: formData.phone_number,
-        email_address: formData.email_address,
-        emergency_contact_name: formData.emergency_contact_name,
-        emergency_phone: formData.emergency_phone,
-        primary_diagnosis: formData.primary_diagnosis || null,
-        current_medications: formData.current_medications || null,
-        allergies: formData.allergies || null,
-        gender: formData.gender || null,
-        class: formData.class || null,
-        status: 'active',
-      })
-
-      if (insertError || !insertedPatient) {
-        showValidationToast({ error: insertError?.message ?? 'Failed to create client profile.' })
-        setIsLoading(false)
-        return
-      }
-
-      // Seed the initial primary address into patient_addresses
-      if (formData.street_address.trim()) {
-        await q.insertPatientAddress({
-          patient_id: (insertedPatient as any).id,
-          agency_id: up.agency_id,
-          label: 'Home',
-          street_address: formData.street_address,
-          city: formData.city,
-          state: formData.state,
-          zip_code: formData.zip_code,
-          is_primary: true,
-        })
-      }
-
-      setFormData({
-        first_name: '',
-        last_name: '',
-        date_of_birth: '',
-        street_address: '',
-        city: '',
-        state: '',
-        zip_code: '',
-        phone_number: '',
-        email_address: '',
-        emergency_contact_name: '',
-        emergency_phone: '',
-        primary_diagnosis: '',
-        current_medications: '',
-        allergies: '',
-        gender: '',
-        class: ''
-      })
-
+      resetCareForm(careRecipientDefaults)
       showSuccessToast('Client added successfully')
-      onSuccess?.(insertedPatient as Record<string, unknown>)
+      onSuccess?.(result.patient)
       await router.refresh()
       onClose()
     } catch {
@@ -284,14 +191,14 @@ export default function AddNewClientModal({ isOpen, onClose, onSuccess, mode = '
         <div className="sticky top-0 bg-white border-b border-gray-200 px-6 py-4 flex items-center justify-between">
           <div>
             <h2 className="text-2xl font-bold text-gray-900">
-              {mode === 'agency_admin' ? 'Add New Agency Admin' : conversionLeadId ? 'Convert Lead to Client Intake' : 'Add New Care Recipient'}
+              {mode === 'agency_admin' ? 'Add New Agency Admin' : conversionLeadId ? 'Convert Lead to Client' : 'Add New Care Recipient'}
             </h2>
             <p className="text-sm text-gray-600 mt-1">
               {mode === 'agency_admin'
                 ? 'Add an agency admin. Data is stored in user_profiles first, then in the clients table. A login link will be sent to the contact email.'
                 : conversionLeadId
                   ? 'Confirm the basic contact information. Clinical and insurance information will be collected during intake.'
-                  : 'Enter client information to create a new care recipient profile'}
+                  : 'Only first and last name are required. Add the remaining information when it becomes available.'}
             </p>
           </div>
           <button
@@ -426,10 +333,10 @@ export default function AddNewClientModal({ isOpen, onClose, onSuccess, mode = '
             </div>
           </form>
         ) : (
-          <form onSubmit={handleCareRecipientSubmit} noValidate className="p-6">
+          <form onSubmit={careHandleSubmit(handleCareRecipientSubmit)} onChange={() => setDuplicateWarning(null)} noValidate className="p-6">
           {conversionLeadId && (
             <div className="mb-5 rounded-lg border border-blue-100 bg-blue-50 px-4 py-3 text-sm text-blue-800">
-              This creates an <strong>Intake</strong> client, links the original lead and documents, and preserves the lead history.
+              This creates an <strong>In-Progress</strong> client, links the original lead and documents, and preserves the lead history.
             </div>
           )}
           {duplicateWarning && (
@@ -443,12 +350,11 @@ export default function AddNewClientModal({ isOpen, onClose, onSuccess, mode = '
               <label htmlFor="first_name" className="block text-sm font-semibold text-gray-700 mb-2">
                 First Name <span className="text-red-500">*</span>
               </label>
+              {careError('first_name')}
               <input
                 type="text"
                 id="first_name"
-                name="first_name"
-                value={formData.first_name}
-                onChange={handleChange}
+                {...careField('first_name')}
                 placeholder="Jane"
                 required
                 className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
@@ -460,12 +366,11 @@ export default function AddNewClientModal({ isOpen, onClose, onSuccess, mode = '
               <label htmlFor="last_name" className="block text-sm font-semibold text-gray-700 mb-2">
                 Last Name <span className="text-red-500">*</span>
               </label>
+              {careError('last_name')}
               <input
                 type="text"
                 id="last_name"
-                name="last_name"
-                value={formData.last_name}
-                onChange={handleChange}
+                {...careField('last_name')}
                 placeholder="Doe"
                 required
                 className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
@@ -477,12 +382,11 @@ export default function AddNewClientModal({ isOpen, onClose, onSuccess, mode = '
               <label htmlFor="date_of_birth" className="block text-sm font-semibold text-gray-700 mb-2">
                 Date of Birth
               </label>
+              {careError('date_of_birth')}
               <input
                 type="date"
                 id="date_of_birth"
-                name="date_of_birth"
-                value={formData.date_of_birth}
-                onChange={handleChange}
+                {...careField('date_of_birth')}
                 className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
               />
             </div>}
@@ -490,16 +394,14 @@ export default function AddNewClientModal({ isOpen, onClose, onSuccess, mode = '
             {/* Street Address */}
             <div>
               <label htmlFor="street_address" className="block text-sm font-semibold text-gray-700 mb-2">
-                Street Address {!conversionLeadId && <span className="text-red-500">*</span>}
+                Street Address
               </label>
+              {careError('street_address')}
               <input
                 type="text"
                 id="street_address"
-                name="street_address"
-                value={formData.street_address}
-                onChange={handleChange}
+                {...careField('street_address')}
                 placeholder="123 Main Street"
-                required={!conversionLeadId}
                 className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
               />
             </div>
@@ -507,16 +409,14 @@ export default function AddNewClientModal({ isOpen, onClose, onSuccess, mode = '
             {/* City */}
             <div>
               <label htmlFor="city" className="block text-sm font-semibold text-gray-700 mb-2">
-                City {!conversionLeadId && <span className="text-red-500">*</span>}
+                City
               </label>
+              {careError('city')}
               <input
                 type="text"
                 id="city"
-                name="city"
-                value={formData.city}
-                onChange={handleChange}
+                {...careField('city')}
                 placeholder="Austin"
-                required={!conversionLeadId}
                 className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
               />
             </div>
@@ -524,14 +424,12 @@ export default function AddNewClientModal({ isOpen, onClose, onSuccess, mode = '
             {/* State */}
             <div>
               <label htmlFor="state" className="block text-sm font-semibold text-gray-700 mb-2">
-                State {!conversionLeadId && <span className="text-red-500">*</span>}
+                State
               </label>
+              {careError('state')}
               <select
                 id="state"
-                name="state"
-                value={formData.state}
-                onChange={handleChange}
-                required={!conversionLeadId}
+                {...careField('state')}
                 className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
               >
                 <option value="">Select state</option>
@@ -544,16 +442,14 @@ export default function AddNewClientModal({ isOpen, onClose, onSuccess, mode = '
             {/* ZIP Code */}
             <div>
               <label htmlFor="zip_code" className="block text-sm font-semibold text-gray-700 mb-2">
-                ZIP Code {!conversionLeadId && <span className="text-red-500">*</span>}
+                ZIP Code
               </label>
+              {careError('zip_code')}
               <input
                 type="text"
                 id="zip_code"
-                name="zip_code"
-                value={formData.zip_code}
-                onChange={handleChange}
+                {...careField('zip_code')}
                 placeholder="78701"
-                required={!conversionLeadId}
                 className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
               />
             </div>
@@ -561,14 +457,12 @@ export default function AddNewClientModal({ isOpen, onClose, onSuccess, mode = '
             {/* Phone Number */}
             <div>
               <label htmlFor="phone_number" className="block text-sm font-semibold text-gray-700 mb-2">
-                Phone Number {!conversionLeadId && <span className="text-red-500">*</span>}
+                Phone Number
               </label>
+              {careError('phone_number')}
               <PhoneInput
                 id="phone_number"
-                name="phone_number"
-                value={formData.phone_number}
-                onChange={handleChange}
-                required={!conversionLeadId}
+                {...careField('phone_number')}
                 className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
               />
             </div>
@@ -576,16 +470,13 @@ export default function AddNewClientModal({ isOpen, onClose, onSuccess, mode = '
             {/* Email Address */}
             <div>
               <label htmlFor="email_address" className="block text-sm font-semibold text-gray-700 mb-2">
-                Email Address {!conversionLeadId && <span className="text-red-500">*</span>}
+                Email Address
               </label>
-              <input
-                type="email"
+              {careError('email_address')}
+              <EmailInput
                 id="email_address"
-                name="email_address"
-                value={formData.email_address}
-                onChange={handleChange}
+                {...careField('email_address')}
                 placeholder="client@email.com"
-                required={!conversionLeadId}
                 className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
               />
             </div>
@@ -594,16 +485,14 @@ export default function AddNewClientModal({ isOpen, onClose, onSuccess, mode = '
             {/* Emergency Contact Name */}
             <div>
               <label htmlFor="emergency_contact_name" className="block text-sm font-semibold text-gray-700 mb-2">
-                Emergency Contact Name <span className="text-red-500">*</span>
+                Emergency Contact Name
               </label>
+              {careError('emergency_contact_name')}
               <input
                 type="text"
                 id="emergency_contact_name"
-                name="emergency_contact_name"
-                value={formData.emergency_contact_name}
-                onChange={handleChange}
+                {...careField('emergency_contact_name')}
                 placeholder="Jane Doe (Daughter)"
-                required
                 className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
               />
             </div>
@@ -611,14 +500,12 @@ export default function AddNewClientModal({ isOpen, onClose, onSuccess, mode = '
             {/* Emergency Phone */}
             <div>
               <label htmlFor="emergency_phone" className="block text-sm font-semibold text-gray-700 mb-2">
-                Emergency Phone <span className="text-red-500">*</span>
+                Emergency Phone
               </label>
+              {careError('emergency_phone')}
               <PhoneInput
                 id="emergency_phone"
-                name="emergency_phone"
-                value={formData.emergency_phone}
-                onChange={handleChange}
-                required
+                {...careField('emergency_phone')}
                 className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
               />
             </div>
@@ -628,11 +515,10 @@ export default function AddNewClientModal({ isOpen, onClose, onSuccess, mode = '
               <label htmlFor="gender" className="block text-sm font-semibold text-gray-700 mb-2">
                 Gender
               </label>
+              {careError('gender')}
               <select
                 id="gender"
-                name="gender"
-                value={formData.gender}
-                onChange={handleChange}
+                {...careField('gender')}
                 className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
               >
                 <option value="">Select gender</option>
@@ -648,11 +534,10 @@ export default function AddNewClientModal({ isOpen, onClose, onSuccess, mode = '
               <label htmlFor="class" className="block text-sm font-semibold text-gray-700 mb-2">
                 Class
               </label>
+              {careError('class')}
               <select
                 id="class"
-                name="class"
-                value={formData.class}
-                onChange={handleChange}
+                {...careField('class')}
                 className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
               >
                 <option value="">Select class</option>
@@ -668,11 +553,10 @@ export default function AddNewClientModal({ isOpen, onClose, onSuccess, mode = '
               <label htmlFor="primary_diagnosis" className="block text-sm font-semibold text-gray-700 mb-2">
                 Primary Diagnosis
               </label>
+              {careError('primary_diagnosis')}
               <textarea
                 id="primary_diagnosis"
-                name="primary_diagnosis"
-                value={formData.primary_diagnosis}
-                onChange={handleChange}
+                {...careField('primary_diagnosis')}
                 placeholder="e.g., Alzheimer's Disease"
                 rows={2}
                 className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
@@ -684,11 +568,10 @@ export default function AddNewClientModal({ isOpen, onClose, onSuccess, mode = '
               <label htmlFor="current_medications" className="block text-sm font-semibold text-gray-700 mb-2">
                 Current Medications
               </label>
+              {careError('current_medications')}
               <textarea
                 id="current_medications"
-                name="current_medications"
-                value={formData.current_medications}
-                onChange={handleChange}
+                {...careField('current_medications')}
                 placeholder="List medications with dosages"
                 rows={2}
                 className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
@@ -700,11 +583,10 @@ export default function AddNewClientModal({ isOpen, onClose, onSuccess, mode = '
               <label htmlFor="allergies" className="block text-sm font-semibold text-gray-700 mb-2">
                 Allergies
               </label>
+              {careError('allergies')}
               <textarea
                 id="allergies"
-                name="allergies"
-                value={formData.allergies}
-                onChange={handleChange}
+                {...careField('allergies')}
                 placeholder="e.g., Penicillin, Peanuts"
                 rows={2}
                 className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
@@ -732,7 +614,7 @@ export default function AddNewClientModal({ isOpen, onClose, onSuccess, mode = '
               ) : (
                 <>
                   <Plus className="w-4 h-4" />
-                  {conversionLeadId ? (duplicateWarning ? 'Convert Anyway' : 'Convert to Intake') : 'Add Client'}
+                  {conversionLeadId ? (duplicateWarning ? 'Convert Anyway' : 'Convert to In-Progress') : 'Add Client'}
                 </>
               )}
             </button>

@@ -6,11 +6,11 @@ import { getSession } from '@/lib/auth'
 import {
   noteCreateSchema, noteUpdateSchema, noteDeleteSchema,
   type NoteCreateInput, type NoteUpdateInput, type NoteDeleteInput,
-  type InternalNoteSubjectType,
+  type InternalNoteSubjectType, noteContentSchema,
 } from '@/lib/schemas/internal-notes'
 
 type Actor = { id: string; role: string }
-type NoteTags = { tagged_patient_id: string | null; tagged_caregiver_id: string | null; content: string }
+type NoteTags = { tagged_patient_id: string | null; tagged_caregiver_id: string | null; content: string; is_status_reason: boolean }
 class AccessError extends Error {}
 const platform = (actor: Actor) => actor.role === 'admin' || actor.role === 'expert'
 const isApplication = (type: string) => type.startsWith('application')
@@ -82,15 +82,34 @@ export async function createInternalNote(input: NoteCreateInput): Promise<{error
   } catch(error) { return {error:message(error)} }
 }
 
+/** Internal repository boundary: the caller keeps this in the client status transaction. */
+export async function createClientStatusReason(input: {agencyId: string; patientId: string; content: string}): Promise<{error:string|null;id?:string}> {
+  const parsed = z.object({agencyId:z.uuid(),patientId:z.uuid(),content:noteContentSchema}).strict().safeParse(input)
+  if (!parsed.success) return {error:'Invalid status reason note'}
+  try {
+    return await withWriter(async actor => {
+      const data = parsed.data
+      await authorize(actor,{agencyId:data.agencyId,subjectType:'patient',subjectId:data.patientId})
+      const [row] = await sql<{id:string}[]>`INSERT INTO public.internal_notes
+        (agency_id,subject_type,subject_id,content,created_by,is_status_reason)
+        VALUES (${data.agencyId}::uuid,'patient',${data.patientId}::uuid,${data.content},${actor.id}::uuid,true) RETURNING id`
+      if (!row) throw new Error('Status reason insert failed')
+      await audit(actor,data.agencyId,row.id,'INSERT',{subject_type:'patient',subject_id:data.patientId,is_status_reason:true})
+      return {error:null,id:row.id}
+    })
+  } catch(error) { return {error:message(error)} }
+}
+
 export async function updateInternalNote(input: NoteUpdateInput): Promise<{error:string|null;oldTaggedPatientId?:string|null;oldTaggedCaregiverId?:string|null}> {
   try {
     const parsed=noteUpdateSchema.safeParse(input); if(!parsed.success) return {error:parsed.error.issues[0]?.message ?? 'Invalid input'}
     const data=parsed.data
     return await withWriter(async actor=>{
       await authorize(actor,data)
-      const [old]=await sql<NoteTags[]>`SELECT content,tagged_patient_id,tagged_caregiver_id FROM public.internal_notes
+      const [old]=await sql<NoteTags[]>`SELECT content,tagged_patient_id,tagged_caregiver_id,is_status_reason FROM public.internal_notes
         WHERE id=${data.noteId}::uuid AND agency_id=${data.agencyId}::uuid AND subject_type=${data.subjectType} AND subject_id=${data.subjectId}::uuid FOR UPDATE`
       if(!old) throw new AccessError('Note not found or not authorized')
+      if(old.is_status_reason) throw new AccessError('Status-change notes are retained as history. Add a follow-up note instead.')
       const rows=await sql`UPDATE public.internal_notes SET content=${data.content},updated_by=${actor.id}::uuid,updated_at=now(),
         tagged_patient_id=${data.taggedPatientId ?? null}::uuid,tagged_caregiver_id=${data.taggedCaregiverId ?? null}::uuid
         WHERE id=${data.noteId}::uuid RETURNING id`
@@ -109,9 +128,10 @@ export async function deleteInternalNote(input: NoteDeleteInput): Promise<{error
     const data=parsed.data
     return await withWriter(async actor=>{
       await authorize(actor,data)
-      const [old]=await sql<NoteTags[]>`SELECT content,tagged_patient_id,tagged_caregiver_id FROM public.internal_notes
+      const [old]=await sql<NoteTags[]>`SELECT content,tagged_patient_id,tagged_caregiver_id,is_status_reason FROM public.internal_notes
         WHERE id=${data.noteId}::uuid AND agency_id=${data.agencyId}::uuid AND subject_type=${data.subjectType} AND subject_id=${data.subjectId}::uuid FOR UPDATE`
       if(!old) throw new AccessError('Note not found or not authorized')
+      if(old.is_status_reason) throw new AccessError('Status-change notes are retained as history. Add a follow-up note instead.')
       await audit(actor,data.agencyId,data.noteId,'DELETE',{subject_type:data.subjectType,subject_id:data.subjectId,
         content_length:old.content.length,tagged_patient:Boolean(old.tagged_patient_id),tagged_caregiver:Boolean(old.tagged_caregiver_id)})
       const rows=await sql`DELETE FROM public.internal_notes WHERE id=${data.noteId}::uuid RETURNING id`

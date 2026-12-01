@@ -27,6 +27,17 @@ beforeEach(()=>{
   jest.mocked(logNoteSearchAction).mockResolvedValue({success:true})
 })
 afterEach(()=>{jest.useRealTimers()})
+
+test('status reason notes are visible as history without edit/delete actions; ordinary notes keep their actions',async()=>{
+  jest.mocked(getInternalNotesPanelDataAction).mockResolvedValue({...empty,notes:[
+    {...note(SUBJECT,'Synthetic retained reason'),is_status_reason:true},note(OTHER,'Synthetic ordinary note'),
+  ]})
+  render(<InternalNotesPanel subjectType="patient" subjectId={SUBJECT} agencyId={AGENCY} canManage />)
+  await screen.findByText('Synthetic retained reason')
+  expect(screen.getByText('Status history')).toBeVisible()
+  expect(screen.getAllByTitle('Edit note')).toHaveLength(1)
+  expect(screen.getAllByTitle('Delete note')).toHaveLength(1)
+})
 test('passes subject/agency/application scope to the authorized panel boundary',async()=>{
   render(<InternalNotesPanel subjectType="application" subjectId={SUBJECT} agencyId={AGENCY} applicationId={SUBJECT} canManage={false}/>)
   await screen.findByText('No internal notes yet.')

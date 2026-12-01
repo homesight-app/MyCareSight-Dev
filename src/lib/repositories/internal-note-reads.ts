@@ -12,6 +12,7 @@ export type NotePerson = { id: string; first_name: string; last_name: string }
 export type InternalNoteReadRow = {
   id: string; agency_id: string; subject_type: InternalNoteSubjectType; subject_id: string
   content: string; created_at: string; updated_at: string; created_by: string; updated_by: string | null
+  is_status_reason?: boolean
   tagged_patient_id: string | null; tagged_caregiver_id: string | null
   author: { full_name: string | null } | null; updater: { full_name: string | null } | null
   tagged_patient: NotePerson | null; tagged_caregiver: NotePerson | null
@@ -85,7 +86,7 @@ function noteRows(filter: ReturnType<typeof sql>) {
   return sql<InternalNoteReadRow[]>`
     SELECT n.id,n.agency_id,n.subject_type,n.subject_id,n.content,
       n.created_at::text,n.updated_at::text,n.created_by,n.updated_by,
-      n.tagged_patient_id,n.tagged_caregiver_id,
+      n.tagged_patient_id,n.tagged_caregiver_id,n.is_status_reason,
       CASE WHEN author.id IS NOT NULL THEN json_build_object('full_name',author.full_name) END AS author,
       CASE WHEN updater.id IS NOT NULL THEN json_build_object('full_name',updater.full_name) END AS updater,
       CASE WHEN p.id IS NOT NULL THEN json_build_object('id',p.id,'first_name',p.first_name,'last_name',p.last_name) END AS tagged_patient,

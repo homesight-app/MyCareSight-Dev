@@ -1,7 +1,6 @@
 import { withAuthorizedAgencyLeadListRead } from '@/lib/repositories/agency-lead-reads'
 import { z } from 'zod'
 import { agencyBranchesEnabled } from '@/lib/agency-branches'
-import AgencyBranchFilter from '@/components/AgencyBranchFilter'
 ﻿import { redirect } from 'next/navigation'
 import { getSession } from '@/lib/auth'
 import * as q from '@/lib/supabase/query'
@@ -48,7 +47,7 @@ export default async function AgencyLeadsPage({
   const ownerParam  = params.owner ?? 'all'
   const owner       = ownerParam === 'all' || ownerParam === 'unassigned' || /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(ownerParam)
     ? ownerParam : 'all'
-  const sortKey     = params.sortKey ?? 'created_at'
+  const sortKey     = params.sortKey === 'price' ? 'created_at' : params.sortKey ?? 'created_at'
   const sortDir     = (params.sortDir === 'asc' ? 'asc' : 'desc') as 'asc' | 'desc'
 
   const { leadsResult, stageCounts, allSources, ownerOptionsResult, agencyStages, leads, taskStatus } =
@@ -78,9 +77,9 @@ export default async function AgencyLeadsPage({
 
   return (
     <FeatureGate capability="client_management" agencyId={agencyId}>
-      {branchesEnabled && <AgencyBranchFilter value={branchId} />}
       <LeadsContent
         branchesEnabled={branchesEnabled}
+        initialBranchFilter={branchId ?? ''}
         leads={leads}
         totalCount={leadsResult.count}
         page={page}

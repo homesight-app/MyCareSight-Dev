@@ -71,7 +71,7 @@ async function mount(page: Page, options: { absoluteMinutes?: number; unavailabl
     if (url.pathname === '/api/session/status') {
       const method = route.request().method()
       requests.push(method)
-      if (unavailable) return route.fulfill({ status: 503, json: { status: 'unavailable' } })
+      if (unavailable) return route.fulfill({ status: 503, json: { status: 'unavailable', stage: method === 'POST' ? 'activity-write' : 'session-read' } })
       const now = await page.evaluate(() => Date.now())
       if (method === 'DELETE') { store.signedOut = true; return route.fulfill({ json: { status: 'signed-out' } }) }
       if (store.signedOut || now >= Math.min(store.absolute, store.lastActivity + 20 * 60_000)) return route.fulfill({ status: 401, json: { status: 'expired' } })
@@ -101,7 +101,7 @@ test('first local check tolerates route startup beyond ten seconds without a fal
   await expect(page.getByRole('dialog')).not.toBeVisible()
 })
 
-test('unresponsive local startup remains bounded, reports a safe timeout and recovers on explicit retry', async ({ page }) => {
+test('unresponsive local startup remains bounded, reports a safe timeout and recovers automatically', async ({ page }) => {
   const failures: string[] = []
   page.on('console', message => { if (message.type() === 'warning') failures.push(message.text()) })
   const state = await mount(page, { initialDelayMs: 65_000 })
@@ -109,11 +109,48 @@ test('unresponsive local startup remains bounded, reports a safe timeout and rec
   await expect(page.getByRole('heading', { name: 'Session verification unavailable' })).toBeVisible()
   expect(failures.join(' ')).toContain('stage: timeout')
   expect(state.requests).toEqual([])
-  await page.clock.fastForward(30_000)
-  expect(state.requests).toEqual([])
-  await page.getByRole('button', { name: 'Retry verification' }).click()
+  await page.clock.runFor(5000)
   await expect(page.getByRole('dialog')).not.toBeVisible()
   expect(state.requests).toEqual(['GET'])
+})
+
+test('a short outage automatically revalidates without losing a draft or renewing the session',async({page})=>{
+  const state=await mount(page)
+  await page.getByLabel('Synthetic draft').fill('Synthetic unsaved work')
+  await page.clock.runFor(100)
+  await expect.poll(()=>state.requests.filter(method=>method==='POST').length).toBe(1)
+  const lastActivity=state.store.lastActivity
+  state.setUnavailable(true)
+  await page.evaluate(()=>window.dispatchEvent(new Event('focus')))
+  await page.clock.runFor(500)
+  await expect(page.getByRole('heading',{name:'Session verification unavailable'})).toBeVisible()
+  state.setUnavailable(false)
+  await page.clock.runFor(5000)
+  await expect(page.getByRole('dialog')).not.toBeVisible()
+  await expect(page.getByLabel('Synthetic draft')).toHaveValue('Synthetic unsaved work')
+  expect(state.store.lastActivity).toBe(lastActivity)
+  expect(state.requests.filter(method=>method==='POST')).toHaveLength(1)
+  expect(state.requests).not.toContain('DELETE')
+})
+
+test('a persistent outage performs only two recovery GETs and keeps editing blocked',async({page})=>{
+  const state=await mount(page,{unavailable:true})
+  await page.clock.runFor(5000)
+  await expect.poll(()=>state.requests.length).toBe(2)
+  await page.clock.runFor(10_000)
+  await expect.poll(()=>state.requests.length).toBe(3)
+  await page.clock.runFor(60_000)
+  expect(state.requests).toEqual(['GET','GET','GET'])
+  await expect(page.getByRole('heading',{name:'Session verification unavailable'})).toBeVisible()
+})
+
+test('automatic recovery respects an expired session and redirects without renewing it',async({page})=>{
+  const state=await mount(page,{unavailable:true})
+  state.store.lastActivity-=21*60_000
+  state.setUnavailable(false)
+  await page.clock.runFor(5000)
+  await expect(page).toHaveURL(/\/pages\/auth\/login/)
+  expect(state.requests.filter(method=>method==='POST')).toHaveLength(0)
 })
 
 test('warns after fifteen idle minutes, contains keyboard focus, stays signed in then redirects at expiry', async ({ page }) => {
@@ -166,7 +203,15 @@ test('outage blocks editing, preserves only the in-memory form and retries witho
   await page.clock.runFor(500)
   await expect(page.getByRole('heading', { name: 'Session verification unavailable' })).toBeVisible()
   expect(state.requests).not.toContain('DELETE')
+  // Settle the bounded recovery sequence before jumping the clock past expiry.
+  await page.clock.runFor(5000)
+  await expect.poll(()=>state.requests.filter(method=>method==='GET').length).toBe(3)
+  await page.clock.runFor(10_000)
+  await expect.poll(()=>state.requests.filter(method=>method==='GET').length).toBe(4)
+  const expiryCheck=page.waitForResponse(response=>response.url().endsWith('/api/session/status'))
   await page.clock.fastForward(21 * 60_000)
+  await (await expiryCheck).finished()
+  await page.clock.runFor(100)
   const count = state.requests.length
   await page.clock.fastForward(60_000)
   expect(state.requests.length).toBe(count)
@@ -194,6 +239,14 @@ test('public pages issue no lifecycle requests', async ({ page }) => {
   await page.clock.fastForward(60 * 60_000)
   expect(state.requests).toEqual([])
   await expect(page.getByRole('dialog')).toHaveCount(0)
+})
+
+test('mouse movement alone sends no session activity requests',async({page})=>{
+  const state=await mount(page)
+  await page.mouse.move(200,250)
+  await page.mouse.move(650,350)
+  await page.clock.runFor(60_000)
+  expect(state.requests).toEqual(['GET'])
 })
 
 test('cross-tab activity messages reverify the warning and sign-out messages redirect', async ({ page }) => {
@@ -227,4 +280,6 @@ test('failed voluntary logout stays blocked rather than claiming the server sess
   await expect(page.getByRole('heading', { name: 'Session verification unavailable' })).toBeVisible()
   expect(state.store.signedOut).toBe(false)
   await expect(page).toHaveURL(/\/pages\/agency\/clients/)
+  await page.clock.runFor(60_000)
+  expect(state.requests.filter(method=>method==='DELETE')).toHaveLength(1)
 })

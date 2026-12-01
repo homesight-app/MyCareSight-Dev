@@ -8,19 +8,19 @@ import LoadingSpinner from "@/components/LoadingSpinner";
 import DataTable, { type DataTableColumn } from "@/components/ui/DataTable";
 import Button from "@/components/ui/PrimaryButton";
 import AddNewClientModal from "@/components/AddNewClientModal";
-import * as q from "@/app/actions/query-bridge";
+import ClientStatusModal from "@/components/ClientStatusModal";
+import { CLIENT_STATUSES, clientStatusLabel } from "@/lib/client-status";
 import type { ClientsListPatient } from "@/lib/map-inserted-patient-to-list-row";
 import { patientFullName } from "@/lib/patient-name";
 import { recordBranchLabel } from "@/lib/agency-branches";
 import type { ClientListQuery, ClientListSortKey } from "@/lib/client-list";
 import { useAgencyBranchOptions } from "@/hooks/useAgencyBranchOptions";
-import { toast } from "sonner";
 
 interface ClientsContentProps {
   clients: ClientsListPatient[];
   totalCount: number;
-  activeCount: number;
-  totalAllCount: number;
+  activeCount?: number;
+  totalAllCount?: number;
   page: number;
   pageSize: number;
   search: string;
@@ -50,7 +50,7 @@ export default function ClientsContent({
   const [navigatingClientId, setNavigatingClientId] = useState<string | null>(
     null,
   );
-  const [savingId, setSavingId] = useState<string | null>(null);
+  const [statusClient, setStatusClient] = useState<ClientsListPatient | null>(null);
   const [isPending, startTransition] = useTransition();
   const [portalMounted, setPortalMounted] = useState(false);
   const navigationTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -71,7 +71,7 @@ export default function ClientsContent({
   const lastNavigation = useRef<string | null>(null);
   const [query, setQuery] = useState(serverQuery);
   const [debouncedSearch, setDebouncedSearch] = useState(search);
-  const blocked = isPending || !!navigatingClientId || !!savingId;
+  const blocked = isPending || !!navigatingClientId || !!statusClient;
 
   useEffect(() => {
     setPortalMounted(true);
@@ -124,25 +124,6 @@ export default function ClientsContent({
       25_000,
     );
     startTransition(() => router.push(`/pages/agency/clients/${clientId}`));
-  };
-  const toggleStatus = async (client: ClientsListPatient) => {
-    if (blocked) return;
-    setSavingId(client.id);
-    try {
-      const result = await q.updatePatientStatus(
-        client.id,
-        client.status === "active" ? "inactive" : "active",
-      );
-      if (result.error) {
-        toast.error("Unable to update client status. Please try again.");
-        return;
-      }
-      refresh();
-    } catch {
-      toast.error("Unable to update client status. Please try again.");
-    } finally {
-      setSavingId(null);
-    }
   };
   const initials = (name: string) =>
     name
@@ -253,13 +234,9 @@ export default function ClientsContent({
       retainEmphasis: true,
       render: (client) => (
         <span
-          className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium ${client.status === "active" ? "bg-green-100 text-green-700" : client.status === "pending" ? "bg-amber-50 text-amber-700" : "bg-gray-100 text-gray-500"}`}
+          className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium ${client.status === "active" ? "bg-green-100 text-green-700" : client.status === "in_progress" || client.status === "on_hold" ? "bg-amber-50 text-amber-700" : "bg-gray-100 text-gray-500"}`}
         >
-          {client.status === "active"
-            ? "Active"
-            : client.status === "pending"
-              ? "Intake"
-              : "Inactive"}
+          {clientStatusLabel(client.status)}
         </span>
       ),
     },
@@ -307,7 +284,7 @@ export default function ClientsContent({
           className="inline-flex bg-gray-100 rounded-xl p-1 gap-1"
           aria-label="Client status"
         >
-          {(["active", "pending", "inactive", "all"] as const).map((status) => (
+          {([...CLIENT_STATUSES, "all"] as const).map((status) => (
             <button
               key={status}
               type="button"
@@ -316,11 +293,7 @@ export default function ClientsContent({
               onClick={() => changeQuery({ status, page: 0 })}
               className={`px-4 py-1.5 text-sm font-medium rounded-lg transition-colors ${query.status === status ? "bg-white text-gray-900 shadow-sm" : "text-gray-500 hover:text-gray-700"}`}
             >
-              {status === "all"
-                ? "All"
-                : status === "pending"
-                  ? "Intake"
-                  : status.charAt(0).toUpperCase() + status.slice(1)}
+              {status === "all" ? "All" : clientStatusLabel(status)}
             </button>
           ))}
         </div>
@@ -396,19 +369,20 @@ export default function ClientsContent({
             href: `/pages/agency/clients/${client.id}`,
           },
           {
-            label: client.status === "active" ? "Deactivate" : "Activate",
-            onClick: () => toggleStatus(client),
-            destructive: client.status === "active",
-            positive: client.status !== "active",
+            label: "Change Status",
+            onClick: () => setStatusClient(client),
           },
         ]}
       />
+      {statusClient && <ClientStatusModal patientId={statusClient.id} currentStatus={statusClient.status}
+        onClose={() => setStatusClient(null)} onSaved={() => { setStatusClient(null); refresh(); }} />}
       <AddNewClientModal
         isOpen={isModalOpen}
         onClose={() => setIsModalOpen(false)}
         onSuccess={() => {
           setIsModalOpen(false);
-          refresh();
+          if (query.status !== "in_progress" || query.page !== 0) changeQuery({ status: "in_progress", page: 0 });
+          else refresh();
         }}
       />
     </div>

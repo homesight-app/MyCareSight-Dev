@@ -161,12 +161,33 @@ export function readTargetConfiguration(environment = process.env) {
   }
 }
 
+/** Postgres.js simple-protocol scripts return Result[] when there are multiple
+ * statement results. Keep exactly one assertion SELECT, ignoring only commands
+ * with neither columns nor rows. Never flatten away an empty/failed assertion. */
+export function extractVerifierRows(result, migrationId) {
+  if (!Array.isArray(result)) {
+    throw new Error(`Migration ${migrationId} verifier returned an unsupported result shape`)
+  }
+  if (!result.some(Array.isArray)) return Array.from(result)
+  if (!result.every(Array.isArray)) {
+    throw new Error(`Migration ${migrationId} verifier returned mixed result shapes`)
+  }
+  const assertionSets = result.filter(set => set.length > 0 || (Array.isArray(set.columns) && set.columns.length > 0))
+  if (assertionSets.length !== 1) {
+    throw new Error(`Migration ${migrationId} verifier must return exactly one assertion result set`)
+  }
+  return Array.from(assertionSets[0])
+}
+
 export function validateVerifierRows(rows, expectations, migrationId) {
   if (!Array.isArray(rows) || rows.length !== 1) {
     throw new Error(`Migration ${migrationId} verifier must return exactly one row`)
   }
 
   const row = rows[0]
+  if (row === null || typeof row !== 'object' || Array.isArray(row)) {
+    throw new Error(`Migration ${migrationId} verifier returned an unsupported assertion row`)
+  }
   const booleanEntries = Object.entries(row).filter(([, value]) => typeof value === 'boolean')
   if (expectations.allBooleansTrue) {
     if (booleanEntries.length === 0) {

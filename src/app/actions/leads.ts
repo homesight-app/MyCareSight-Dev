@@ -15,10 +15,12 @@ import {
   getManageableLeadDocument,
   insertLeadDocument,
 } from '@/lib/repositories/lead-documents'
-import { leadConversionSchema, patientLeadDetailsSchema } from '@/lib/schemas/patient-lead'
+import { directLeadConversionSchema, leadConversionSchema, patientLeadDetailsSchema } from '@/lib/schemas/patient-lead'
 import { zodErrorToFieldErrors } from '@/lib/validation'
 import { leadCreateSchema, leadUpdateSchema } from '@/lib/schemas/lead'
 import { BranchError, saveRecordAttributesWithBranch } from '@/lib/repositories/agency-branches'
+import { assertAgencyCapability } from '@/lib/feature-access'
+import { AGENCY_LEAD_OUTCOME_LABELS } from '@/lib/constants/lead-configs'
 
 type LeadCollaborator = {
   id: string
@@ -185,6 +187,7 @@ export async function getAdminLeadOwnerOptionsAction() {
 export async function createLead(payload: {
   leadType: 'agency' | 'patient'
   agencyId?: string
+  branchId?: string
   contactFirstName: string
   contactLastName: string
   contactEmail?: string
@@ -218,6 +221,8 @@ export async function createLead(payload: {
   }
   const agencyId = payload.leadType === 'patient' ? actor.agencyId : null
   if (payload.leadType === 'patient' && !agencyId) return { error: 'An active agency membership is required' }
+  const useBranches = payload.leadType === 'patient' && agencyBranchesEnabled()
+  if (payload.branchId !== undefined && !useBranches) return { error: 'Branch selection is not available for this lead.' }
 
   const ownerId = payload.leadOwnerId === undefined
     ? actor.id
@@ -229,23 +234,29 @@ export async function createLead(payload: {
   try {
     const data = await withUserContext(actor.id, actor.role, agencyId, async () => {
       const tx = sql
-      const [created] = await tx<{ id: string }[]>`
+      if (agencyId) await assertAgencyCapability(agencyId, 'client_management')
+      if (payload.branchId !== undefined) {
+        const [branch] = await tx`SELECT id FROM public.agency_branches
+          WHERE id = ${payload.branchId}::uuid AND agency_id = ${agencyId}::uuid AND status = 'active' FOR SHARE`
+        if (!branch) throw new BranchError('Choose an active branch belonging to your agency.')
+      }
+      const [created] = await tx<{ id: string; branch_id?: string }[]>`
         INSERT INTO leads (
           lead_type, agency_id, created_by, assigned_to,
           contact_first_name, contact_last_name, contact_email, contact_phone,
           company_name, service_type, stage, price,
           retainer_amount, retainer_paid_date, installments, installment_amount,
           signed_date, notes, source, converted_agency_id, lead_owner_id,
-          service_states, status, updated_at
+          service_states, status, updated_at ${useBranches ? sql`, branch_id` : sql``}
         ) VALUES (
           ${payload.leadType}, ${agencyId}, ${actor.id}, ${payload.assignedTo ?? null},
           ${payload.contactFirstName}, ${payload.contactLastName}, ${payload.contactEmail ?? null}, ${payload.contactPhone ?? null},
           ${payload.companyName ?? null}, ${payload.serviceType ?? null}, ${payload.stage ?? 'new'}, ${payload.price ?? null},
           ${payload.retainerAmount ?? null}, ${payload.retainerPaidDate ?? null}, ${payload.installments ?? null}, ${payload.installmentAmount ?? null},
           ${payload.signedDate ?? null}, ${payload.notes ?? null}, ${payload.source ?? null}, ${payload.convertedAgencyId ?? null}, ${ownerId},
-          ${payload.serviceStates ?? null}, 'active', ${new Date().toISOString()}
+          ${payload.serviceStates ?? null}, 'active', ${new Date().toISOString()} ${useBranches ? sql`, ${payload.branchId ?? null}::uuid` : sql``}
         )
-        RETURNING id
+        RETURNING id ${useBranches ? sql`, branch_id` : sql``}
       `
       if (!created) throw new Error('Insert failed')
       await tx`
@@ -253,7 +264,7 @@ export async function createLead(payload: {
           agency_id, table_name, record_id, action, performed_by_user_id, details
         ) VALUES (
           ${agencyId}::uuid, 'leads', ${created.id}::uuid, 'ASSIGN_OWNER', ${actor.id}::uuid,
-          ${tx.json({ owner_user_id: ownerId, operation: 'lead_created' })}::jsonb
+          ${tx.json({ owner_user_id: ownerId, operation: 'lead_created', ...(useBranches ? { branch_id: created.branch_id } : {}) })}::jsonb
         )
       `
       return created
@@ -262,6 +273,7 @@ export async function createLead(payload: {
     revalidateLeadPaths()
     return { error: null, leadId: data.id }
   } catch (err: any) {
+    if (err instanceof BranchError) return { error: 'Check the highlighted fields.', fieldErrors: { branchId: [err.message] } }
     return { error: 'Failed to create lead. Refresh before retrying.' }
   }
 }
@@ -807,7 +819,21 @@ export async function updatePatientLeadDetailsAction(
   return { success: true }
 }
 
-export async function convertPatientLeadToClientAction(input: unknown): Promise<{
+export async function convertPatientLeadToClientAction(input: unknown) {
+  return convertPatientLead(input, false)
+}
+
+export async function convertStoredPatientLeadToClientAction(input: unknown): Promise<{
+  success: boolean; patient?: { id: string }; error?: string;
+  fieldErrors?: Record<string, string[]>; requiresDuplicateConfirmation?: boolean;
+}> {
+  const result = await convertPatientLead(input, true)
+  return result.success && result.patient
+    ? { success: true as const, patient: { id: String(result.patient.id) } }
+    : { ...result, patient: undefined }
+}
+
+async function convertPatientLead(input: unknown, fromLead: boolean): Promise<{
   success: boolean
   error?: string
   fieldErrors?: Record<string, string[]>
@@ -816,17 +842,23 @@ export async function convertPatientLeadToClientAction(input: unknown): Promise<
 }> {
   const { error: authErr, session } = await requireAgencyMember()
   if (authErr || !session) return { success: false, error: authErr ?? 'Forbidden' }
-  const parsed = leadConversionSchema.safeParse(input)
-  if (!parsed.success) return { success: false, fieldErrors: zodErrorToFieldErrors(parsed.error) }
+  const request = fromLead ? directLeadConversionSchema.safeParse(input) : leadConversionSchema.safeParse(input)
+  if (!request.success) return { success: false, error: 'Check the conversion request.', fieldErrors: zodErrorToFieldErrors(request.error) }
   const agencyId = session.profile?.agency_id ?? null
   if (!agencyId) return { success: false, error: 'No agency found for this user' }
 
   try {
     const outcome = await withUserContext(session.user.id, session.profile?.role ?? '', agencyId, async () => {
-      const [lead] = await sql<{ id: string; stage: string; converted_client_id: string | null }[]>`
-        SELECT id, stage, converted_client_id
+      const actor = await getCurrentLeadActorScope()
+      if (!actor || actor.agencyId !== agencyId || !['company_owner', 'care_coordinator'].includes(actor.role)) {
+        return { success: false, error: 'Lead not found or not authorized' }
+      }
+      await assertAgencyCapability(agencyId, 'client_management')
+      const [lead] = await sql<({ id: string; stage: string; converted_client_id: string | null } & Record<string, string | null>)[]>`
+        SELECT id, stage, converted_client_id, contact_first_name, contact_last_name, contact_email, contact_phone,
+          contact_address1, contact_address2, contact_city, contact_state, contact_zip
         FROM public.leads
-        WHERE id = ${parsed.data.leadId}::uuid AND agency_id = ${agencyId}::uuid AND lead_type = 'patient'
+        WHERE id = ${request.data.leadId}::uuid AND agency_id = ${agencyId}::uuid AND lead_type = 'patient'
         FOR UPDATE
         LIMIT 1
       `
@@ -844,8 +876,16 @@ export async function convertPatientLeadToClientAction(input: unknown): Promise<
         LIMIT 1
       `
       if (wonStage && lead.stage !== wonStage.key) {
-        return { success: false, error: 'Move the lead to the won stage before converting it to a client' }
+        return { success: false, error: `Move the lead to ${AGENCY_LEAD_OUTCOME_LABELS.signed} before converting it to a client` }
       }
+      const parsed = leadConversionSchema.safeParse(fromLead ? {
+        leadId: request.data.leadId, confirmPossibleDuplicate: request.data.confirmPossibleDuplicate,
+        firstName: lead.contact_first_name ?? '', lastName: lead.contact_last_name ?? '',
+        email: lead.contact_email ?? '', phone: lead.contact_phone ?? '',
+        streetAddress: [lead.contact_address1, lead.contact_address2].filter(Boolean).join(', '),
+        city: lead.contact_city ?? '', state: lead.contact_state ?? '', zipCode: lead.contact_zip ?? '',
+      } : request.data)
+      if (!parsed.success) return { success: false, error: 'Update the lead contact details before converting.', fieldErrors: zodErrorToFieldErrors(parsed.error) }
       const email = parsed.data.email?.trim() || null
       const phone = parsed.data.phone?.trim() || null
       const [duplicate] = await sql<{ id: string }[]>`
@@ -872,7 +912,7 @@ export async function convertPatientLeadToClientAction(input: unknown): Promise<
         ) VALUES (
           ${agencyId}::uuid, ${parsed.data.firstName}, ${parsed.data.lastName}, ${phone ?? ''}, ${email ?? ''},
           ${parsed.data.streetAddress ?? ''}, ${parsed.data.city ?? ''}, ${parsed.data.state ?? ''}, ${parsed.data.zipCode ?? ''},
-          '', '', 'pending' ${agencyBranchesEnabled() ? sql`, (SELECT branch_id FROM public.leads WHERE id = ${parsed.data.leadId}::uuid AND agency_id = ${agencyId}::uuid)` : sql``}
+          '', '', 'in_progress' ${agencyBranchesEnabled() ? sql`, (SELECT branch_id FROM public.leads WHERE id = ${parsed.data.leadId}::uuid AND agency_id = ${agencyId}::uuid)` : sql``}
         ) RETURNING *
       `
       if (details?.poc_name?.trim()) {
@@ -908,7 +948,7 @@ export async function convertPatientLeadToClientAction(input: unknown): Promise<
         ) VALUES (
           ${agencyId}::uuid, ${patient.id}::uuid, 'leads', ${parsed.data.leadId}::uuid,
           'CONVERT_TO_CLIENT', ${session.user.id}::uuid,
-          ${sql.json({ document_count: documentCount?.count ?? 0, client_status: 'pending', duplicate_override: Boolean(duplicate) })}::jsonb
+          ${sql.json({ document_count: documentCount?.count ?? 0, client_status: 'in_progress', duplicate_override: Boolean(duplicate) })}::jsonb
         )
       `
       const representatives = details?.poc_name?.trim()
@@ -917,11 +957,13 @@ export async function convertPatientLeadToClientAction(input: unknown): Promise<
       return { success: true, patient: { ...patient, patients_representatives: representatives } }
     })
     if (!outcome.success) return outcome
-    revalidateLeadDetail(parsed.data.leadId)
-    revalidateLeadPaths()
-    revalidatePath('/pages/agency/clients')
+    try {
+      revalidateLeadDetail(request.data.leadId)
+      revalidateLeadPaths()
+      revalidatePath('/pages/agency/clients')
+    } catch { /* A committed conversion must still return its client destination. */ }
     return outcome
   } catch {
-    return { success: false, error: 'Unable to convert this lead. No client was created.' }
+    return { success: false, error: 'Unable to confirm conversion. Refresh the lead before retrying.' }
   }
 }

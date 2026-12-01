@@ -2,21 +2,21 @@ import { StrictMode, type ComponentProps } from 'react'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import ClientsContent from '@/components/ClientsContent'
 import { branchOptionsAction } from '@/app/actions/agency-branches'
-import { updatePatientStatus } from '@/app/actions/query-bridge'
+import { changeClientStatusAction } from '@/app/actions/client-status'
 import { mapInsertedPatientToListPatient } from '@/lib/map-inserted-patient-to-list-row'
 import { toast } from 'sonner'
 
 const router = { push: jest.fn(), refresh: jest.fn() }
 jest.mock('next/navigation', () => ({ useRouter: () => router }))
 jest.mock('@/app/actions/agency-branches', () => ({ branchOptionsAction: jest.fn() }))
-jest.mock('@/app/actions/query-bridge', () => ({ updatePatientStatus: jest.fn() }))
+jest.mock('@/app/actions/client-status', () => ({ changeClientStatusAction: jest.fn() }))
 jest.mock('sonner', () => ({ toast: { error: jest.fn() } }))
 jest.mock('@/components/AddNewClientModal', () => ({ __esModule: true, default: ({ isOpen, onClose, onSuccess }: any) => isOpen
   ? <div role="dialog" aria-label="Existing add client"><button onClick={() => onSuccess({ id: 'new-client' })}>Save synthetic client</button><button onClick={onClose}>Cancel</button></div> : null }))
 
 const main = '76000000-0000-4000-8000-000000000001'
 const west = '76000000-0000-4000-8000-000000000002'
-const client = { ...mapInsertedPatientToListPatient({ id: 'synthetic-client', first_name: 'Synthetic', last_name: 'Client', date_of_birth: '1980-01-02',
+const client = { ...mapInsertedPatientToListPatient({ id: '97000000-0000-4000-8000-000000000003', first_name: 'Synthetic', last_name: 'Client', date_of_birth: '1980-01-02',
   gender: 'Male', class: 'Private Pay', emergency_contact_name: 'Synthetic Contact', emergency_phone: '555-0100',
   patients_representatives: [{ id: 'rep-1', name: 'Synthetic First', relationship: 'Family', phone_number: '555-0101' },
     { id: 'rep-2', name: 'Synthetic Second', relationship: 'Family', phone_number: '555-0102' }] }), branch_id: main, branch_name: 'Main' }
@@ -36,7 +36,7 @@ beforeEach(() => {
   jest.mocked(branchOptionsAction).mockResolvedValue({ success: true, data: [
     { id: main, name: 'Main', status: 'active', is_default: true }, { id: west, name: 'West', status: 'inactive', is_default: false },
   ] } as any)
-  jest.mocked(updatePatientStatus).mockResolvedValue({ error: null } as any)
+  jest.mocked(changeClientStatusAction).mockResolvedValue({ success: true, status: 'inactive' } as any)
 })
 afterEach(() => jest.useRealTimers())
 
@@ -116,23 +116,26 @@ test('All explicitly survives the route default, and browser history restores st
   expect(router.push).toHaveBeenCalledTimes(1)
 })
 
-test('opens the existing creation modal and refreshes after success instead of prepending an unsorted record', async () => {
+test('opens creation and navigates to In-Progress after success instead of prepending an unsorted record', async () => {
   await mount({ branchFilter: west, search: 'match', statusFilter: 'inactive' })
   fireEvent.click(screen.getByRole('button', { name: 'Add New Client' }))
   expect(screen.getByRole('dialog', { name: 'Existing add client' })).toBeVisible()
   fireEvent.click(screen.getByRole('button', { name: 'Save synthetic client' }))
-  expect(router.refresh).toHaveBeenCalledTimes(1)
+  await waitFor(() => expect(router.push).toHaveBeenCalledWith(expect.stringContaining('status=in_progress'), { scroll: false }))
   expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   expect(screen.getByRole('button', { name: 'Open Synthetic Client' })).toBeVisible()
 })
 
 test.each([false, true])('status action stays isolated from row navigation; failure=%s preserves server rows', async failure => {
-  jest.mocked(updatePatientStatus).mockResolvedValue({ error: failure ? { message: 'private provider details' } : null } as any)
+  jest.mocked(changeClientStatusAction).mockResolvedValue(failure ? { success: false, error: 'Unable to update client status. Please try again.' } : { success: true, status: 'inactive' } as any)
   await mount()
   fireEvent.click(screen.getByRole('button', { name: 'Actions for Synthetic Client' }))
-  expect(screen.getByRole('menuitem', { name: 'View Details' })).toHaveAttribute('href', '/pages/agency/clients/synthetic-client')
-  fireEvent.click(screen.getByRole('menuitem', { name: 'Deactivate' }))
-  await waitFor(() => expect(updatePatientStatus).toHaveBeenCalledWith('synthetic-client', 'inactive'))
+  expect(screen.getByRole('menuitem', { name: 'View Details' })).toHaveAttribute('href', '/pages/agency/clients/97000000-0000-4000-8000-000000000003')
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Change Status' }))
+  fireEvent.change(screen.getByLabelText(/^Status/), { target: { value: 'inactive' } })
+  fireEvent.change(screen.getByLabelText(/^Reason/), { target: { value: 'Synthetic reason' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save Status' }))
+  await waitFor(() => expect(changeClientStatusAction).toHaveBeenCalledWith(expect.objectContaining({ status: 'inactive', reason: 'Synthetic reason' })))
   await act(async () => {})
   expect(router.push).not.toHaveBeenCalled()
   await waitFor(() => expect(screen.getByRole('button', { name: 'Open Synthetic Client' })).toBeVisible())
@@ -146,7 +149,7 @@ test('primary record button opens the existing details route and cleans up its n
   jest.useFakeTimers()
   const view = await mount()
   fireEvent.click(screen.getByRole('button', { name: 'Open Synthetic Client' }))
-  expect(router.push).toHaveBeenCalledWith('/pages/agency/clients/synthetic-client')
+  expect(router.push).toHaveBeenCalledWith('/pages/agency/clients/97000000-0000-4000-8000-000000000003')
   view.unmount()
   expect(jest.getTimerCount()).toBe(0)
 })

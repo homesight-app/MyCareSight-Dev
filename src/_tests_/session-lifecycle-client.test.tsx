@@ -25,7 +25,7 @@ const stalled = (_url: unknown, init: RequestInit) => new Promise<Response>((_re
   init.signal?.addEventListener('abort', () => reject(new DOMException('synthetic private failure', 'AbortError')), { once: true })
 })
 
-test('non-development startup keeps the ten-second timeout and emits only a safe classification', async () => {
+test('a ten-second timeout emits only a safe classification and recovers with one automatic GET', async () => {
   fetchMock.mockImplementationOnce(stalled)
   await mount()
   await act(async () => { jest.advanceTimersByTime(9999) })
@@ -33,13 +33,75 @@ test('non-development startup keeps the ten-second timeout and emits only a safe
   await act(async () => { jest.advanceTimersByTime(1) })
   expect(screen.getByRole('dialog')).toBeVisible()
   expect(warning.mock.calls).toEqual([['[auth] Session lifecycle check unavailable', { stage: 'timeout', method: 'GET' }]])
-  await act(async () => { jest.advanceTimersByTime(60_000) })
-  expect(fetchMock).toHaveBeenCalledTimes(1)
-  fireEvent.click(screen.getByRole('button', { name: 'Retry verification' }))
-  await act(async () => {})
+  await act(async () => { jest.advanceTimersByTime(5000) })
   expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   expect(fetchMock).toHaveBeenCalledTimes(2)
   expect(fetchMock.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true)
+  await act(async () => { jest.advanceTimersByTime(60_000) })
+  expect(fetchMock).toHaveBeenCalledTimes(2)
+})
+
+const outage = () => ({ok:false,status:503,json:async()=>({status:'unavailable',stage:'session-read'})})
+test('a persistent datastore outage stays blocked and stops after two automatic GETs',async()=>{
+  fetchMock.mockImplementation(outage)
+  await mount()
+  await act(async()=>{jest.advanceTimersByTime(5000)})
+  expect(fetchMock).toHaveBeenCalledTimes(2)
+  await act(async()=>{jest.advanceTimersByTime(10_000)})
+  expect(fetchMock).toHaveBeenCalledTimes(3)
+  await act(async()=>{jest.advanceTimersByTime(5*60_000)})
+  expect(fetchMock).toHaveBeenCalledTimes(3)
+  expect(screen.getByRole('heading',{name:'Session verification unavailable'})).toBeVisible()
+  expect(fetchMock.mock.calls.every(([,init])=>init.method==='GET')).toBe(true)
+  fetchMock.mockResolvedValueOnce(ok())
+  fireEvent.click(screen.getByRole('button',{name:'Retry verification'}))
+  await act(async()=>{})
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+})
+
+test.each(['configuration','origin'])('does not automatically retry %s failures',async stage=>{
+  fetchMock.mockResolvedValue({ok:false,status:503,json:async()=>({status:'unavailable',stage})})
+  await mount()
+  await act(async()=>{jest.advanceTimersByTime(60_000)})
+  expect(fetchMock).toHaveBeenCalledTimes(1)
+  expect(screen.getByRole('heading',{name:'Session verification unavailable'})).toBeVisible()
+})
+
+test('hidden tabs cancel recovery checks and returning verifies without sending activity',async()=>{
+  let visible=true
+  Object.defineProperty(document,'visibilityState',{configurable:true,get:()=>visible?'visible':'hidden'})
+  try{
+    fetchMock.mockImplementation(outage)
+    await mount()
+    visible=false
+    fireEvent(document,new Event('visibilitychange'))
+    await act(async()=>{jest.advanceTimersByTime(60_000)})
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    fetchMock.mockResolvedValueOnce(ok())
+    visible=true
+    fireEvent(document,new Event('visibilitychange'))
+    await act(async()=>{jest.advanceTimersByTime(250)})
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(fetchMock.mock.calls.map(([,init])=>init.method)).toEqual(['GET','GET'])
+  }finally{delete (document as unknown as {visibilityState?:string}).visibilityState}
+})
+
+test('automatic recovery does not discard an unsaved draft or replay a failed activity POST',async()=>{
+  const fixed=deadline()
+  fetchMock.mockImplementation(async()=>({ok:true,status:200,json:async()=>({...fixed,serverNow:Date.now()})}))
+  await mount()
+  fireEvent.change(screen.getByLabelText('Synthetic draft'),{target:{value:'Synthetic unsaved draft'}})
+  await act(async()=>{jest.advanceTimersByTime(15*60_000)})
+  expect(screen.getByRole('button',{name:'Stay signed in'})).toBeVisible()
+  fetchMock.mockResolvedValueOnce({ok:false,status:503,json:async()=>({status:'unavailable',stage:'activity-write'})})
+  fireEvent.click(screen.getByRole('button',{name:'Stay signed in'}))
+  await act(async()=>{})
+  expect(screen.getByRole('heading',{name:'Session verification unavailable'})).toBeVisible()
+  await act(async()=>{jest.advanceTimersByTime(5000)})
+  expect(fetchMock.mock.calls.map(([,init])=>init.method)).toEqual(['GET','GET','POST','GET'])
+  expect(screen.getByLabelText('Synthetic draft')).toHaveValue('Synthetic unsaved draft')
+  // The failed POST was not replayed: the original idle deadline still requires its warning.
+  expect(screen.getByRole('heading',{name:'Your session is about to end'})).toBeVisible()
 })
 
 test.each([

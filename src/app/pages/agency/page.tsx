@@ -19,6 +19,9 @@ export default async function DashboardPage() {
     redirect('/pages/auth/login')
   }
 
+  // Keep the dashboard implementation available for a future Home redesign.
+  if (session!.profile?.role === 'company_owner') redirect('/pages/agency/leads')
+
   const agencyId = (session!.profile as { agency_id?: string | null } | null)?.agency_id ?? null
 
   const staffResult = agencyId

@@ -1,4 +1,6 @@
 'use client'
+import ClientStatusModal from './ClientStatusModal'
+import { clientStatusLabel, type ClientStatus } from '@/lib/client-status'
 
 import ClientPersonalInfo from './ClientPersonalInfo'
 import ClientDetailTabs from './ClientDetailTabs'
@@ -27,7 +29,6 @@ import {
   FileText,
   Trash2,
   ExternalLink,
-  Sparkles,
   Upload,
   Download,
   Search,
@@ -61,8 +62,6 @@ import type { ScheduleRow } from '@/lib/supabase/query/schedules'
 import type { CaregiverAvailabilitySlotRow } from '@/lib/supabase/query/caregiver-availability'
 import { visitStatusBadgeClass, visitStatusFromScheduleRow } from '@/lib/visit-status-styles'
 import { visitStatusForScheduleCalendar } from '@/lib/visit-status'
-import { computeCaregiverMatches } from '@/lib/caregiver-matching'
-import { CaregiverAssignmentList } from '@/components/CaregiverAssignmentList'
 import type { PatientContractedHoursRow } from '@/lib/supabase/query/patient-contracted-hours'
 import type { PatientSkilledTaskDaySchedule, SkilledCarePlanTask } from '@/lib/supabase/query/skilled-care-plan'
 import type { PatientServiceContractRow } from '@/lib/supabase/query/patient-service-contracts'
@@ -73,7 +72,8 @@ import Modal from '@/components/Modal'
 import RecordActionsMenu from '@/components/ui/RecordActionsMenu'
 import PhoneInput from '@/components/ui/PhoneInput'
 import InternalNotesPanel from '@/components/InternalNotesPanel'
-import zipcodes from 'zipcodes'
+import ClientRecordNavigation from './ClientRecordNavigation'
+import ClientCaregiverCompetencies from './ClientCaregiverCompetencies'
 import { patientFullName } from '@/lib/patient-name'
 import { US_STATES } from '@/lib/constants'
 import { encodeVisitAnytimeOccurrence, extractVisitTaskToken, isVisitTaskAssigned, visitTaskAnytimeFrequency, visitTaskAnytimeOccurrence, visitTaskAssignmentKey } from '@/lib/visit-task-codes'
@@ -87,6 +87,7 @@ const VISIT_TYPES = ['Routine', 'Medical', 'Therapy', 'Social', 'Other'] as cons
 
 /** Stable fallback when `skilledSchedules` prop is omitted — avoid `= []` default (new ref every render) clobbering local state in useEffect. */
 const EMPTY_SKILLED_SCHEDULES: PatientSkilledTaskDaySchedule[] = []
+const CaregiverAssignmentList = dynamic(() => import('@/components/CaregiverAssignmentList').then(m => m.CaregiverAssignmentList), {loading: () => <p role="status">Loading caregivers...</p>})
 const ClientServiceContracts = dynamic(() => import('@/components/ClientServiceContracts'), {
   loading: () => <p role="status">Loading contracts…</p>,
 })
@@ -209,6 +210,8 @@ function buildAssignedVisitTaskSlotSet(
 }
 
 interface SmallClient {
+  previous_client_id?: string | null
+  next_client_id?: string | null
   branch_id?: string | null
   branch_name?: string | null
   id: string
@@ -235,7 +238,7 @@ interface SmallClient {
   representative_2_name: string | null
   representative_2_relationship: string | null
   representative_2_phone: string | null
-  status: 'active' | 'inactive' | 'pending'
+  status: ClientStatus
   login_access?: boolean
   documents?: PatientDocument[] | null
   created_at: string
@@ -266,7 +269,7 @@ interface ClientDetailContentProps {
   convertedLeadDocuments?: LeadDocumentRecord[]
 }
 
-export default function ClientDetailContent({ client, allClients, representatives = [], caregiverRequirements: initialCaregiverRequirements = null,
+export default function ClientDetailContent({ client, representatives = [], caregiverRequirements: initialCaregiverRequirements = null,
   incidents: initialIncidents = [], adls: initialAdls = [], adlSchedules: initialAdlSchedules = [], staff: staffList = [],
   contractedHours: initialContractedHours = [], skilledCarePlanTasks: initialSkilledCarePlanTasks = [],
   skilledSchedules: skilledSchedulesProp,
@@ -282,7 +285,6 @@ export default function ClientDetailContent({ client, allClients, representative
   const router = useRouter()
   const searchParams = useSearchParams()
   const tab = searchParams.get('tab')
-  const [isClientSwitching, setIsClientSwitching] = useState(false)
   const [localClient, setLocalClient] = useState<SmallClient>(client)
   const displayedAge = ageFromDateOfBirth(localClient.date_of_birth)
   const [activeTab, setActiveTab] = useState(tab ?? 'overview')
@@ -540,7 +542,6 @@ export default function ClientDetailContent({ client, allClients, representative
   }, [client.id])
 
   useEffect(() => {
-    setIsClientSwitching(false)
   }, [client.id])
 
   // Sync local representatives when prop changes (e.g. after router.refresh or navigation)
@@ -757,9 +758,6 @@ export default function ClientDetailContent({ client, allClients, representative
   }, [client.id, client.status, client.login_access])
 
   // Find current client index
-  const currentIndex = allClients.findIndex(c => c.id === localClient.id)
-  const previousClient = currentIndex > 0 ? allClients[currentIndex - 1] : null
-  const nextClient = currentIndex < allClients.length - 1 ? allClients[currentIndex + 1] : null
 
   const getInitials = (name: string) => {
     return name
@@ -780,6 +778,7 @@ export default function ClientDetailContent({ client, allClients, representative
   }
 
   const formatDate = (dateString: string) => {
+    if (!dateString) return 'N/A'
     const date = parseDateOnly(dateString)
     return date.toLocaleDateString('en-US', {
       month: 'long',
@@ -789,6 +788,7 @@ export default function ClientDetailContent({ client, allClients, representative
   }
 
   const formatShortDate = (dateString: string) => {
+    if (!dateString) return 'N/A'
     const date = parseDateOnly(dateString)
     return date.toLocaleDateString('en-US', {
       month: '2-digit',
@@ -805,23 +805,7 @@ export default function ClientDetailContent({ client, allClients, representative
     return toLocalDateString(d)
   }
 
-  const handleStatusToggle = async (newStatus: 'active' | 'inactive') => {
-    setClientStatus(newStatus)
-    
-    try {
-      const { error } = await q.updatePatientStatus(client.id, newStatus)
-
-      if (error) {
-        console.error('Error updating status:', error)
-        setClientStatus(client.status) // Revert on error
-      } else {
-        router.refresh()
-      }
-    } catch (error) {
-      console.error('Error updating status:', error)
-      setClientStatus(client.status) // Revert on error
-    }
-  }
+  const [statusModalOpen, setStatusModalOpen] = useState(false)
 
   const handleLoginAccessToggle = async (checked: boolean) => {
     setLoginAccess(checked)
@@ -982,26 +966,6 @@ export default function ClientDetailContent({ client, allClients, representative
     }
   }
 
-  const handleClientChange = (clientId: string) => {
-    if (clientId === client.id) return
-    setIsClientSwitching(true)
-    router.push(`/pages/agency/clients/${clientId}?tab=${activeTab}`)
-  }
-
-  const handlePrevious = () => {
-    if (previousClient && previousClient.id !== client.id) {
-      setIsClientSwitching(true)
-      router.push(`/pages/agency/clients/${previousClient.id}?tab=${activeTab}`)
-    }
-  }
-
-  const handleNext = () => {
-    if (nextClient && nextClient.id !== client.id) {
-      setIsClientSwitching(true)
-      router.push(`/pages/agency/clients/${nextClient.id}?tab=${activeTab}`)
-    }
-  }
-
   const patientDocuments: PatientDocument[] = Array.isArray(localClient.documents) ? localClient.documents : []
 
   const handleDocumentFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1073,35 +1037,7 @@ export default function ClientDetailContent({ client, allClients, representative
     setDownloadingDocId(null)
   }
 
-  const openCaregiverReqsModal = () => {
-    setCaregiverReqsModalOpen(true)
-    void (async () => {
-      try {
-        const { data, error } = await q.getCaregiverRequirementsByPatientId(localClient.id)
-        if (error) return
-        const rawCodes: unknown[] = Array.isArray((data as { skill_codes?: unknown[] } | null)?.skill_codes)
-          ? ((data as { skill_codes?: unknown[] }).skill_codes ?? [])
-          : []
-        const latest = Array.from(new Set(rawCodes.filter((v: unknown): v is string => typeof v === 'string' && v.length > 0))).sort(
-          (a, b) => a.localeCompare(b)
-        )
-        const rawPreferred: unknown[] = Array.isArray(
-          (data as { preferred_skill_codes?: unknown[] } | null)?.preferred_skill_codes
-        )
-          ? ((data as { preferred_skill_codes?: unknown[] }).preferred_skill_codes ?? [])
-          : []
-        const latestPreferred = Array.from(new Set(
-          rawPreferred.filter((value: unknown): value is string => typeof value === 'string' && value.length > 0)
-        )).sort((a, b) => a.localeCompare(b))
-        setCaregiverRequirements(latest)
-        setPreferredCaregiverSkills(latestPreferred)
-        setRequiredCaregiverSkillSelections(data?.required_skills ?? [])
-        setPreferredCaregiverSkillSelections(data?.preferred_skills ?? [])
-      } catch {
-        // Keep the current local values if the refresh fails.
-      }
-    })()
-  }
+  const openCaregiverReqsModal = () => setCaregiverReqsModalOpen(true)
 
   const closeCaregiverReqsModal = () => {
     setCaregiverReqsModalOpen(false)
@@ -2282,8 +2218,17 @@ export default function ClientDetailContent({ client, allClients, representative
     return `${String(utcDate.getHours()).padStart(2, '0')}:${String(utcDate.getMinutes()).padStart(2, '0')}`
   }
 
+  const [caregiverMatcher,setCaregiverMatcher]=useState<typeof import('@/lib/caregiver-matching')|null>(null)
+  const [caregiverMatcherError,setCaregiverMatcherError]=useState(false)
+  useEffect(()=>{
+    if(!caregiverPickerOpen||caregiverMatcher)return
+    let current=true;setCaregiverMatcherError(false)
+    void import('@/lib/caregiver-matching').then(module=>{if(current)setCaregiverMatcher(module)})
+      .catch(()=>{if(current)setCaregiverMatcherError(true)})
+    return()=>{current=false}
+  },[caregiverPickerOpen,caregiverMatcher])
   const caregiverMatchOptions = useMemo(() => {
-    if (!caregiverPickerOpen || caregiverAvailabilityStatus !== 'ready') return []
+    if (!caregiverPickerOpen || !caregiverMatcher || caregiverAvailabilityStatus !== 'ready') return []
     const visitDate = visitForm.isRecurring ? visitForm.repeatStart : visitForm.date
     const selectedAddr = addresses.find(a => a.id === visitForm.addressId)
     const clientZip = normalizeUsZipForLookup(selectedAddr?.zip_code ?? localClient.zip_code)
@@ -2299,7 +2244,7 @@ export default function ClientDetailContent({ client, allClients, representative
       specific_date: slot.specific_date,
     }))
 
-    return computeCaregiverMatches({
+    return caregiverMatcher.computeCaregiverMatches({
       staff: (staffList ?? []).map(s => ({
         id: s.id,
         first_name: (s as any).first_name ?? null,
@@ -2341,6 +2286,7 @@ export default function ClientDetailContent({ client, allClients, representative
     visitDateSchedules,
     caregiverAvailabilitySlots,
     caregiverPickerOpen,
+    caregiverMatcher,
     caregiverAvailabilityStatus,
     editingSchedule?.id,
   ])
@@ -2366,12 +2312,12 @@ export default function ClientDetailContent({ client, allClients, representative
             : undefined
         }
       >
-        {caregiverAvailabilityStatus === 'error' ? (
+        {caregiverAvailabilityStatus === 'error' || caregiverMatcherError ? (
           <p className="p-4 text-sm text-red-700" role="alert">Unable to load caregiver availability. Close and reopen the list to try again.</p>
         ) : <CaregiverAssignmentList
           variant="picker"
           options={caregiverMatchOptions}
-          isLoading={caregiverAvailabilityStatus !== 'ready'}
+          isLoading={!caregiverMatcher || caregiverAvailabilityStatus !== 'ready'}
           requiredSkills={caregiverRequirements ?? []}
           preferredSkills={preferredCaregiverSkills ?? []}
           selectedId={visitForm.caregiverId || null}
@@ -2708,7 +2654,7 @@ export default function ClientDetailContent({ client, allClients, representative
         end_day_offset: visitForm.endDate && visitForm.endDate > visitForm.date
           ? Math.max(0, Math.round((new Date(visitForm.endDate + 'T12:00:00').getTime() - new Date(visitForm.date + 'T12:00:00').getTime()) / 86_400_000))
           : 0,
-        mileage_miles: (() => {
+        mileage_miles: await (async () => {
           if (!visitForm.caregiverId || !visitForm.addressId) return null
           const selectedVisitAddr = addresses.find(a => a.id === visitForm.addressId)
           const assignedCaregiver = (staffList ?? []).find(s => s.id === visitForm.caregiverId)
@@ -2716,6 +2662,7 @@ export default function ClientDetailContent({ client, allClients, representative
           const from = normalizeUsZipForLookup((assignedCaregiver as any).zip_code)
           const to = normalizeUsZipForLookup(selectedVisitAddr.zip_code)
           if (!from || !to) return null
+          const zipcodes = (await import('zipcodes')).default
           const d = zipcodes.distance(from, to)
           return d != null && Number.isFinite(d) ? Math.round(d * 100) / 100 : null
         })(),
@@ -3152,14 +3099,6 @@ export default function ClientDetailContent({ client, allClients, representative
     } as Record<'non_skilled' | 'skilled', PatientServiceContractRow | null>
   }, [weeklyLimitRows, scheduleWeekStartStr, scheduleWeekEndStr])
 
-  const categoryColors: Record<string, string> = {
-    'Clinical Care': 'ring-red-500 bg-red-500 text-white',
-    'Specialty Conditions': 'ring-blue-500 bg-blue-500 text-white',
-    'Physical Support': 'ring-amber-600 bg-amber-600 text-white',
-    'Daily Living': 'ring-green-600 bg-green-600 text-white',
-    'Certifications': 'ring-blue-500 bg-blue-500 text-white',
-    'Language': 'ring-teal-500 bg-teal-500 text-white',
-  }
   const skilledTaskBadgePalette = [
     'bg-red-100 text-red-700',
     'bg-orange-100 text-orange-700',
@@ -3450,53 +3389,7 @@ export default function ClientDetailContent({ client, allClients, representative
             Back to Clients
           </Link>
 
-          {/* Previous/Next Navigation */}
-          <div
-            className="relative flex items-stretch gap-0 border border-gray-300 rounded-lg min-h-[42px]"
-            aria-busy={isClientSwitching}
-          >
-            {isClientSwitching ? (
-              <div
-                className="absolute inset-0 z-10 flex items-center justify-center gap-2 rounded-lg bg-white/80 backdrop-blur-[1px]"
-                aria-live="polite"
-              >
-                <Loader2 className="w-5 h-5 animate-spin text-gray-700 shrink-0" aria-hidden />
-                <span className="text-sm font-medium text-gray-700">Loading client…</span>
-              </div>
-            ) : null}
-            <button
-              type="button"
-              onClick={handlePrevious}
-              disabled={!previousClient || isClientSwitching}
-              className="p-2 hover:bg-gray-100 disabled:opacity-50 disabled:cursor-not-allowed transition-colors rounded-l-lg"
-              aria-label="Previous client"
-            >
-              <ChevronLeft className="w-5 h-5" />
-            </button>
-
-            <select
-              value={localClient.id}
-              onChange={(e) => handleClientChange(e.target.value)}
-              disabled={isClientSwitching}
-              className="min-w-0 flex-1 px-4 py-2 border-0 border-l border-r border-gray-200 text-gray-900 focus:ring-0 focus:outline-none bg-transparent cursor-pointer disabled:cursor-wait disabled:opacity-70"
-            >
-              {allClients.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {patientFullName(c)}
-                </option>
-              ))}
-            </select>
-
-            <button
-              type="button"
-              onClick={handleNext}
-              disabled={!nextClient || isClientSwitching}
-              className="p-2 hover:bg-gray-100 disabled:opacity-50 disabled:cursor-not-allowed transition-colors rounded-r-lg"
-              aria-label="Next client"
-            >
-              <ChevronRight className="w-5 h-5" />
-            </button>
-          </div>
+          <ClientRecordNavigation client={localClient} tab={activeTab} />
         </div>
       </div>
 
@@ -3514,7 +3407,7 @@ export default function ClientDetailContent({ client, allClients, representative
                   ? 'bg-green-100 text-green-800' 
                   : 'bg-gray-100 text-gray-800'
               }`}>
-                {clientStatus === 'active' ? 'Active' : clientStatus === 'pending' ? 'Intake' : 'Inactive'}
+                {clientStatusLabel(clientStatus)}
               </span>
               {localClient.class && (
                 <span className="px-3 py-1 bg-blue-100 text-blue-800 text-xs font-semibold rounded">
@@ -3587,17 +3480,15 @@ export default function ClientDetailContent({ client, allClients, representative
                   <div className="flex items-center justify-between">
                     <div>
                       <p className="text-sm font-medium text-gray-900">Client Status</p>
-                      <p className="text-xs text-gray-500">Set whether this client is actively receiving care</p>
+                      <p className="text-xs text-gray-500">Manage the client lifecycle status</p>
                     </div>
-                    <label className="relative inline-flex items-center cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={clientStatus === 'active'}
-                        onChange={(e) => handleStatusToggle(e.target.checked ? 'active' : 'inactive')}
-                        className="sr-only peer"
-                      />
-                      <div className="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-blue-300 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-600"></div>
-                    </label>
+                    <Button variant="secondary" onClick={() => setStatusModalOpen(true)} aria-label="Change client status">
+                      {clientStatusLabel(clientStatus)}
+                    </Button>
+                    {statusModalOpen && <ClientStatusModal patientId={client.id} currentStatus={clientStatus}
+                      onClose={() => setStatusModalOpen(false)} onSaved={status => {
+                        setClientStatus(status); setStatusModalOpen(false); router.refresh()
+                      }} />}
                   </div>
                   {/* <div className="flex items-center justify-between">
                     <div>
@@ -3720,7 +3611,7 @@ export default function ClientDetailContent({ client, allClients, representative
             </div>
           )}
 
-          {activeTab === 'contracts' && canSchedule && <ClientServiceContracts patientId={localClient.id} />}
+          {activeTab === 'contracts' && <ClientServiceContracts patientId={localClient.id} />}
 
           {activeTab === 'medical' && (
             <div className="space-y-6">
@@ -4045,96 +3936,8 @@ export default function ClientDetailContent({ client, allClients, representative
             </div>
           )}
 
-          {activeTab === 'caregiver-requirements' && (
-            <div className="w-full">
-              <div className="bg-white rounded-lg border border-gray-200 shadow-sm overflow-hidden">
-                <div className="flex items-start justify-between gap-4 p-6 border-b border-gray-200">
-                  <div className="flex items-start gap-3">
-                    <div className="p-2 bg-blue-50 rounded-lg">
-                      <Sparkles className="w-5 h-5 text-blue-600" />
-                    </div>
-                    <div>
-                      <h3 className="text-lg font-bold text-gray-900">Caregiver Skills</h3>
-                      <p className="text-sm text-gray-500 mt-0.5">
-                        Required skills control eligibility; preferred skills improve the match ranking for {patientFullName(localClient)}.
-                      </p>
-                    </div>
-                  </div>
-                  <Button
-                    variant="secondary"
-                    type="button"
-                    onClick={openCaregiverReqsModal}
-                    icon={Edit}
-                  >
-                    Edit Requirements
-                  </Button>
-                </div>
-                <div className="p-6">
-                  <div className={`border-2 border-dashed border-gray-200 rounded-lg min-h-[200px] flex flex-col py-8 px-4 ${requiredCaregiverSkillSelections.length > 0 || preferredCaregiverSkillSelections.length > 0 ? 'items-start justify-start' : 'items-center justify-center'}`}>
-                    {requiredCaregiverSkillSelections.length > 0 || preferredCaregiverSkillSelections.length > 0 ? (
-                      <div className="grid w-full gap-6 lg:grid-cols-2">
-                        {([
-                          {
-                            key: 'required',
-                            title: 'Required',
-                            description: 'Every skill is needed for assignment eligibility.',
-                            values: requiredCaregiverSkillSelections,
-                          },
-                          {
-                            key: 'preferred',
-                            title: 'Preferred',
-                            description: 'These skills increase ranking without excluding caregivers.',
-                            values: preferredCaregiverSkillSelections,
-                          },
-                        ] as const).map(group => (
-                          <section key={group.key} className="rounded-lg border border-gray-200 p-4">
-                            <h4 className="text-sm font-semibold text-gray-900">{group.title} ({group.values.length})</h4>
-                            <p className="mb-3 text-xs text-gray-500">{group.description}</p>
-                            {group.values.length > 0 ? (
-                              <div className="space-y-3">
-                                {Array.from(new Set(group.values.map(skill => skill.categoryName))).map(type => {
-                                  const skillsInType = group.values.filter(skill => skill.categoryName === type)
-                                  if (skillsInType.length === 0) return null
-                                  const color = categoryColors[type] ?? 'ring-gray-400 bg-gray-400 text-white'
-                                  return (
-                                    <div key={`${group.key}-${type}`}>
-                                      <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-gray-500">{type}</div>
-                                      <div className="flex flex-wrap gap-2">
-                                        {skillsInType.map(skill => (
-                                          <span key={skill.id} className={`inline-flex rounded-full px-3 py-1.5 text-sm font-medium ring-2 ${color}`}>
-                                            {skill.name}
-                                          </span>
-                                        ))}
-                                      </div>
-                                    </div>
-                                  )
-                                })}
-                              </div>
-                            ) : (
-                              <p className="text-sm text-gray-500">No {group.title.toLowerCase()} skills selected.</p>
-                            )}
-                          </section>
-                        ))}
-                      </div>
-                    ) : (
-                      <>
-                        <Sparkles className="w-12 h-12 text-gray-300 mb-3" />
-                        <p className="text-sm text-gray-500 mb-4">No caregiver skills configured yet.</p>
-                        <Button
-                          variant="primary"
-                          type="button"
-                          onClick={openCaregiverReqsModal}
-                          icon={Plus}
-                        >
-                          Add Skills
-                        </Button>
-                      </>
-                    )}
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
+          {activeTab === 'caregiver-requirements' && <ClientCaregiverCompetencies
+            required={requiredCaregiverSkillSelections} preferred={preferredCaregiverSkillSelections} onEdit={openCaregiverReqsModal} />}
 
           {activeTab === 'incidents' && (
             <div className="w-full space-y-4">
@@ -5415,7 +5218,7 @@ export default function ClientDetailContent({ client, allClients, representative
         </div>
       </Modal>
 
-      <EditClientCaregiverSkillsModal
+      {caregiverReqsModalOpen && <EditClientCaregiverSkillsModal
         isOpen={caregiverReqsModalOpen}
         patientId={localClient.id}
         patientName={patientFullName(localClient)}
@@ -5429,7 +5232,7 @@ export default function ClientDetailContent({ client, allClients, representative
           setPreferredCaregiverSkills(preferredSkills.map(skill => skill.name))
           setCaregiverReqsModalOpen(false)
         }}
-      />
+      />}
       {/* File Incident Report Modal */}
       <Modal
         isOpen={incidentModalOpen}

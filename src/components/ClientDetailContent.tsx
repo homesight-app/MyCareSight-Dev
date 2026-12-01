@@ -29,7 +29,6 @@ import {
   FileText,
   Trash2,
   ExternalLink,
-  Sparkles,
   Upload,
   Download,
   Search,
@@ -74,6 +73,7 @@ import RecordActionsMenu from '@/components/ui/RecordActionsMenu'
 import PhoneInput from '@/components/ui/PhoneInput'
 import InternalNotesPanel from '@/components/InternalNotesPanel'
 import ClientRecordNavigation from './ClientRecordNavigation'
+import ClientCaregiverCompetencies from './ClientCaregiverCompetencies'
 import { patientFullName } from '@/lib/patient-name'
 import { US_STATES } from '@/lib/constants'
 import { encodeVisitAnytimeOccurrence, extractVisitTaskToken, isVisitTaskAssigned, visitTaskAnytimeFrequency, visitTaskAnytimeOccurrence, visitTaskAssignmentKey } from '@/lib/visit-task-codes'
@@ -1037,35 +1037,7 @@ export default function ClientDetailContent({ client, representatives = [], care
     setDownloadingDocId(null)
   }
 
-  const openCaregiverReqsModal = () => {
-    setCaregiverReqsModalOpen(true)
-    void (async () => {
-      try {
-        const { data, error } = await q.getCaregiverRequirementsByPatientId(localClient.id)
-        if (error) return
-        const rawCodes: unknown[] = Array.isArray((data as { skill_codes?: unknown[] } | null)?.skill_codes)
-          ? ((data as { skill_codes?: unknown[] }).skill_codes ?? [])
-          : []
-        const latest = Array.from(new Set(rawCodes.filter((v: unknown): v is string => typeof v === 'string' && v.length > 0))).sort(
-          (a, b) => a.localeCompare(b)
-        )
-        const rawPreferred: unknown[] = Array.isArray(
-          (data as { preferred_skill_codes?: unknown[] } | null)?.preferred_skill_codes
-        )
-          ? ((data as { preferred_skill_codes?: unknown[] }).preferred_skill_codes ?? [])
-          : []
-        const latestPreferred = Array.from(new Set(
-          rawPreferred.filter((value: unknown): value is string => typeof value === 'string' && value.length > 0)
-        )).sort((a, b) => a.localeCompare(b))
-        setCaregiverRequirements(latest)
-        setPreferredCaregiverSkills(latestPreferred)
-        setRequiredCaregiverSkillSelections(data?.required_skills ?? [])
-        setPreferredCaregiverSkillSelections(data?.preferred_skills ?? [])
-      } catch {
-        // Keep the current local values if the refresh fails.
-      }
-    })()
-  }
+  const openCaregiverReqsModal = () => setCaregiverReqsModalOpen(true)
 
   const closeCaregiverReqsModal = () => {
     setCaregiverReqsModalOpen(false)
@@ -3127,14 +3099,6 @@ export default function ClientDetailContent({ client, representatives = [], care
     } as Record<'non_skilled' | 'skilled', PatientServiceContractRow | null>
   }, [weeklyLimitRows, scheduleWeekStartStr, scheduleWeekEndStr])
 
-  const categoryColors: Record<string, string> = {
-    'Clinical Care': 'ring-red-500 bg-red-500 text-white',
-    'Specialty Conditions': 'ring-blue-500 bg-blue-500 text-white',
-    'Physical Support': 'ring-amber-600 bg-amber-600 text-white',
-    'Daily Living': 'ring-green-600 bg-green-600 text-white',
-    'Certifications': 'ring-blue-500 bg-blue-500 text-white',
-    'Language': 'ring-teal-500 bg-teal-500 text-white',
-  }
   const skilledTaskBadgePalette = [
     'bg-red-100 text-red-700',
     'bg-orange-100 text-orange-700',
@@ -3972,96 +3936,8 @@ export default function ClientDetailContent({ client, representatives = [], care
             </div>
           )}
 
-          {activeTab === 'caregiver-requirements' && (
-            <div className="w-full">
-              <div className="bg-white rounded-lg border border-gray-200 shadow-sm overflow-hidden">
-                <div className="flex items-start justify-between gap-4 p-6 border-b border-gray-200">
-                  <div className="flex items-start gap-3">
-                    <div className="p-2 bg-blue-50 rounded-lg">
-                      <Sparkles className="w-5 h-5 text-blue-600" />
-                    </div>
-                    <div>
-                      <h3 className="text-lg font-bold text-gray-900">Caregiver Skills</h3>
-                      <p className="text-sm text-gray-500 mt-0.5">
-                        Required skills control eligibility; preferred skills improve the match ranking for {patientFullName(localClient)}.
-                      </p>
-                    </div>
-                  </div>
-                  <Button
-                    variant="secondary"
-                    type="button"
-                    onClick={openCaregiverReqsModal}
-                    icon={Edit}
-                  >
-                    Edit Requirements
-                  </Button>
-                </div>
-                <div className="p-6">
-                  <div className={`border-2 border-dashed border-gray-200 rounded-lg min-h-[200px] flex flex-col py-8 px-4 ${requiredCaregiverSkillSelections.length > 0 || preferredCaregiverSkillSelections.length > 0 ? 'items-start justify-start' : 'items-center justify-center'}`}>
-                    {requiredCaregiverSkillSelections.length > 0 || preferredCaregiverSkillSelections.length > 0 ? (
-                      <div className="grid w-full gap-6 lg:grid-cols-2">
-                        {([
-                          {
-                            key: 'required',
-                            title: 'Required',
-                            description: 'Every skill is needed for assignment eligibility.',
-                            values: requiredCaregiverSkillSelections,
-                          },
-                          {
-                            key: 'preferred',
-                            title: 'Preferred',
-                            description: 'These skills increase ranking without excluding caregivers.',
-                            values: preferredCaregiverSkillSelections,
-                          },
-                        ] as const).map(group => (
-                          <section key={group.key} className="rounded-lg border border-gray-200 p-4">
-                            <h4 className="text-sm font-semibold text-gray-900">{group.title} ({group.values.length})</h4>
-                            <p className="mb-3 text-xs text-gray-500">{group.description}</p>
-                            {group.values.length > 0 ? (
-                              <div className="space-y-3">
-                                {Array.from(new Set(group.values.map(skill => skill.categoryName))).map(type => {
-                                  const skillsInType = group.values.filter(skill => skill.categoryName === type)
-                                  if (skillsInType.length === 0) return null
-                                  const color = categoryColors[type] ?? 'ring-gray-400 bg-gray-400 text-white'
-                                  return (
-                                    <div key={`${group.key}-${type}`}>
-                                      <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-gray-500">{type}</div>
-                                      <div className="flex flex-wrap gap-2">
-                                        {skillsInType.map(skill => (
-                                          <span key={skill.id} className={`inline-flex rounded-full px-3 py-1.5 text-sm font-medium ring-2 ${color}`}>
-                                            {skill.name}
-                                          </span>
-                                        ))}
-                                      </div>
-                                    </div>
-                                  )
-                                })}
-                              </div>
-                            ) : (
-                              <p className="text-sm text-gray-500">No {group.title.toLowerCase()} skills selected.</p>
-                            )}
-                          </section>
-                        ))}
-                      </div>
-                    ) : (
-                      <>
-                        <Sparkles className="w-12 h-12 text-gray-300 mb-3" />
-                        <p className="text-sm text-gray-500 mb-4">No caregiver skills configured yet.</p>
-                        <Button
-                          variant="primary"
-                          type="button"
-                          onClick={openCaregiverReqsModal}
-                          icon={Plus}
-                        >
-                          Add Skills
-                        </Button>
-                      </>
-                    )}
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
+          {activeTab === 'caregiver-requirements' && <ClientCaregiverCompetencies
+            required={requiredCaregiverSkillSelections} preferred={preferredCaregiverSkillSelections} onEdit={openCaregiverReqsModal} />}
 
           {activeTab === 'incidents' && (
             <div className="w-full space-y-4">
@@ -5342,7 +5218,7 @@ export default function ClientDetailContent({ client, representatives = [], care
         </div>
       </Modal>
 
-      <EditClientCaregiverSkillsModal
+      {caregiverReqsModalOpen && <EditClientCaregiverSkillsModal
         isOpen={caregiverReqsModalOpen}
         patientId={localClient.id}
         patientName={patientFullName(localClient)}
@@ -5356,7 +5232,7 @@ export default function ClientDetailContent({ client, representatives = [], care
           setPreferredCaregiverSkills(preferredSkills.map(skill => skill.name))
           setCaregiverReqsModalOpen(false)
         }}
-      />
+      />}
       {/* File Incident Report Modal */}
       <Modal
         isOpen={incidentModalOpen}

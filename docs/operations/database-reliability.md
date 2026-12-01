@@ -2,12 +2,17 @@
 
 The observed incident is local development. Azure has not been shown to have the same failure. A failed opaque-session database read followed by successful lifecycle reads establishes intermittent verification failure, not its underlying cause. Do not infer pool exhaustion, cold start or a slow query from HTTP duration alone. Error codes narrow the failure mode; metrics and timing establish the likely cause.
 
+On November 30, a supplied validity-read trace showed ETIMEDOUT after about 22.4 seconds and a second read completing in 4.3 seconds (26.9 seconds total). The operator confirmed that Retry verification then cleared the dialog. These events establish recovery, not a particular network/provider cause or which concurrent HTTP request produced the server trace. The browser's normal ten-second budget can finish before server recovery; an aborted response cannot update that browser check later.
+
+The lifecycle UI now schedules at most two additional GET-only recovery checks, after five and ten seconds respectively, for transport/gateway or classified datastore-unavailable responses. The editing surface remains blocked until a fresh authoritative response succeeds. A persistent outage then waits for explicit retry; healthy tabs do not acquire a network polling loop. Existing focus/visibility/deadline checks remain independently bounded events. Hidden tabs cancel scheduled recovery, unmount/sign-out clears it, and automatic recovery never replays activity POSTs, logout DELETEs or business saves. Origin/configuration failures, HTTP 403 and malformed success payloads do not start scheduled recovery. GET recovery neither extends idle expiry nor restores an expired/revoked session. The 20-minute idle, eight-hour maximum and five-minute warning policy, driver pool/TLS/timeouts and server's one read retry are unchanged. Browser abort still does not prove cancellation of server-side work; each scheduled GET can perform the existing bounded server read retry.
+
 ## Current code, not assumed deployment settings
 
 - Driver: installed Postgres.js **3.4.9** (`postgres`). `src/db/index.ts` sets `max:10`, `idle_timeout:30` seconds, `connect_timeout:30` seconds and `prepare:false`. TLS is enabled. No values were changed for this investigation.
 - Ten is a maximum per instantiated client pool, not per deployment or per user. More processes/instances and potentially development reloads/bundles can create additional clients. Do not assume there is a connection leak or exactly one pool per process without evidence. Requests and connections are not one-to-one; the driver reuses/pipelines connections and reserves a connection during a transaction. Its private internal queues are not exported as reliable public metrics in the installed version; new diagnostics do not fabricate queue length/idle/active-connection counts. Avoid copying examples for newer driver APIs that are not present in 3.4.9.
 - Whether the actual configured Neon endpoint is pooled/direct, compute size/auto-suspend settings, Azure instance/worker count and runtime pool census were not inspected. The `prepare:false` comment is not proof that the runtime URL uses the pooler. The operator should check these privately and report only pooled/direct and counts/settings, never a connection string.
 - Budget alignment also needs measurement: normal browser lifecycle checks use ten seconds (first local development check allows sixty), while a persistent session-read transport failure can consume two existing thirty-second driver attempts plus the retry delay. A browser abort is not proof that server-side database work was canceled. Do not raise timeouts or repeatedly retry an uncertain save to mask that mismatch; coordinate cancellation/deadlines in a separately reviewed tuning change if measurements show retained work.
+- Diagnostics optionally include `transportOperations` when an error's own data property identifies one of `connect`, `getaddrinfo`, `read` or `write`. Unknown strings, accessors, messages, stacks, hostnames and addresses are not emitted. This distinguishes the reported operation without proving cold start, routing, VPN, pool pressure or query contention. Obtain endpoint type (pooled/direct), timing and aggregate operator evidence before changing infrastructure or pool configuration.
 
 ## Verify Azure first
 
@@ -37,6 +42,20 @@ Recovered means a second read completed; normal session-validity logic can still
 | TLS/certificate, `28P01`, `42501`, schema codes | Configuration/permission/schema issue | Correct the specific configuration; do not enlarge pools or disable TLS. |
 
 ## Operator-run connection snapshot
+
+The subsequent local trace classified `ETIMEDOUT` with `transportOperations: ["connect"]`: a connection attempt timed out, then the existing read retry recovered. This does not establish a slow SQL query, pool exhaustion or compute cold start. For a credential-free local DNS/TCP check, the operator can run:
+
+```powershell
+node scripts/manual/database-diagnostics/004-local-neon-connect-check.mjs
+```
+
+Enter only the local Development runtime's Neon hostname at the private prompt, not the connection URL. The script reads no environment files, sends no credentials, TLS or SQL, and does not modify the database. It resolves that hostname, then attempts TCP port 5432 against at most two addresses per family (three seconds each; DNS budget five seconds). Its JSON excludes hostnames, addresses and raw errors and includes endpoint-type classification, family counts, outcomes and timings only. Share only that JSON. TCP success does not verify TLS, authentication, pooler behavior, database readiness or intermittent failures; the probe does not use the application's existing connection pool. No live probe was executed by the agent.
+
+### Requests while a local screen is idle
+
+Next development compilation/Fast Refresh can issue page GETs while source files are being edited, even without browser interaction. A POST to the current page can be a read-only server action (for example a notification read), not a business save. The closed notification bell now performs one initial badge read, then refreshes on interaction at most once per minute or on return/focus with its cooldown; an idle closed bell no longer has periodic reads. An open bell retains visible periodic refresh and failure backoff. This trades immediate background badge delivery for fewer idle requests: an untouched, focused screen can show an older badge until interaction or opening the bell. Notification reads do not extend session expiry.
+
+Session activity now uses clicks, keys, input, scrolling and touch; pointer movement alone does not enqueue activity POSTs. A previously queued interaction may still yield one later POST. Initial, focus, warning/expiry and bounded outage-recovery GETs remain. No claim is made that an open screen must produce zero requests under all conditions. Session durations and fresh server authorization remain unchanged.
 
 Run [001-connection-snapshot.sql](../../scripts/manual/database-diagnostics/001-connection-snapshot.sql) yourself in the intended Neon database near an event or during the UAT exercise. It uses a read-only transaction with five-second statement/one-second lock budgets and reads only aggregate system metadata. It returns no database/user/application names, PIDs, addresses, SQL or business rows. No schema, role, grant or configuration change is made.
 

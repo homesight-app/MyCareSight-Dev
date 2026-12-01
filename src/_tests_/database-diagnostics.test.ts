@@ -32,6 +32,20 @@ test('cycles, huge aggregates and broken proxies stay bounded',()=>{
   expect(classifyDatabaseFailure(broken)).toMatchObject({codes:[],unclassified:true})
 })
 
+test('only allowlisted transport operations survive nested errors, never addresses or arbitrary syscall values',()=>{
+  const error=new AggregateError([
+    Object.assign(new Error('synthetic private host'),{code:'ETIMEDOUT',syscall:'connect',address:'private.example.test'}),
+    Object.assign(new Error('synthetic dns'),{code:'EAI_AGAIN',syscall:'getaddrinfo'}),
+    Object.assign(new Error('synthetic unknown'),{code:'ECONNRESET',syscall:'private@example.test'}),
+  ])
+  expect(classifyDatabaseFailure(error)).toMatchObject({transportOperations:['connect','getaddrinfo']})
+  expect(JSON.stringify(classifyDatabaseFailure(error))).not.toContain('private')
+  let invoked=false
+  const accessor=Object.defineProperty({code:'ETIMEDOUT'},'syscall',{get(){invoked=true;return 'connect'}})
+  expect(classifyDatabaseFailure(accessor).transportOperations).toBeUndefined()
+  expect(invoked).toBe(false)
+})
+
 test('recovered retry reports code and duration without exposing the returned identity',async()=>{
   const info=jest.spyOn(console,'info').mockImplementation(()=>{}),warn=jest.spyOn(console,'warn').mockImplementation(()=>{})
   const read=jest.fn().mockRejectedValueOnce(failure('ECONNRESET')).mockResolvedValue({privateIdentity:'never-log-this'})

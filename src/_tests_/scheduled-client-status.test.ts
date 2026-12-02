@@ -37,6 +37,11 @@ const owner = id(1), agency = id(2), patient = id(3), otherAgency = id(4), other
 const future = () => new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10)
 const input = () => ({ patientId: patient, status: 'on_hold', expectedStatus: 'active', reason: 'Synthetic protected reason',
   endDate: future(), timeZone: 'UTC', requestId: id(100), expectedScheduleId: null })
+describe.each([
+  { enabled: false, forced: false },
+  { enabled: true, forced: false },
+  { enabled: true, forced: true },
+])('audit baseline enabled=$enabled forced=$forced', auditBaseline => {
 beforeAll(async () => {
   db = new PGlite()
   await db.exec(`CREATE ROLE mycaresight_schema_owner NOLOGIN NOBYPASSRLS;
@@ -64,7 +69,8 @@ beforeAll(async () => {
     GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO mycaresight_app;
     RESET ROLE;`)
   for (const table of ['agencies', 'patients', 'internal_notes', 'audit_log', 'scheduled_visits', 'visit_time_entries', 'user_profiles', 'user_agency_roles', 'plan_capabilities', 'capability_catalog']) {
-    await db.exec(`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY; ALTER TABLE ${table} FORCE ROW LEVEL SECURITY`)
+    if (table !== 'audit_log' || auditBaseline.enabled) await db.exec(`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`)
+    if (table !== 'audit_log' || auditBaseline.forced) await db.exec(`ALTER TABLE ${table} FORCE ROW LEVEL SECURITY`)
     const predicate = table === 'user_profiles' ? "id=nullif(current_setting('app.current_user_id',true),'')::uuid"
       : table === 'user_agency_roles' ? "user_id=nullif(current_setting('app.current_user_id',true),'')::uuid"
       : table === 'agencies' ? "id=nullif(current_setting('app.current_agency_id',true),'')::uuid"
@@ -76,6 +82,15 @@ beforeAll(async () => {
     ['050-client-service-dates.sql','050-verify-client-service-dates.sql'],['051-scheduled-client-status.sql','051-verify-scheduled-client-status.sql']]) {
     await db.exec('BEGIN; SET LOCAL ROLE mycaresight_schema_owner')
     await db.exec(readFileSync('scripts/migrations/' + migration, 'utf8'))
+    if (migration === '051-scheduled-client-status.sql') {
+      // Exercise the real verifier against an unintended flag change, then restore
+      // the genuine migration baseline before normal verification/commit.
+      await db.exec('SAVEPOINT synthetic_audit_flag_change')
+      await db.exec(`ALTER TABLE public.audit_log ${auditBaseline.enabled ? 'DISABLE' : 'ENABLE'} ROW LEVEL SECURITY`)
+      const changed = await db.exec(readFileSync('scripts/migrations/' + verifier, 'utf8'))
+      expect(changed.at(-1)!.rows[0].audit_security_baseline_preserved).toBe(false)
+      await db.exec('ROLLBACK TO SAVEPOINT synthetic_audit_flag_change; RELEASE SAVEPOINT synthetic_audit_flag_change')
+    }
     const result = await db.exec(readFileSync('scripts/migrations/' + verifier, 'utf8'))
     for (const value of Object.values(result.at(-1)!.rows[0])) expect(value === true || value === 0).toBe(true)
     await db.exec('COMMIT')
@@ -93,6 +108,24 @@ beforeEach(async () => {
   jest.mocked(getSession).mockResolvedValue({ user: { id: owner }, profile: { role: 'company_owner', agency_id: agency } } as Awaited<ReturnType<typeof getSession>>)
 })
 afterAll(async () => { await db.close() })
+
+test('migration retains the actual audit flags and forced patient/note protection', async () => {
+  const rows = (await db.query('SELECT relname,relrowsecurity,relforcerowsecurity FROM pg_class WHERE oid IN ($1::regclass,$2::regclass,$3::regclass) ORDER BY relname',
+    ['public.audit_log','public.internal_notes','public.patients'])).rows
+  expect(rows).toEqual([
+    { relname: 'audit_log', relrowsecurity: auditBaseline.enabled, relforcerowsecurity: auditBaseline.forced },
+    { relname: 'internal_notes', relrowsecurity: true, relforcerowsecurity: true },
+    { relname: 'patients', relrowsecurity: true, relforcerowsecurity: true },
+  ])
+})
+
+test.each(['patients','internal_notes'])('migration still rejects missing forced protection on %s', async table => {
+  await db.exec(`BEGIN; ALTER TABLE public.${table} NO FORCE ROW LEVEL SECURITY; SET LOCAL ROLE mycaresight_schema_owner`)
+  try {
+    await expect(db.exec(readFileSync('scripts/migrations/051-scheduled-client-status.sql', 'utf8')))
+      .rejects.toThrow(`051 requires forced RLS on public.${table}.`)
+  } finally { await db.exec('ROLLBACK') }
+})
 async function worker() {
   await db.exec('SET SESSION AUTHORIZATION mycaresight_jobs')
   try { return (await db.query('SELECT * FROM public.apply_due_client_status_schedules(100)')).rows[0] }
@@ -212,4 +245,5 @@ test('a worker audit failure rolls back status, dates, notes, schedule state and
   expect((await db.query('SELECT state FROM patient_status_schedules')).rows[0]).toEqual({ state: 'pending' })
   expect((await db.query('SELECT count(*)::int n FROM internal_notes')).rows[0]).toEqual({ n: 1 })
   expect((await db.query('SELECT last_seen_at FROM client_status_worker_health')).rows).toEqual(oldHealth)
+})
 })

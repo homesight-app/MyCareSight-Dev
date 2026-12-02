@@ -2,6 +2,8 @@
 
 The web application and Azure Functions worker must use the same reviewed release and environment database. The ordinary web deployment runs migrations 050/051, but does **not** deploy or enable the Functions worker. No worker infrastructure or settings have been provisioned by this code change.
 
+Migration 051 requires forced RLS on patients and internal notes. It preserves the existing audit_log owner and RLS flags exactly, including environments where audit RLS is disabled; the transaction snapshots those settings and its verifier checks they did not change. No audit RLS setting or existing audit grant is modified. The new audit worker policy is effective only where audit RLS is enabled. Disabled audit RLS remains a separate access-hardening review item, not a permission to broaden runtime grants. This compatibility correction is for the pending, failed 051: commit the corrected SQL, verifier and manifest checksum before retrying the normal runner. Never replace an already-applied checksum or manually mark a failed migration applied.
+
 ## Behavior
 
 - All four current statuses remain selectable: In-Progress, Active, On Hold and Inactive. Today/past stop dates update the status and latest Service End Date immediately, with the required permanent reason note and metadata-only audit in one transaction.

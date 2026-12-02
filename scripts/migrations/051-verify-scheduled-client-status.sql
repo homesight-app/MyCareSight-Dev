@@ -4,8 +4,11 @@ SELECT
     AND NOT pg_has_role('mycaresight_jobs','mycaresight_schema_owner','MEMBER') AS runtime_role_isolation,
   EXISTS(SELECT 1 FROM pg_roles WHERE rolname='mycaresight_jobs' AND rolcanlogin AND NOT rolsuper
     AND NOT rolbypassrls AND NOT rolcreaterole AND NOT rolcreatedb AND NOT rolreplication AND NOT rolinherit) AS restricted_jobs_login,
-  (SELECT count(*)=3 FROM pg_class WHERE oid IN ('public.patients'::regclass,'public.internal_notes'::regclass,'public.audit_log'::regclass)
-    AND relrowsecurity AND relforcerowsecurity) AS source_forced_rls_retained,
+  (SELECT count(*)=2 FROM pg_class WHERE oid IN ('public.patients'::regclass,'public.internal_notes'::regclass)
+    AND relrowsecurity AND relforcerowsecurity) AS patient_note_forced_rls_retained,
+  EXISTS(SELECT 1 FROM pg_class audit JOIN pg_temp.client_status_051_audit_baseline baseline ON baseline.table_oid=audit.oid
+    WHERE audit.oid='public.audit_log'::regclass AND audit.relowner=baseline.relowner
+      AND audit.relrowsecurity=baseline.relrowsecurity AND audit.relforcerowsecurity=baseline.relforcerowsecurity) AS audit_security_baseline_preserved,
   (SELECT count(*)=2 FROM pg_class WHERE oid IN ('public.patient_status_schedules'::regclass,'public.client_status_worker_health'::regclass)
     AND relowner='mycaresight_schema_owner'::regrole AND relrowsecurity AND relforcerowsecurity) AS new_tables_forced_rls,
   (SELECT prosecdef AND proowner='mycaresight_schema_owner'::regrole

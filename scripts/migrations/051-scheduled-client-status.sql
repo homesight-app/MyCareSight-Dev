@@ -13,9 +13,11 @@ BEGIN
     AND NOT rolbypassrls AND NOT rolcreaterole AND NOT rolcreatedb AND NOT rolreplication AND NOT rolinherit) THEN
     RAISE EXCEPTION '051 requires the restricted NOINHERIT jobs login.';
   END IF;
-  IF (SELECT count(*) FROM pg_class WHERE oid IN ('public.patients'::regclass,'public.internal_notes'::regclass,'public.audit_log'::regclass)
-    AND relrowsecurity AND relforcerowsecurity)<>3 THEN
-    RAISE EXCEPTION '051 requires forced RLS on patient, note and audit records.';
+  IF NOT EXISTS(SELECT 1 FROM pg_class WHERE oid='public.patients'::regclass AND relrowsecurity AND relforcerowsecurity) THEN
+    RAISE EXCEPTION '051 requires forced RLS on public.patients.';
+  END IF;
+  IF NOT EXISTS(SELECT 1 FROM pg_class WHERE oid='public.internal_notes'::regclass AND relrowsecurity AND relforcerowsecurity) THEN
+    RAISE EXCEPTION '051 requires forced RLS on public.internal_notes.';
   END IF;
   IF (SELECT count(*) FROM pg_class WHERE oid IN ('public.patients'::regclass,
     'public.internal_notes'::regclass,'public.audit_log'::regclass,'public.user_profiles'::regclass,
@@ -26,6 +28,12 @@ BEGIN
     RAISE EXCEPTION '051 requires the owned application baseline.';
   END IF;
 END $guard$;
+
+-- Audit RLS differs between approved environment baselines. Preserve its flags
+-- exactly; broader audit-table hardening is a separate reviewed migration.
+CREATE TEMP TABLE client_status_051_audit_baseline ON COMMIT DROP AS
+  SELECT oid AS table_oid,relowner,relrowsecurity,relforcerowsecurity
+  FROM pg_class WHERE oid='public.audit_log'::regclass;
 
 -- BEGIN SHARED FIRST SERVICE FUNCTION (also used by synthetic schema fixtures)
 CREATE FUNCTION public.client_first_recorded_service_date(p_patient_id uuid,p_agency_id uuid)

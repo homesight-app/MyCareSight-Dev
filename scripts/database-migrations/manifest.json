@@ -266,7 +266,7 @@
       "name": "scheduled-client-status",
       "file": "051-scheduled-client-status.sql",
       "verifier": "051-verify-scheduled-client-status.sql",
-      "checksumSha256": "4f6eb47f445dd40eb69143c9277ce888a547841205cfe1b4d519159413a8ba60",
+      "checksumSha256": "0ba9abed3a676b27b9932e3e8b78884e2075af878d93b1940169e748484000e2",
       "transactional": true,
       "verifierExpectations": {
         "allBooleansTrue": true,

@@ -5,9 +5,10 @@ import type { ClientListSortKey } from '@/lib/client-list'
 import sql from '@/db'
 import { normalizeDatabaseRow, normalizeDatabaseRows } from '@/lib/database-date-contract'
 import { readPatientDocuments } from '@/lib/patient-document-metadata'
+import { firstRecordedClientServiceDate } from '@/lib/repositories/client-service-dates'
 
 const PATIENT_TEMPORAL_CONTRACT = {
-  dates: ['date_of_birth', 'start_date'] as const,
+  dates: ['date_of_birth', 'start_date', 'initial_assessment_date', 'service_start_date', 'service_end_date', 'first_visit_date'] as const,
   timestamps: ['created_at', 'updated_at'] as const,
 }
 
@@ -370,6 +371,15 @@ export async function getPatientByIdAndAgencyId(patientId: string, agencyId: str
     const rows = await sql`
       SELECT ${options ? sql`p.id,p.agency_id,p.first_name,p.last_name,p.date_of_birth,p.gender,p.class,p.status,p.created_at,
         p.street_address,p.city,p.state,p.zip_code,p.phone_number,p.email_address,p.login_access,
+        p.initial_assessment_date,p.service_start_date,p.service_end_date,
+        ${firstRecordedClientServiceDate()} AS first_visit_date,
+        (SELECT json_build_object('id',s.id,'targetStatus',s.target_status,'endDate',s.end_date,'timeZone',s.time_zone,
+          'effectiveAt',s.effective_at,'state',s.state,'resultCode',s.result_code)
+          FROM public.patient_status_schedules s WHERE s.agency_id=p.agency_id AND s.patient_id=p.id
+            AND s.state IN ('pending','blocked','stale') LIMIT 1) AS scheduled_status,
+        (SELECT json_build_object('street_address',pa.street_address,'city',pa.city,'state',pa.state,'zip_code',pa.zip_code)
+          FROM public.patient_addresses pa WHERE pa.patient_id=p.id AND pa.agency_id=p.agency_id AND pa.is_primary
+          ORDER BY pa.id LIMIT 1) AS primary_address,
         (SELECT n.id FROM public.patients n WHERE n.agency_id=p.agency_id
           AND (coalesce(n.last_name,''),coalesce(n.first_name,''),n.id)<(coalesce(p.last_name,''),coalesce(p.first_name,''),p.id)
           ORDER BY coalesce(n.last_name,'') DESC,coalesce(n.first_name,'') DESC,n.id DESC LIMIT 1) AS previous_client_id,

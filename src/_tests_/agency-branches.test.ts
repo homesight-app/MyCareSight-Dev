@@ -105,7 +105,10 @@ beforeAll(async () => {
     CREATE POLICY patients_agency_rls ON patients TO mycaresight_app USING (agency_id = nullif(current_setting('app.current_agency_id',true),'')::uuid)
       WITH CHECK (agency_id = nullif(current_setting('app.current_agency_id',true),'')::uuid);
     CREATE TABLE applications(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), agency_id uuid REFERENCES agencies, caregiver_member_id uuid);
-    CREATE TABLE scheduled_visits(id uuid PRIMARY KEY, agency_id uuid, patient_id uuid);
+    CREATE TABLE scheduled_visits(id uuid PRIMARY KEY, agency_id uuid, patient_id uuid, status text DEFAULT 'scheduled', visit_timezone text);
+    CREATE TABLE visit_time_entries(id uuid PRIMARY KEY, agency_id uuid, patient_id uuid, scheduled_visit_id uuid, clock_in_time timestamptz, adjusted_start_time timestamptz);
+    GRANT SELECT ON visit_time_entries TO mycaresight_app;
+    ALTER TABLE patients ADD COLUMN initial_assessment_date date, ADD COLUMN service_start_date date, ADD COLUMN service_end_date date;
     ALTER TABLE leads ADD COLUMN stage text DEFAULT 'new', ADD COLUMN service_type text, ADD COLUMN source text,
       ADD COLUMN lead_owner_id uuid, ADD COLUMN contact_first_name text, ADD COLUMN contact_last_name text,
       ADD COLUMN company_name text, ADD COLUMN contact_email text;
@@ -124,6 +127,10 @@ beforeAll(async () => {
     CREATE TABLE patient_addresses(id uuid DEFAULT gen_random_uuid(), patient_id uuid REFERENCES patients,
       agency_id uuid, label text, street_address text, city text, state text, zip_code text, is_primary boolean);
     GRANT SELECT, INSERT ON patient_addresses TO mycaresight_app;
+    CREATE TABLE patient_status_schedules(id uuid,agency_id uuid,patient_id uuid,requested_by uuid,request_id uuid,
+      expected_status text,expected_end_date date,target_status text,end_date date,time_zone text,effective_at timestamptz,state text,result_code text,reason_note_id uuid,finished_at timestamptz);
+    CREATE TABLE client_status_worker_health(singleton boolean,last_seen_at timestamptz);
+    GRANT SELECT ON patient_status_schedules,client_status_worker_health TO mycaresight_app;
     CREATE TABLE agency_lead_stages(agency_id uuid, key text, is_won boolean);
     CREATE TABLE patient_lead_details(lead_id uuid, poc_name text, poc_phone text, poc_relationship text, poc_email text);
     CREATE TABLE lead_documents(lead_id uuid);
@@ -164,6 +171,7 @@ beforeAll(async () => {
   await db.query(`INSERT INTO playbooks VALUES ($1,'Synthetic Catalog',NULL,'CA',true)`, [id(50)])
   await db.query(`INSERT INTO user_profiles(id,agency_id,role,is_active) VALUES ($1,NULL,'admin',true)`, [id(4)])
   await db.query(`INSERT INTO agency_admins VALUES ($1,$3,'Synthetic Agency'),($2,$4,'Synthetic Other')`, [OWNER, FOREIGN, AGENCY, OTHER])
+  await db.exec(readFileSync('scripts/migrations/051-scheduled-client-status.sql', 'utf8').split('-- BEGIN SHARED FIRST SERVICE FUNCTION (also used by synthetic schema fixtures)')[1].split('-- END SHARED FIRST SERVICE FUNCTION')[0])
   await db.exec(readFileSync(path.join(process.cwd(), 'scripts/manual/agency-branches/001-foundation.sql'), 'utf8'))
   main = (await db.query<{ id: string }>(`SELECT id FROM agency_branches WHERE agency_id=$1 AND is_default`, [AGENCY])).rows[0].id
 }, 60000)
@@ -385,7 +393,7 @@ test('codes are generated independently of names and remain stable through edits
 test('holds transfers for clients with visits until historical attribution is implemented', async () => {
   const west = await saveBranch(form)
   await db.exec('RESET ROLE')
-  await db.query('INSERT INTO scheduled_visits VALUES ($1,$2,$3)', [id(80), AGENCY, CLIENT])
+  await db.query('INSERT INTO scheduled_visits(id,agency_id,patient_id) VALUES ($1,$2,$3)', [id(80), AGENCY, CLIENT])
   await db.exec('SET LOCAL ROLE mycaresight_app')
   await expect(assignRecordBranches('client', CLIENT, [west])).rejects.toThrow('client has visits')
   expect((await getRecordBranchAssignment('client', CLIENT)).branchIds).toEqual([main])
@@ -710,6 +718,49 @@ test('the upgrade stops for pre-existing unlinked programs instead of guessing t
 
 const personal = { first_name: 'Synthetic', last_name: 'Updated', gender: 'Other', date_of_birth: '1980-01-02' }
 
+test('every detail tab reads only the current primary address from the same agency', async () => {
+  await getRecordBranchAssignment('client', CLIENT)
+  await db.query(`INSERT INTO patient_addresses(id,patient_id,agency_id,street_address,city,state,zip_code,is_primary)
+    VALUES ($1,$4,$5,'Synthetic primary','Synthetic City','CA','90000',true),
+      ($2,$4,$5,'Synthetic secondary','Synthetic City','CA','90001',false),
+      ($3,$4,$6,'Foreign address','Other City','CA','90002',true)`, [id(101), id(102), id(103), CLIENT, AGENCY, OTHER])
+  for (const tab of ['overview', 'medical', 'contracts', 'schedule', 'documents']) {
+    const result = await getPatientByIdAndAgencyId(CLIENT, AGENCY, { tab })
+    expect(result.error).toBeNull()
+    expect(result.data.primary_address).toEqual({ street_address: 'Synthetic primary', city: 'Synthetic City', state: 'CA', zip_code: '90000' })
+    expect(result.data).not.toHaveProperty('patient_addresses')
+  }
+})
+
+test('contact edits share the authorized profile transaction and metadata-only audit', async () => {
+  const contact = { phone_number: '(202) 555-0100', email_address: 'synthetic@example.test' }
+  await saveClientPersonalInfo(CLIENT, { ...personal, ...contact })
+  expect((await getPatientByIdAndAgencyId(CLIENT, AGENCY)).data).toMatchObject(contact)
+  // An older caller that omits the new optional fields must preserve saved contact information.
+  await saveClientPersonalInfo(CLIENT, personal)
+  expect((await getPatientByIdAndAgencyId(CLIENT, AGENCY)).data).toMatchObject(contact)
+  const audit = await db.query<{ details: unknown }>(`SELECT details FROM audit_log WHERE record_id=$1 AND action='UPDATE'`, [CLIENT])
+  expect(audit.rows).toEqual([{ details: { operation: 'update_personal_info' } }, { details: { operation: 'update_personal_info' } }])
+  await saveClientPersonalInfo(CLIENT, { ...personal, phone_number: '', email_address: '' })
+  expect((await getPatientByIdAndAgencyId(CLIENT, AGENCY)).data).toMatchObject({ phone_number: null, email_address: null })
+  login(FOREIGN)
+  await expect(saveClientPersonalInfo(CLIENT, { ...personal, ...contact })).rejects.toThrow('not authorized')
+})
+
+test('assessment/manual start dates remain optional and detail queries serialize first-visit dates without a day shift', async () => {
+  await db.exec('RESET ROLE')
+  await db.query('INSERT INTO scheduled_visits(id,agency_id,patient_id,status,visit_timezone) VALUES ($1,$2,$3,$4,$5)', [id(111), AGENCY, CLIENT, 'completed', 'America/Los_Angeles'])
+  await db.query('INSERT INTO visit_time_entries VALUES ($1,$2,$3,$4,$5,NULL)', [id(112), AGENCY, CLIENT, id(111), '2026-11-22T03:00:00Z'])
+  await db.exec('SET LOCAL ROLE mycaresight_app')
+  await saveClientPersonalInfo(CLIENT, { ...personal, initial_assessment_date: '2026-10-01' })
+  const auto = (await getPatientByIdAndAgencyId(CLIENT, AGENCY, { tab: 'overview' })).data
+  expect(auto).toMatchObject({ initial_assessment_date: '2026-10-01', service_start_date: null, first_visit_date: '2026-11-21' })
+  await saveClientPersonalInfo(CLIENT, { ...personal, service_start_date: '2026-10-02' })
+  expect((await getPatientByIdAndAgencyId(CLIENT, AGENCY, { tab: 'contracts' })).data).toMatchObject({ initial_assessment_date: '2026-10-01', service_start_date: '2026-10-02' })
+  await saveClientPersonalInfo(CLIENT, { ...personal, initial_assessment_date: '', service_start_date: '' })
+  expect((await getPatientByIdAndAgencyId(CLIENT, AGENCY, { tab: 'overview' })).data).toMatchObject({ initial_assessment_date: null, service_start_date: null, first_visit_date: '2026-11-21' })
+})
+
 test('the existing profile save commits its attributes and branch in one transaction', async () => {
   const west = await saveBranch(form)
   await saveClientPersonalInfo(CLIENT, { ...personal, branchId: west })
@@ -731,7 +782,7 @@ test('a rejected profile update rolls the branch assignment and its audit back',
 test('a visit-transfer rejection preserves the other profile fields', async () => {
   const west = await saveBranch(form)
   await db.exec('RESET ROLE')
-  await db.query('INSERT INTO scheduled_visits VALUES ($1,$2,$3)', [id(90), AGENCY, CLIENT])
+  await db.query('INSERT INTO scheduled_visits(id,agency_id,patient_id) VALUES ($1,$2,$3)', [id(90), AGENCY, CLIENT])
   await db.exec('SET LOCAL ROLE mycaresight_app')
   await expect(saveClientPersonalInfo(CLIENT, { ...personal, branchId: west })).rejects.toThrow('visits')
   expect((await getPatientByIdAndAgencyId(CLIENT, AGENCY)).data).toMatchObject({ first_name: '', branch_id: main })

@@ -56,15 +56,20 @@ beforeEach(async () => {
   await db.exec(`DROP SCHEMA public CASCADE; CREATE SCHEMA public AUTHORIZATION mycaresight_schema_owner;
     GRANT USAGE ON SCHEMA public TO mycaresight_app;
     SET ROLE mycaresight_schema_owner;
-    CREATE TABLE patients(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),agency_id uuid,status text DEFAULT 'active',updated_at timestamptz,created_at timestamptz DEFAULT now(),
+    CREATE TABLE patients(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),agency_id uuid,status text DEFAULT 'active',updated_at timestamptz,created_at timestamptz DEFAULT now(),service_start_date date,service_end_date date,initial_assessment_date date,
       CONSTRAINT patients_status_check CHECK(status IN ('active','inactive','pending')));
     CREATE TABLE user_profiles(id uuid PRIMARY KEY,agency_id uuid,role text,is_active boolean);
     CREATE TABLE user_agency_roles(user_id uuid,agency_id uuid,role text,status text);
+    CREATE TABLE patient_status_schedules(id uuid,agency_id uuid,patient_id uuid,requested_by uuid,request_id uuid,
+      expected_status text,expected_end_date date,target_status text,end_date date,time_zone text,effective_at timestamptz,state text,result_code text,reason_note_id uuid,finished_at timestamptz);
+    CREATE TABLE client_status_worker_health(singleton boolean,last_seen_at timestamptz);
+    GRANT SELECT ON patient_status_schedules,client_status_worker_health TO mycaresight_app;
     CREATE TABLE internal_notes(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),agency_id uuid,subject_type text,subject_id uuid,
       content text,created_by uuid,updated_by uuid,updated_at timestamptz,tagged_patient_id uuid,tagged_caregiver_id uuid);
     CREATE TABLE audit_log(agency_id uuid,table_name text,record_id uuid,action text,performed_by_user_id uuid,details jsonb);
     CREATE TABLE caregiver_members(id uuid,agency_id uuid);
-    CREATE TABLE scheduled_visits(id uuid,agency_id uuid);
+    CREATE TABLE scheduled_visits(id uuid,agency_id uuid,patient_id uuid,status text,visit_timezone text);
+    CREATE TABLE visit_time_entries(id uuid,agency_id uuid,patient_id uuid,scheduled_visit_id uuid,clock_in_time timestamptz,adjusted_start_time timestamptz);
     CREATE TABLE applications(id uuid,agency_id uuid);
     CREATE TABLE application_steps(id uuid,application_id uuid);
     CREATE TABLE application_documents(id uuid,application_id uuid);
@@ -81,6 +86,7 @@ beforeEach(async () => {
     CREATE POLICY audit_scope ON audit_log TO mycaresight_app USING (agency_id=nullif(current_setting('app.current_agency_id',true),'')::uuid);
     GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO mycaresight_app;
     BEGIN; SET LOCAL ROLE mycaresight_schema_owner;`)
+  await db.exec(readFileSync('scripts/migrations/051-scheduled-client-status.sql', 'utf8').split('-- BEGIN SHARED FIRST SERVICE FUNCTION (also used by synthetic schema fixtures)')[1].split('-- END SHARED FIRST SERVICE FUNCTION')[0])
   await db.exec(migration)
   const verified = await db.exec(verifier)
   const row = verified.at(-1)!.rows[0] as Record<string, unknown>
@@ -88,7 +94,7 @@ beforeEach(async () => {
   await db.exec('COMMIT')
 })
 afterAll(async () => { await db.close() })
-const request = (status: string, expectedStatus='in_progress', reason='Synthetic status reason') => ({patientId:PATIENT,expectedStatus,status,reason})
+const request = (status: string, expectedStatus='in_progress', reason='Synthetic status reason') => ({patientId:PATIENT,expectedStatus,status,reason,...(['on_hold','inactive'].includes(status)?{endDate:'2026-11-20'}:{})})
 async function snapshot() {
   return { patients:(await db.query('SELECT * FROM patients ORDER BY id')).rows,
     notes:(await db.query('SELECT * FROM internal_notes ORDER BY id')).rows,
@@ -104,9 +110,9 @@ test('migration maps only Intake; keeps existing inactive; sets default, removes
 test.each(['active','in_progress','on_hold','inactive'])('valid transition to %s and harmless replay',async status=>{
   if(status==='in_progress') await db.query("UPDATE patients SET status='active' WHERE id=$1",[PATIENT])
   const input=request(status,status==='in_progress'?'active':'in_progress')
-  expect(await changeClientStatus(input)).toEqual({status,changed:true})
+  expect(await changeClientStatus(input)).toEqual({status,changed:true,serviceEndDate:['on_hold','inactive'].includes(status)?'2026-11-20':null})
   const saved=await snapshot()
-  expect(await changeClientStatus(input)).toEqual({status,changed:false})
+  expect(await changeClientStatus(input)).toEqual({status,changed:false,serviceEndDate:['on_hold','inactive'].includes(status)?'2026-11-20':null})
   expect(await snapshot()).toEqual(saved)
   expect(saved.notes).toHaveLength(['on_hold','inactive'].includes(status)?1:0)
   const audit=JSON.stringify(saved.audit)
@@ -119,6 +125,44 @@ test.each(['on_hold','inactive'])('requires a nonblank reason for %s',async stat
     await expect(changeClientStatus(request(status,'in_progress',reason))).rejects.toThrow()
   }
   expect(await snapshot()).toEqual(before)
+})
+
+test('each service stop updates the latest End Date and retains earlier dates in permanent notes', async () => {
+  await db.query('UPDATE patients SET service_start_date=$1,initial_assessment_date=$2 WHERE id=$3', ['2026-10-01', '2026-09-28', PATIENT])
+  await changeClientStatus(request('on_hold'))
+  await changeClientStatus(request('active', 'on_hold'))
+  expect((await db.query('SELECT service_start_date::text,service_end_date::text FROM patients WHERE id=$1', [PATIENT])).rows[0])
+    .toEqual({ service_start_date: '2026-10-01', service_end_date: '2026-11-20' })
+  await changeClientStatus({ ...request('on_hold', 'active'), endDate: '2026-11-25' })
+  await changeClientStatus({ ...request('inactive', 'on_hold'), endDate: '2026-11-27' })
+  expect((await db.query('SELECT service_start_date::text,service_end_date::text,initial_assessment_date::text FROM patients WHERE id=$1', [PATIENT])).rows[0])
+    .toEqual({ service_start_date: '2026-10-01', service_end_date: '2026-11-27', initial_assessment_date: '2026-09-28' })
+  const notes = JSON.stringify((await db.query('SELECT content FROM internal_notes WHERE subject_id=$1', [PATIENT])).rows)
+  for (const date of ['2026-11-20', '2026-11-25', '2026-11-27']) expect(notes).toContain(date)
+  const audit = JSON.stringify((await snapshot()).audit)
+  expect(audit).not.toContain('2026-11-')
+  expect(audit).not.toContain('Synthetic status reason')
+})
+
+test('End Date corrections are reasoned, replay-safe and protected from stale concurrent edits', async () => {
+  await changeClientStatus(request('on_hold'))
+  const correction = { ...request('on_hold', 'on_hold'), expectedEndDate: '2026-11-20', endDate: '2026-11-21' }
+  expect(await changeClientStatus(correction)).toMatchObject({ changed: true, serviceEndDate: '2026-11-21' })
+  const saved = await snapshot()
+  expect(await changeClientStatus(correction)).toMatchObject({ changed: false })
+  await expect(changeClientStatus({ ...correction, endDate: '2026-11-22' })).rejects.toThrow('Refresh')
+  await expect(changeClientStatus({ ...correction, expectedEndDate: undefined, endDate: '2026-11-22' })).rejects.toThrow('Refresh')
+  await expect(changeClientStatus({ ...correction, expectedEndDate: '2026-11-21', endDate: '2026-11-22', reason: '' })).rejects.toThrow()
+  expect(await snapshot()).toEqual(saved)
+})
+
+test('service stop cannot precede the known first service, and missing dates do not silently use creation time', async () => {
+  await db.query('UPDATE patients SET service_start_date=$1 WHERE id=$2', ['2026-11-21', PATIENT])
+  const before = await snapshot()
+  await expect(changeClientStatus(request('on_hold'))).rejects.toThrow('before the first service')
+  await expect(changeClientStatus({ ...request('on_hold'), endDate: undefined })).rejects.toThrow()
+  expect(await snapshot()).toEqual(before)
+  expect((await changeClientStatus({ ...request('on_hold'), endDate: '2026-11-21' })).serviceEndDate).toBe('2026-11-21')
 })
 test('rejects malformed IDs, unknown/legacy statuses, oversized reasons and submitted agency scope',()=>{
   for(const input of [{...request('active'),patientId:'bad'},request('pending'),request('custom'),

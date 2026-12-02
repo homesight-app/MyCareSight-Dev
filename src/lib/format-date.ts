@@ -26,3 +26,14 @@ export function formatDate(
 export function formatDateShort(date: string | Date | null | undefined): string {
   return formatDate(date, { month: 'short', day: 'numeric', year: 'numeric' })
 }
+
+/** Calendar input default in the operator's local day, without a UTC day shift. */
+export function localDateInputValue(date = new Date()): string {
+  return [String(date.getFullYear()).padStart(4, '0'), String(date.getMonth() + 1).padStart(2, '0'), String(date.getDate()).padStart(2, '0')].join('-')
+}
+
+/** Server-side calendar validation in the operator's declared zone; not an authorization input. */
+export function calendarDateInTimeZone(timeZone: string, date = new Date()): string {
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(date)
+  return ['year', 'month', 'day'].map(type => parts.find(part => part.type === type)!.value).join('-')
+}

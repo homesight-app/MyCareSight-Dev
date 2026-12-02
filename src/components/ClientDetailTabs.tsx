@@ -20,7 +20,7 @@ export default function ClientDetailTabs({ tabs, activeTab, canUseCareOperations
         className={`px-6 py-3 text-sm font-medium border-b-2 transition-colors flex items-center gap-1.5 ${locked
           ? 'border-transparent text-gray-400 cursor-not-allowed' : activeTab === tab.id
             ? 'border-blue-600 text-blue-600' : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'}`}>
-        {tab.label}{locked && <Lock className="w-3 h-3" aria-hidden="true" />}
+        {tab.label}{locked && <Lock className="w-3 h-3 shrink-0" aria-hidden="true" />}
       </button>
     })}
   </nav>

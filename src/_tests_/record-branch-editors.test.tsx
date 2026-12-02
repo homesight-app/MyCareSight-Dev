@@ -25,7 +25,7 @@ const push = jest.fn()
 jest.mock('next/navigation', () => ({ useRouter: () => ({ push, refresh: jest.fn() }) }))
 
 const main = '10000000-0000-4000-8000-000000000001', west = '10000000-0000-4000-8000-000000000002'
-const client = { id: '10000000-0000-4000-8000-000000000003', first_name: 'Synthetic', last_name: 'Client', gender: '', date_of_birth: '1980-01-02', branch_id: main, branch_name: 'Main' }
+const client = { id: '10000000-0000-4000-8000-000000000003', first_name: 'Synthetic', last_name: 'Client', gender: '', date_of_birth: '1980-01-02', branch_id: main, branch_name: 'Main', created_at: '2026-11-01T12:00:00Z', first_visit_date: '2026-11-21', service_start_date: null as string | null, initial_assessment_date: null as string | null }
 const lead = { id: client.id, contact_first_name: 'Synthetic', contact_last_name: 'Lead', contact_email: '', contact_phone: '', company_name: '', service_type: 'other', service_states: [], stage: 'new', source: 'Other', price: null, retainer_amount: null, retainer_paid_date: null, installments: null, installment_amount: null, signed_date: null, notes: '', branch_id: main, branch_name: 'Main' }
 function Profile({ canEditBranch = true, branchesEnabled = true }: { canEditBranch?: boolean; branchesEnabled?: boolean }) {
   const [value, setValue] = useState(client)
@@ -70,6 +70,52 @@ test('Cancel discards branch changes; server field errors preserve the form and 
   fireEvent.click(screen.getByRole('button', { name: 'Save' }))
   await screen.findByText('Choose an active branch.')
   expect(screen.getByLabelText(/Branch/)).toHaveValue(west)
+})
+
+test('contact fields use the existing profile editor and update its displayed values after save', async () => {
+  render(<Profile branchesEnabled={false} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Edit personal information' }))
+  fireEvent.change(screen.getByLabelText('Phone Number'), { target: { value: '2025550100' } })
+  fireEvent.change(screen.getByLabelText('Email Address'), { target: { value: 'synthetic@example.test' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(saveClientPersonalInfoAction).toHaveBeenCalledWith(client.id, expect.objectContaining({ phone_number: '(202) 555-0100', email_address: 'synthetic@example.test' })))
+  expect(await screen.findByText('synthetic@example.test')).toBeVisible()
+  expect(screen.getByText('(202) 555-0100')).toBeVisible()
+})
+
+test('optional assessment/start dates share the editor, while an untouched visit-derived start is not frozen as a manual date', async () => {
+  render(<Profile branchesEnabled={false} />)
+  expect(screen.getByText('2026-11-21')).toBeVisible()
+  expect(screen.queryByLabelText('Created Date')).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Edit personal information' }))
+  expect(screen.getByLabelText('Service Start Date')).toHaveValue('2026-11-21')
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(saveClientPersonalInfoAction).toHaveBeenLastCalledWith(client.id, expect.objectContaining({ service_start_date: undefined })))
+  await screen.findByRole('button', { name: 'Edit personal information' })
+  fireEvent.click(screen.getByRole('button', { name: 'Edit personal information' }))
+  fireEvent.change(screen.getByLabelText('Initial Assessment Date'), { target: { value: '2026-09-28' } })
+  fireEvent.change(screen.getByLabelText('Service Start Date'), { target: { value: '2026-10-01' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  expect(await screen.findByText('2026-10-01')).toBeVisible()
+  expect(screen.getByText('2026-09-28')).toBeVisible()
+  expect(saveClientPersonalInfoAction).toHaveBeenLastCalledWith(client.id, expect.objectContaining({ service_start_date: '2026-10-01', initial_assessment_date: '2026-09-28' }))
+})
+
+test('invalid contacts block save and server field errors retain edits with accessible messages', async () => {
+  render(<Profile branchesEnabled={false} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Edit personal information' }))
+  fireEvent.change(screen.getByLabelText('Phone Number'), { target: { value: '202' } })
+  fireEvent.change(screen.getByLabelText('Email Address'), { target: { value: 'invalid-email' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(screen.getByLabelText('Phone Number')).toHaveAttribute('aria-invalid', 'true'))
+  expect(screen.getByLabelText('Email Address')).toHaveAttribute('aria-invalid', 'true')
+  expect(saveClientPersonalInfoAction).not.toHaveBeenCalled()
+  fireEvent.change(screen.getByLabelText('Phone Number'), { target: { value: '' } })
+  fireEvent.change(screen.getByLabelText('Email Address'), { target: { value: 'synthetic@example.test' } })
+  jest.mocked(saveClientPersonalInfoAction).mockResolvedValue({ success: false, error: 'Check fields', fieldErrors: { email_address: ['Synthetic server validation.'] } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  expect(await screen.findByText('Synthetic server validation.')).toHaveAttribute('role', 'alert')
+  expect(screen.getByLabelText('Email Address')).toHaveValue('synthetic@example.test')
 })
 
 test('coordinators retain profile editing without submitting a branch mutation', async () => {

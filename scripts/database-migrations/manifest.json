@@ -241,6 +241,44 @@
         "production",
         "environment-base"
       ]
+    },
+    {
+      "id": "050",
+      "name": "client-service-dates",
+      "file": "050-client-service-dates.sql",
+      "verifier": "050-verify-client-service-dates.sql",
+      "checksumSha256": "d938ca5581bd9e398dde5e051e849b18eed4012a973ccd6fe9806b70097eaf12",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": []
+      },
+      "environments": [
+        "development",
+        "uat",
+        "production-staging",
+        "production",
+        "environment-base"
+      ]
+    },
+    {
+      "id": "051",
+      "name": "scheduled-client-status",
+      "file": "051-scheduled-client-status.sql",
+      "verifier": "051-verify-scheduled-client-status.sql",
+      "checksumSha256": "0ba9abed3a676b27b9932e3e8b78884e2075af878d93b1940169e748484000e2",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": []
+      },
+      "environments": [
+        "development",
+        "uat",
+        "production-staging",
+        "production",
+        "environment-base"
+      ]
     }
   ]
 }

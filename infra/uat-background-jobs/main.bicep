@@ -357,6 +357,7 @@ resource appSettings 'Microsoft.Web/sites/config@2024-04-01' = {
     MAILGUN_DOMAIN: '@Microsoft.KeyVault(SecretUri=${keyVault.properties.vaultUri}secrets/${mailgunDomainSecretName})'
     MAILGUN_FROM_EMAIL: '@Microsoft.KeyVault(SecretUri=${keyVault.properties.vaultUri}secrets/${mailgunFromEmailSecretName})'
     JOBS_ENABLED: 'false'
+    CLIENT_STATUS_SCHEDULER_ENABLED: 'false'
     JOBS_QUEUE_NAME: queueName
     'AzureWebJobs.syncVisitStatuses.Disabled': 'true'
     'AzureWebJobs.discoverVisitRefills.Disabled': 'true'

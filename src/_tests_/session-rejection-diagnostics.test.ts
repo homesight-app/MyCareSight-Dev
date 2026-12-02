@@ -78,6 +78,22 @@ test('valid sessions still authenticate without rejection logs', async () => {
   expect(warning).not.toHaveBeenCalled()
 })
 
+test.each([20,30,44])('a session idle for %s minutes remains valid under the 45-minute policy',async minutes=>{
+  await db.query("UPDATE auth_sessions SET last_seen_at=now()-($1 * interval '1 minute')",[minutes])
+  const before=await db.query('SELECT last_seen_at FROM auth_sessions')
+  expect(await readOpaqueSession(token)).toMatchObject({userId,sessionToken:token})
+  expect(await db.query('SELECT last_seen_at FROM auth_sessions')).toEqual(before)
+  expect(warning).not.toHaveBeenCalled()
+})
+
+test('at 45 idle minutes reads reject and activity cannot renew the session',async()=>{
+  await db.exec("UPDATE auth_sessions SET last_seen_at=now()-interval '45 minutes'")
+  const before=await db.query('SELECT last_seen_at FROM auth_sessions')
+  expect(await readOpaqueSession(token)).toBeNull()
+  expect(await recordOpaqueSessionActivity(token)).toBeNull()
+  expect(await db.query('SELECT last_seen_at FROM auth_sessions')).toEqual(before)
+})
+
 test('a transient validity-read failure retries a fresh query once without changing the session',async()=>{
   sessionReadFailures=1
   const before=await db.query('SELECT * FROM auth_sessions')
@@ -104,7 +120,7 @@ test.each([
   ['not-found', 'DELETE FROM auth_sessions'],
   ['revoked', 'UPDATE auth_sessions SET revoked_at=now()'],
   ['expired', "UPDATE auth_sessions SET expires_at=now()-interval '1 minute'"],
-  ['idle-expired', "UPDATE auth_sessions SET last_seen_at=now()-interval '20 minutes'"],
+  ['idle-expired', "UPDATE auth_sessions SET last_seen_at=now()-interval '45 minutes'"],
   ['profile-inactive', 'UPDATE user_profiles SET is_active=false'],
   ['profile-unavailable', 'DELETE FROM user_profiles'],
 ])('keeps %s sessions rejected and logs only the reason enum', async (reason, sql) => {
@@ -149,7 +165,7 @@ test('explicit activity extends idle expiry but preserves the absolute cap', asy
 })
 
 test.each([
-  "UPDATE auth_sessions SET last_seen_at=now()-interval '21 minutes'",
+  "UPDATE auth_sessions SET last_seen_at=now()-interval '46 minutes'",
   "UPDATE auth_sessions SET expires_at=now()-interval '1 second'",
   'UPDATE auth_sessions SET revoked_at=now()',
   'UPDATE user_profiles SET is_active=false',
@@ -166,15 +182,15 @@ test('activity write failure propagates rather than claiming a renewal', async (
   expect(activityWrites).toBe(1)
 })
 
-test('new credentials sessions have an eight-hour fixed cap and a twenty-minute effective idle deadline', async () => {
+test('new credentials sessions have an eight-hour fixed cap and a forty-five-minute effective idle deadline', async () => {
   jest.mocked(verifyPassword).mockResolvedValue({ valid: true, needsRehash: false })
   const before = Date.now()
   const identity = await authenticateCredentials({ email: 'synthetic@example.test', password: 'synthetic-only' })
   expect(identity!.expiresAt.getTime() - before).toBeGreaterThanOrEqual(8 * 60 * 60 * 1000)
   expect(identity!.expiresAt.getTime() - before).toBeLessThan(8 * 60 * 60 * 1000 + 5000)
   const confirmed = await readOpaqueSession(identity!.sessionToken)
-  expect(confirmed!.expiresAt.getTime() - before).toBeGreaterThan(19 * 60 * 1000)
-  expect(confirmed!.expiresAt.getTime() - before).toBeLessThan(21 * 60 * 1000)
+  expect(confirmed!.expiresAt.getTime() - before).toBeGreaterThan(44 * 60 * 1000)
+  expect(confirmed!.expiresAt.getTime() - before).toBeLessThan(46 * 60 * 1000)
   expect(confirmed!.absoluteExpiresAt).toEqual(identity!.expiresAt)
 })
 

@@ -9,8 +9,8 @@ jest.mock('sonner', () => ({ toast: { error: jest.fn(), success: jest.fn() } }))
 function ProfileStatus() {
   const [status, setStatus] = useState<ClientStatus>('active')
   const [end, setEnd] = useState<string | null>(null)
-  return <ClientStatusManagement patientId="95000000-0000-4000-8000-000000000001" status={status} endDate={end}
-    onSaved={(next, date) => { setStatus(next); setEnd(date ?? end) }} />
+  return <><output aria-label="Current Service End Date">{end ?? 'Not set'}</output><ClientStatusManagement patientId="95000000-0000-4000-8000-000000000001" status={status} endDate={end}
+    onSaved={(next, date) => { setStatus(next); setEnd(date === undefined ? end : date) }} /></>
 }
 beforeEach(() => {
   jest.clearAllMocks()
@@ -54,6 +54,7 @@ test('an active client has an editable four-status dropdown; selection is confir
   expect(screen.queryByLabelText(/^Service End Date/)).not.toBeInTheDocument()
   fireEvent.click(screen.getByRole('button', { name: 'Save Status' }))
   await waitFor(() => expect(status).toHaveValue('active'))
+  expect(screen.getByLabelText('Current Service End Date')).toHaveTextContent('Not set')
 })
 test('future end dates remain selected when switching closure statuses; Cancel does not mutate the active client', async () => {
   render(<ProfileStatus />)

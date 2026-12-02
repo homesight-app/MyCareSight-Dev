@@ -89,7 +89,7 @@ export default function ClientPersonalInfo({ client, branchesEnabled = false, ca
         {key === 'service_start_date' && <p id="service-start-help" className="text-xs text-gray-500">First day services occurred. When blank, uses the first actual recorded visit{client.first_visit_date ? ': ' + formatDate(client.first_visit_date) : ''}.</p>}
       </div>)}
       <div><span className="block text-sm text-gray-600">Service End Date</span><p className="text-sm font-medium">{formatDate(client.service_end_date || '')}</p>
-        <p className="text-xs text-gray-500">Most recent service stop. Update through Status Management; previous stops remain in Notes.</p></div>
+        <p className="text-xs text-gray-500">Cleared when an On Hold or Inactive client returns to Active. Update through Status Management; previous stops remain in Notes.</p></div>
       {branchesEnabled && <BranchSelectField id="client-branch" value={canEditBranch ? watch('branchId') : client.branch_id ?? undefined} currentName={client.branch_name}
         disabled={isSubmitting || !canEditBranch} onChange={(value, name) => { setValue('branchId', value, { shouldDirty: true, shouldValidate: true }); setBranchName(name) }} error={errors.branchId?.message} />}
     </form> : <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -97,7 +97,7 @@ export default function ClientPersonalInfo({ client, branchesEnabled = false, ca
         ['Age:', ageFromDateOfBirth(client.date_of_birth) === null ? 'N/A' : `${ageFromDateOfBirth(client.date_of_birth)} years`],
         ['Phone Number:', client.phone_number || 'Not provided'], ['Email Address:', client.email_address || 'Not provided'],
         ['Created Date:', formatDate(client.created_at || '')], ['Initial Assessment Date:', formatDate(client.initial_assessment_date || '')],
-        ['Service Start Date:', formatDate(client.service_start_date || client.first_visit_date || '')], ['Service End Date (most recent stop):', formatDate(client.service_end_date || '')],
+        ['Service Start Date:', formatDate(client.service_start_date || client.first_visit_date || '')], ['Service End Date:', formatDate(client.service_end_date || '')],
         ...(branchesEnabled ? [['Branch:', client.branch_name || 'Not assigned']] : [])].map(([label, value]) => <div key={label}>
           <span className="text-sm text-gray-600">{label}</span><p className="text-sm font-medium text-gray-900">{value}</p>
         </div>)}

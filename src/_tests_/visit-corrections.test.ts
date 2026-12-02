@@ -70,7 +70,7 @@ beforeEach(async () => {
     CREATE TABLE public.caregiver_members(id uuid PRIMARY KEY,agency_id uuid,status text);
     CREATE TABLE public.scheduled_visits(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,
       caregiver_member_id uuid,service_type text,status text,status_reason text,
-      visit_date date DEFAULT '2026-10-19',updated_at timestamptz DEFAULT now());
+      visit_date date DEFAULT '2026-10-19',updated_at timestamptz DEFAULT now(),contract_id uuid,scheduled_start_time time);
     CREATE TABLE public.caregiver_pay_rates(caregiver_member_id uuid,pay_rate numeric,unit_type text,
       service_type text,agency_id uuid,effective_start date,effective_end date);
     CREATE TABLE public.patient_service_contracts(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,

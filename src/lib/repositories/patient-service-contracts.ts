@@ -1,5 +1,6 @@
 import 'server-only'
 import sql from '@/db'
+import { normalizeDatabaseRow } from '@/lib/database-date-contract'
 import { withClientContractManager } from './client-contract-access'
 import { assertAgencyCapability } from '@/lib/feature-access'
 import { withCareOperationsManager } from '@/lib/repositories/visit-financial-reads'
@@ -22,8 +23,8 @@ const mapWeekly=(r:PatientServiceContractRow):PatientContractedHoursRow=>({id:r.
   total_hours:Number(r.weekly_hours_limit??0),effective_date:r.effective_date,end_date:r.end_date,note:r.note,
   created_at:r.created_at,updated_at:r.updated_at??r.created_at})
 
-async function patient(actor:Actor,id:string){
-  const [row]=await sql<{id:string}[]>`SELECT id FROM public.patients WHERE id=${id}::uuid AND agency_id=${actor.agencyId}::uuid FOR UPDATE`
+async function patient(actor:Actor,id:string,lock=true){
+  const [row]=await sql<{id:string}[]>`SELECT id FROM public.patients WHERE id=${id}::uuid AND agency_id=${actor.agencyId}::uuid ${lock?sql`FOR UPDATE`:sql``}`
   if(!row)throw new ContractError('Patient not found in your agency.')
 }
 async function lockContractPatient(actor:Actor,id:string){
@@ -37,35 +38,19 @@ async function audit(actor:Actor,id:string|null,action:string,operation:string){
     VALUES(${actor.agencyId}::uuid,'patient_service_contracts',${id}::uuid,${action},${actor.id}::uuid,
       ${JSON.stringify({operation})}::jsonb)`
 }
-/** Internal server reuse: caller must already have verified/locked the agency patient in its transaction. */
-export async function reconcile(actor:Actor,patientId:string){
-  await sql`UPDATE public.patient_service_contracts SET status='scheduled',updated_at=now()
-    WHERE agency_id=${actor.agencyId}::uuid AND patient_id=${patientId}::uuid
-      AND contract_type<>'weekly_hours' AND status='active' AND effective_date>current_date`
-  await sql`WITH ranked AS (SELECT id,row_number() OVER(PARTITION BY service_type
-      ORDER BY effective_date DESC,created_at DESC,id DESC) place
-      FROM public.patient_service_contracts WHERE agency_id=${actor.agencyId}::uuid
-      AND patient_id=${patientId}::uuid AND contract_type<>'weekly_hours'
-      AND status IN ('active','scheduled') AND effective_date<=current_date
-      AND (end_date IS NULL OR end_date>=current_date))
-    UPDATE public.patient_service_contracts c SET status=CASE WHEN r.place=1 THEN 'active' ELSE 'inactive' END,updated_at=now()
-    FROM ranked r WHERE c.id=r.id AND c.status<>CASE WHEN r.place=1 THEN 'active' ELSE 'inactive' END`
-  await sql`UPDATE public.patient_service_contracts SET status='inactive',updated_at=now()
-    WHERE agency_id=${actor.agencyId}::uuid AND patient_id=${patientId}::uuid
-      AND contract_type<>'weekly_hours' AND status='active'
-      AND NOT(effective_date<=current_date AND (end_date IS NULL OR end_date>=current_date))`
-}
 async function rows(actor:Actor,patientId:string,weekly:boolean){
-  return sql<PatientServiceContractRow[]>`SELECT id,patient_id,contract_name,contract_type,service_type,billing_code_id,
+  const data=await sql<PatientServiceContractRow[]>`SELECT id,patient_id,contract_name,contract_type,service_type,billing_code_id,
     bill_rate,bill_unit_type,weekly_hours_limit,effective_date::text,end_date::text,status,note,created_at::text,
     updated_at::text,bill_mileage,mileage_bill_rate_per_mile FROM public.patient_service_contracts
     WHERE agency_id=${actor.agencyId}::uuid AND patient_id=${patientId}::uuid
-      AND (${weekly} = (contract_type = 'weekly_hours')) ORDER BY effective_date DESC,created_at DESC`
+      AND (${weekly} = (contract_type = 'weekly_hours')) ORDER BY effective_date DESC,created_at DESC,id DESC LIMIT 501`
+  if(data.length>500)throw new ContractError('Too many contracts for the scheduling editor. Use the paginated Service Contracts list to review them.')
+  return data
 }
 
 export async function readServiceContracts(patientId:string):Promise<Result<PatientServiceContractRow[]>>{
   if(!contractIdSchema.safeParse(patientId).success)return {data:null,error:{message:'Invalid patient.'}}
-  try{return await withClientContractManager(async actor=>{await patient(actor,patientId);await reconcile(actor,patientId);const data=await rows(actor,patientId,false)
+  try{return await withClientContractManager(async actor=>{await patient(actor,patientId,false);const data=await rows(actor,patientId,false)
     await audit(actor,patientId,'READ','read_service_contracts');return {data,error:null}})}catch(e){return fail(e)}
 }
 export async function readWeeklyHours(patientId:string):Promise<Result<PatientContractedHoursRow[]>>{
@@ -80,30 +65,30 @@ export async function createServiceContract(input:unknown):Promise<Result<Patien
     if(d.contract_type==='weekly_hours')await assertAgencyCapability(actor.agencyId,'care_operations')
     if(d.billing_code_id)throw new ContractError('Billing code assignment is not enabled yet.')
     await patient(actor,d.patient_id)
-    await sql`SELECT id FROM public.patient_service_contracts WHERE agency_id=${actor.agencyId}::uuid
-      AND patient_id=${d.patient_id}::uuid ORDER BY id FOR UPDATE`
+    // Only the separate overall weekly-hours timeline replaces an earlier cap.
+    // Billing contracts are independent and may overlap, including the same service/type.
+    let end=d.end_date??null
+    if(d.contract_type==='weekly_hours'){
     const [next]=await sql<{effective_date:string}[]>`SELECT effective_date::text FROM public.patient_service_contracts
       WHERE agency_id=${actor.agencyId}::uuid AND patient_id=${d.patient_id}::uuid AND contract_type=${d.contract_type}
       AND service_type=${d.service_type} AND effective_date>${d.effective_date}::date ORDER BY effective_date LIMIT 1`
-    const end=d.end_date&&next?.effective_date?(d.end_date<next.effective_date?d.end_date:next.effective_date):(d.end_date??next?.effective_date??null)
+    end=d.end_date&&next?.effective_date?(d.end_date<next.effective_date?d.end_date:next.effective_date):(d.end_date??next?.effective_date??null)
     await sql`UPDATE public.patient_service_contracts SET end_date=${d.effective_date}::date,updated_at=now()
       WHERE id=(SELECT id FROM public.patient_service_contracts WHERE agency_id=${actor.agencyId}::uuid
        AND patient_id=${d.patient_id}::uuid AND contract_type=${d.contract_type} AND service_type=${d.service_type}
        AND effective_date<${d.effective_date}::date AND (end_date IS NULL OR end_date>${d.effective_date}::date)
        ORDER BY effective_date DESC LIMIT 1)`
+    }
     const status=d.contract_type==='weekly_hours'?'active':d.effective_date>new Date().toISOString().slice(0,10)?'scheduled':'active'
-    if(status==='active'&&d.contract_type!=='weekly_hours')await sql`UPDATE public.patient_service_contracts SET status='inactive',updated_at=now()
-      WHERE agency_id=${actor.agencyId}::uuid AND patient_id=${d.patient_id}::uuid AND service_type=${d.service_type}
-       AND contract_type<>'weekly_hours' AND status='active'`
     const [created]=await sql<PatientServiceContractRow[]>`INSERT INTO public.patient_service_contracts
       (agency_id,patient_id,contract_name,contract_type,service_type,billing_code_id,bill_rate,bill_unit_type,
        weekly_hours_limit,effective_date,end_date,status,note,bill_mileage,mileage_bill_rate_per_mile)
       VALUES(${actor.agencyId}::uuid,${d.patient_id}::uuid,${d.contract_name??null},${d.contract_type},${d.service_type},
        ${d.billing_code_id??null}::uuid,${d.bill_rate??null},${d.bill_unit_type},${d.weekly_hours_limit??null},
        ${d.effective_date}::date,${end}::date,${status},${d.note??null},${d.bill_mileage??false},${d.mileage_bill_rate_per_mile??null}) RETURNING *`
-    if(!created)throw new Error('insert failed');if(d.contract_type!=='weekly_hours')await reconcile(actor,d.patient_id)
-    await audit(actor,created.id,'INSERT','create_service_contract');const [saved]=await rows(actor,d.patient_id,d.contract_type==='weekly_hours')
-    return {data:saved?.id===created.id?saved:created,error:null}
+    if(!created)throw new Error('insert failed')
+    await audit(actor,created.id,'INSERT','create_service_contract')
+    return {data:normalizeDatabaseRow(created,{dates:['effective_date','end_date'],timestamps:['created_at','updated_at']}),error:null}
   })}catch(e){return fail(e)}
 }
 
@@ -124,11 +109,10 @@ export async function updateContractDetails(id:string,input:unknown,expectedPati
     if(!target || (expectedPatientId!==undefined && expectedPatientId!==target.patient_id))throw new ContractError('Contract not found in your agency.')
     // Same lock order as creation/list mutations: patient, then its contract timeline.
     await patient(actor,target.patient_id)
-    const timeline=await sql<PatientServiceContractRow[]>`SELECT id,patient_id,contract_name,contract_type,service_type,billing_code_id,bill_rate,bill_unit_type,
+    const [old]=await sql<PatientServiceContractRow[]>`SELECT id,patient_id,contract_name,contract_type,service_type,billing_code_id,bill_rate,bill_unit_type,
       weekly_hours_limit,effective_date::text,end_date::text,status,note,created_at::text,updated_at::text,
       bill_mileage,mileage_bill_rate_per_mile FROM public.patient_service_contracts
-      WHERE agency_id=${actor.agencyId}::uuid AND patient_id=${target.patient_id}::uuid ORDER BY id FOR UPDATE`
-    const old=timeline.find(row=>row.id===id)
+      WHERE agency_id=${actor.agencyId}::uuid AND patient_id=${target.patient_id}::uuid AND id=${id}::uuid FOR UPDATE`
     if(!old)throw new ContractError('Contract not found in your agency.')
     if(old.contract_type==='weekly_hours')await assertAgencyCapability(actor.agencyId,'care_operations')
     const d={...old,...Object.fromEntries(Object.entries(p.data).filter(([,value])=>value!==undefined))} as PatientServiceContractRow
@@ -145,10 +129,8 @@ export async function updateContractDetails(id:string,input:unknown,expectedPati
       WHERE id=${id}::uuid AND agency_id=${actor.agencyId}::uuid RETURNING *`
     if(!saved)throw new ContractError('Contract not found in your agency.')
     // Other contracts' date boundaries and frozen visit financials are never rewritten.
-    if(d.contract_type!=='weekly_hours')await reconcile(actor,target.patient_id)
     await audit(actor,id,'UPDATE','update_service_contract')
-    const current=await rows(actor,target.patient_id,d.contract_type==='weekly_hours')
-    return {data:current.find(row=>row.id===id)??saved,error:null}
+    return {data:normalizeDatabaseRow(saved,{dates:['effective_date','end_date'],timestamps:['created_at','updated_at']}),error:null}
   })}catch(e){return fail(e)}
 }
 
@@ -159,10 +141,7 @@ export async function setContractStatus(id:string,status:'active'|'inactive'):Pr
     if(!c)throw new ContractError('Contract not found in your agency.');
     if(c.contract_type==='weekly_hours')await assertAgencyCapability(actor.agencyId,'care_operations')
     const next=status==='active'&&c.contract_type!=='weekly_hours'&&c.effective_date>new Date().toISOString().slice(0,10)?'scheduled':status
-    if(next==='active'&&c.contract_type!=='weekly_hours')await sql`UPDATE public.patient_service_contracts SET status='inactive',updated_at=now() WHERE agency_id=${actor.agencyId}::uuid
-      AND patient_id=${c.patient_id}::uuid AND service_type=${c.service_type} AND contract_type<>'weekly_hours' AND status='active' AND id<>${id}::uuid`
     await sql`UPDATE public.patient_service_contracts SET status=${next},updated_at=now() WHERE id=${id}::uuid AND agency_id=${actor.agencyId}::uuid`
-    if(c.contract_type!=='weekly_hours')await reconcile(actor,c.patient_id)
     await audit(actor,id,'UPDATE','set_service_contract_status');return {data:null,error:null}})}catch(e){return fail(e)}
 }
 
@@ -171,8 +150,14 @@ export async function deleteContract(id:string,weeklyOnly=false):Promise<Result<
   try{return await withClientContractManager(async actor=>{await lockContractPatient(actor,id);const [row]=await sql<{contract_type:string;patient_id:string}[]>`SELECT contract_type,patient_id FROM public.patient_service_contracts
     WHERE id=${id}::uuid AND agency_id=${actor.agencyId}::uuid FOR UPDATE`;if(!row||(weeklyOnly&&row.contract_type!=='weekly_hours'))throw new ContractError('Contract not found in your agency.')
     if(row.contract_type==='weekly_hours')await assertAgencyCapability(actor.agencyId,'care_operations')
+    if(row.contract_type!=='weekly_hours'){
+      const [linked]=await sql<{used:boolean}[]>`SELECT
+        EXISTS(SELECT 1 FROM public.scheduled_visits WHERE agency_id=${actor.agencyId}::uuid AND contract_id=${id}::uuid)
+        OR EXISTS(SELECT 1 FROM public.visit_series WHERE agency_id=${actor.agencyId}::uuid AND contract_id=${id}::uuid)
+        OR EXISTS(SELECT 1 FROM public.visit_financials WHERE agency_id=${actor.agencyId}::uuid AND contract_id=${id}::uuid) AS used`
+      if(linked?.used)throw new ContractError('This contract is linked to visits or billing. Keep it for history; set its status or end date instead.')
+    }
     await sql`DELETE FROM public.patient_service_contracts WHERE id=${id}::uuid AND agency_id=${actor.agencyId}::uuid`;
-    if(row.contract_type!=='weekly_hours')await reconcile(actor,row.patient_id)
     await audit(actor,id,'DELETE','delete_service_contract');return {data:null,error:null}})}catch(e){return fail(e)}
 }
 

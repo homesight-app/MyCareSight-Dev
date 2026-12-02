@@ -59,6 +59,7 @@ import type { CaregiverRequirement } from '@/lib/supabase/query/caregiver-requir
 import type { PatientSkillSelection } from '@/lib/skill-catalog'
 import type { PatientIncident } from '@/lib/supabase/query/patient-incidents'
 import type { PatientAdl, PatientAdlDaySchedule } from '@/lib/supabase/query/patient-adls'
+import { contractWeeklyUsage, contractsWithWeeklyCaps, defaultVisitContractId } from '@/lib/contract-weekly-usage'
 import type { ScheduleRow } from '@/lib/supabase/query/schedules'
 import type { CaregiverAvailabilitySlotRow } from '@/lib/supabase/query/caregiver-availability'
 import { visitStatusBadgeClass, visitStatusFromScheduleRow } from '@/lib/visit-status-styles'
@@ -2173,7 +2174,8 @@ export default function ClientDetailContent({ client, representatives = [], care
     }
     setVisitForm((p) => {
       if (list.some((c) => c.id === p.contractId)) return p
-      return { ...p, contractId: list[0]!.id }
+      const contractId=defaultVisitContractId(list,p.contractId)
+      return p.contractId===contractId?p:{...p,contractId}
     })
   }, [serviceContracts, visitContractAsOfDate])
 
@@ -2389,7 +2391,7 @@ export default function ClientDetailContent({ client, representatives = [], care
       endDate: today,
       startTime: '09:00',
       endTime: '10:00',
-      contractId: patientServiceContractsSelectableForBillingVisit(serviceContracts, today)[0]?.id ?? '',
+      contractId: defaultVisitContractId(patientServiceContractsSelectableForBillingVisit(serviceContracts, today)),
       description: '',
       type: 'Routine',
       caregiverId: '',
@@ -2423,7 +2425,7 @@ export default function ClientDetailContent({ client, representatives = [], care
       endDate: dateStr,
       startTime,
       endTime,
-      contractId: patientServiceContractsSelectableForBillingVisit(serviceContracts, dateStr)[0]?.id ?? '',
+      contractId: defaultVisitContractId(patientServiceContractsSelectableForBillingVisit(serviceContracts, dateStr)),
       description: '',
       type: 'Routine',
       caregiverId: '',
@@ -2993,30 +2995,7 @@ export default function ClientDetailContent({ client, representatives = [], care
     return best
   }, [latestAddedContractLimit, localContractedHours, scheduleWeekStartStr])
 
-  const scheduledHoursForWeek = useMemo(() => {
-    return weekSchedules.reduce((acc, s) => {
-      const [sh, sm] = (s.start_time ?? '0:0').split(':').slice(0, 2).map(Number)
-      const [eh, em] = (s.end_time ?? '0:0').split(':').slice(0, 2).map(Number)
-      return acc + (eh * 60 + em - sh * 60 - sm) / 60
-    }, 0)
-  }, [weekSchedules])
-
-  const scheduledHoursForWeekByServiceType = useMemo(
-    () =>
-      weekSchedules.reduce(
-        (acc, s) => {
-          const [sh, sm] = (s.start_time ?? '0:0').split(':').slice(0, 2).map(Number)
-          const [eh, em] = (s.end_time ?? '0:0').split(':').slice(0, 2).map(Number)
-          const dur = (eh * 60 + em - sh * 60 - sm) / 60
-          if (!Number.isFinite(dur) || dur <= 0) return acc
-          const key = s.service_type === 'skilled' ? 'skilled' : 'non_skilled'
-          acc[key] += dur
-          return acc
-        },
-        { non_skilled: 0, skilled: 0 } as Record<'non_skilled' | 'skilled', number>
-      ),
-    [weekSchedules]
-  )
+  const weeklyUsage = useMemo(() => contractWeeklyUsage(weekSchedules), [weekSchedules])
 
   /**
    * UI-level fallback status derivation for schedule grid:
@@ -3081,35 +3060,10 @@ export default function ClientDetailContent({ client, representatives = [], care
     [serviceContracts]
   )
 
-  /**
-   * Schedule tab: weekly hour limit row per service type for the **selected calendar week**.
-   * Includes historical rows: timeline is `effective_date` / `end_date` (RPC does not rely on `status`).
-   * Pick among rows with a limit whose window overlaps the week, latest effective_date
-   * (then created_at, id) so past weeks use the contract that was in force then.
-   */
-  const currentWeeklyLimitByServiceType = useMemo(() => {
-    const weekStart = scheduleWeekStartStr
-    const weekEnd = scheduleWeekEndStr
-    const overlapsWeek = (r: PatientServiceContractRow) =>
-      r.effective_date <= weekEnd && (r.end_date == null || r.end_date >= weekStart)
-    const pickFor = (serviceType: 'non_skilled' | 'skilled') => {
-      const rows = weeklyLimitRows.filter((r) => r.service_type === serviceType)
-      if (rows.length === 0) return null
-      const applicable = rows.filter((r) => overlapsWeek(r))
-      if (applicable.length === 0) return null
-      return [...applicable].sort((a, b) => {
-        const byEffective = b.effective_date.localeCompare(a.effective_date)
-        if (byEffective !== 0) return byEffective
-        const byCreated = (b.created_at ?? '').localeCompare(a.created_at ?? '')
-        if (byCreated !== 0) return byCreated
-        return b.id.localeCompare(a.id)
-      })[0]
-    }
-    return {
-      non_skilled: pickFor('non_skilled'),
-      skilled: pickFor('skilled'),
-    } as Record<'non_skilled' | 'skilled', PatientServiceContractRow | null>
-  }, [weeklyLimitRows, scheduleWeekStartStr, scheduleWeekEndStr])
+  const currentWeeklyContractCaps = useMemo(
+    () => contractsWithWeeklyCaps(serviceContracts, scheduleWeekStartStr, scheduleWeekEndStr),
+    [serviceContracts, scheduleWeekStartStr, scheduleWeekEndStr]
+  )
 
   const skilledTaskBadgePalette = [
     'bg-red-100 text-red-700',
@@ -4063,11 +4017,14 @@ export default function ClientDetailContent({ client, representatives = [], care
             <div className="w-full space-y-4">
               {/* Weekly Contracted Hours card by service type */}
               {(() => {
-                const rows = [
-                  { key: 'non_skilled' as const, label: 'Non-Skilled', tone: 'blue' as const },
-                  { key: 'skilled' as const, label: 'Skilled', tone: 'purple' as const },
-                ]
-                const hasAnyAppliedLimit = rows.some((r) => currentWeeklyLimitByServiceType[r.key])
+                const rows: {key:string;label:string;limit:Pick<PatientServiceContractRow,'weekly_hours_limit'|'effective_date'>;tone:string;scheduled:number}[] = currentWeeklyContractCaps.map(contract=>({
+                  key:contract.id,label:(contract.contract_name?.trim()||contract.contract_type)+' - '+(contract.service_type==='skilled'?'Skilled':'Non-Skilled'),
+                  limit:contract,tone:'blue',scheduled:weeklyUsage.byContract[contract.id]??0,
+                }))
+                if(currentLimitForWeek)rows.unshift({key:'overall',label:'Overall client cap',
+                  limit:{...currentLimitForWeek,weekly_hours_limit:currentLimitForWeek.total_hours},
+                  tone:'blue',scheduled:weeklyUsage.total})
+                const hasAnyAppliedLimit = rows.length>0
                 return (
               <div className="rounded-lg border border-blue-200 bg-blue-50/50 p-4">
                 <div className="flex flex-wrap items-start justify-between gap-2">
@@ -4095,9 +4052,9 @@ export default function ClientDetailContent({ client, representatives = [], care
                   <>
                     <div className="mt-4 space-y-4">
                       {rows.map((row) => {
-                        const limit = currentWeeklyLimitByServiceType[row.key]
+                        const limit = row.limit
                         const contracted = limit ? Number(limit.weekly_hours_limit ?? 0) : 0
-                        const scheduled = Number(scheduledHoursForWeekByServiceType[row.key] ?? 0)
+                        const scheduled = row.scheduled
                         const usedPct = contracted > 0 ? Math.min(100, (scheduled / contracted) * 100) : 0
                         const isOverLimit = limit ? scheduled > contracted : false
                         const isAtLimit = limit ? Math.abs(scheduled - contracted) < 0.0001 : false
@@ -4193,7 +4150,7 @@ export default function ClientDetailContent({ client, representatives = [], care
                         week.
                       </>
                     ) : (
-                      <>No weekly hours limit set for this client. Click &apos;Manage Limit&apos; to configure.</>
+                      <>No weekly hours limit set for this client. Use Manage Contracts to configure.</>
                     )}
                   </div>
                 )}
@@ -5815,7 +5772,7 @@ export default function ClientDetailContent({ client, representatives = [], care
                 <option value="">Select contract...</option>
                 {activeContracts.map((c) => (
                   <option key={c.id} value={c.id}>
-                    {(c.contract_name?.trim() || c.contract_type)} - {c.service_type === 'skilled' ? 'Skilled' : 'Non-Skilled'} - {c.bill_unit_type}
+                    {(c.contract_name?.trim() || c.contract_type)} - {c.service_type === 'skilled' ? 'Skilled' : 'Non-Skilled'} - {c.bill_unit_type} - {c.effective_date} to {c.end_date || 'open-ended'}{c.weekly_hours_limit != null ? ` - ${c.weekly_hours_limit} hours/week` : ''}
                   </option>
                 ))}
               </select>
@@ -6273,7 +6230,7 @@ export default function ClientDetailContent({ client, representatives = [], care
                 <option value="">Select contract...</option>
                 {activeContracts.map((c) => (
                   <option key={c.id} value={c.id}>
-                    {(c.contract_name?.trim() || c.contract_type)} - {c.service_type === 'skilled' ? 'Skilled' : 'Non-Skilled'} - {c.bill_unit_type}
+                    {(c.contract_name?.trim() || c.contract_type)} - {c.service_type === 'skilled' ? 'Skilled' : 'Non-Skilled'} - {c.bill_unit_type} - {c.effective_date} to {c.end_date || 'open-ended'}{c.weekly_hours_limit != null ? ` - ${c.weekly_hours_limit} hours/week` : ''}
                   </option>
                 ))}
               </select>

@@ -7,6 +7,7 @@ import { getSession } from '@/lib/auth'
 import * as scheduleQueries from '@/lib/supabase/query/schedules'
 import {
   managerInsertSchedule,
+  managerInsertRecurringSchedules,
   managerReplaceSchedules,
   managerUpdateRecurringSchedules,
   managerUpdateSchedule,
@@ -58,13 +59,13 @@ beforeEach(async()=>{failAudit=false;jest.clearAllMocks();await db.exec(`
   CREATE TABLE credential_catalog(id uuid PRIMARY KEY,name text,is_active boolean);
   CREATE TABLE caregiver_skill_assignments(caregiver_member_id uuid,agency_id uuid,credential_id uuid,verification_status text);
   CREATE TABLE patient_skill_requirement_items(patient_id uuid,agency_id uuid,credential_id uuid,requirement_level text);
-  CREATE TABLE patient_service_contracts(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid);
+  CREATE TABLE patient_service_contracts(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,effective_date date DEFAULT '2020-01-01',end_date date,status text DEFAULT 'active',service_type text DEFAULT 'non_skilled',contract_type text DEFAULT 'Private Pay');
   CREATE TABLE patient_addresses(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,zip_code text,
     is_primary boolean DEFAULT false,created_at timestamptz DEFAULT now());
   CREATE TABLE visit_series(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,status text);
   CREATE TABLE scheduled_visits(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,visit_series_id uuid,status text,
     caregiver_member_id uuid,visit_date date,scheduled_start_time time,scheduled_end_time time,scheduled_end_date date,
-    status_reason text,updated_at timestamptz,patient_address_id uuid,visit_timezone text);
+    status_reason text,updated_at timestamptz,patient_address_id uuid,visit_timezone text,contract_id uuid,service_type text);
   CREATE TABLE visit_time_entries(scheduled_visit_id uuid,agency_id uuid);
   CREATE TABLE visit_approvals(scheduled_visit_id uuid,agency_id uuid);
   CREATE TABLE visit_financials(scheduled_visit_id uuid,agency_id uuid);
@@ -89,6 +90,60 @@ beforeEach(async()=>{failAudit=false;jest.clearAllMocks();await db.exec(`
   jest.mocked(getSession).mockResolvedValue({user:{id:USER},profile:{role:'admin',agency_id:FOREIGN}} as Awaited<ReturnType<typeof getSession>>)
 })
 afterAll(async()=>{await db?.close()})
+
+test.each(['foreign','patient','service','date','inactive','weekly'])('contract eligibility rejects %s without inserting visits',async mode=>{
+  const contract=id(80)
+  await db.query(`INSERT INTO patient_service_contracts(id,agency_id,patient_id,effective_date,end_date,status,service_type,contract_type)
+    VALUES($1,$2,$3,'2026-09-01','2026-09-30',$4,$5,$6)`,[contract,mode==='foreign'?FOREIGN:AGENCY,mode==='patient'?FOREIGN_PATIENT:PATIENT,
+      mode==='inactive'?'inactive':'active',mode==='service'?'skilled':'non_skilled',mode==='weekly'?'weekly_hours':'Private Pay'])
+  const result=await managerInsertSchedule({patient_id:PATIENT,date:mode==='date'?'2026-10-01':'2026-09-22',contract_id:contract,service_type:'non_skilled'})
+  expect(result.error).toBeTruthy()
+  expect(scheduleQueries.insertSchedule).not.toHaveBeenCalled()
+})
+
+test('two same-service contracts can each be explicitly selected for separate visits',async()=>{
+  const contracts=[id(80),id(81)]
+  for(const contract of contracts)await db.query('INSERT INTO patient_service_contracts(id,agency_id,patient_id) VALUES($1,$2,$3)',[contract,AGENCY,PATIENT])
+  let count=0
+  jest.mocked(scheduleQueries.insertSchedule).mockImplementation(async input=>{
+    const visit=id(90+count++)
+    await sql`INSERT INTO scheduled_visits(id,agency_id,patient_id,status,visit_date,contract_id,service_type)
+      VALUES(${visit}::uuid,${AGENCY}::uuid,${PATIENT}::uuid,'scheduled',${input.date}::date,${input.contract_id??null}::uuid,${input.service_type??null})`
+    return {data:{id:visit} as never,error:null}
+  })
+  for(const contract of contracts)expect((await managerInsertSchedule({patient_id:PATIENT,date:'2026-09-22',contract_id:contract,service_type:'non_skilled'})).error).toBeNull()
+  expect((await db.query<{contract_id:string}>('SELECT contract_id FROM scheduled_visits WHERE contract_id IS NOT NULL ORDER BY id')).rows.map(row=>row.contract_id)).toEqual(contracts)
+})
+
+test('recurring creation checks every occurrence and requires a series end within a finite contract',async()=>{
+  const contract=id(80)
+  await db.query("INSERT INTO patient_service_contracts(id,agency_id,patient_id,end_date) VALUES($1,$2,$3,'2026-09-30')",[contract,AGENCY,PATIENT])
+  const input={patient_id:PATIENT,dates:['2026-09-22','2026-10-02'],repeat_start:'2026-09-22',repeat_end:'2026-09-30',contract_id:contract,service_type:'non_skilled' as const}
+  expect((await managerInsertRecurringSchedules(input)).error).toBeTruthy()
+  expect((await managerInsertRecurringSchedules({...input,dates:['2026-09-22'],repeat_end:null})).error?.message).toContain('series')
+  expect(scheduleQueries.insertRecurringSchedulesFromSeries).not.toHaveBeenCalled()
+  jest.mocked(scheduleQueries.insertRecurringSchedulesFromSeries).mockResolvedValue({data:[],error:null})
+  expect((await managerInsertRecurringSchedules({...input,dates:['2026-09-22']})).error).toBeNull()
+})
+
+test('changing a date with an inherited contract validates the resulting visit and rolls back on mismatch',async()=>{
+  const contract=id(80)
+  await db.query("INSERT INTO patient_service_contracts(id,agency_id,patient_id,end_date) VALUES($1,$2,$3,'2026-09-30')",[contract,AGENCY,PATIENT])
+  await db.query('UPDATE scheduled_visits SET contract_id=$1',[contract])
+  jest.mocked(scheduleQueries.updateSchedule).mockImplementation(async visit=>{
+    await sql`UPDATE scheduled_visits SET visit_date='2026-10-01' WHERE id=${visit}::uuid`
+    return {data:{id:visit} as never,error:null}
+  })
+  expect((await managerUpdateSchedule(VISIT,{date:'2026-10-01'})).error?.message).toContain('contract')
+  expect(String((await db.query<{visit_date:string}>('SELECT visit_date::text FROM scheduled_visits WHERE id=$1',[VISIT])).rows[0].visit_date)).toBe('2026-09-22')
+  expect((await db.query('SELECT * FROM audit_log')).rows).toEqual([])
+})
+
+test('a bulk contract reassignment cannot leave future refill on the previous series contract',async()=>{
+  const result=await managerUpdateRecurringSchedules({seed_schedule_id:VISIT,scope:'this_and_future',patch:{contract_id:id(80)}})
+  expect(result.error?.message).toContain('new recurring series')
+  expect(scheduleQueries.updateRecurringSchedulesByScope).not.toHaveBeenCalled()
+})
 
 test('current membership and patient ownership control create and audit',async()=>{
   jest.mocked(scheduleQueries.insertSchedule).mockImplementation(async input=>{

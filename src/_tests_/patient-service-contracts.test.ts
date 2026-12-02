@@ -90,6 +90,9 @@ beforeEach(async () => {
       bill_mileage boolean NOT NULL DEFAULT false,mileage_bill_rate_per_mile numeric);
     CREATE TABLE audit_log(id uuid DEFAULT gen_random_uuid(),agency_id uuid,table_name text,record_id uuid,
       action text,performed_by_user_id uuid,details jsonb);
+    CREATE TABLE scheduled_visits(id uuid,agency_id uuid,contract_id uuid);
+    CREATE TABLE visit_series(id uuid,agency_id uuid,contract_id uuid);
+    CREATE TABLE visit_financials(contract_id uuid,agency_id uuid,snapshot jsonb);
   `)
   await db.query("INSERT INTO user_profiles VALUES($1,'company_owner',$2,true)",[USER,AGENCY])
   await db.query("INSERT INTO user_agency_roles VALUES($1,$2,'company_owner','active')",[USER,AGENCY])
@@ -107,6 +110,58 @@ const contract = (patient_id=PATIENT) => ({
   patient_id,contract_name:'Current plan',contract_type:'billing',service_type:'non_skilled' as const,
   billing_code_id:null,bill_rate:42,bill_unit_type:'hour' as const,weekly_hours_limit:20,
   effective_date:'2026-01-01',end_date:null,note:null,bill_mileage:false,mileage_bill_rate_per_mile:null,
+})
+
+test.each(['non_skilled','skilled'] as const)('same-service %s contracts stay independently active through create, edit, activate and reads',async service_type=>{
+  const first=await createServiceContract({...contract(),service_type,end_date:'2030-12-31'})
+  const second=await createServiceContract({...contract(),service_type,contract_name:'Second independent plan',effective_date:'2026-02-01',weekly_hours_limit:29,bill_rate:80})
+  expect(first.error).toBeNull();expect(second.error).toBeNull()
+  const page=await readClientContractPage({patientId:PATIENT,asOf:'2026-03-01',phase:'current'})
+  expect(page.totalCount).toBe(2)
+  expect(page.rows.every(row=>row.phase==='current'&&row.status==='active')).toBe(true)
+  expect(page.rows.find(row=>row.id===first.data!.id)).toMatchObject({end_date:'2030-12-31'})
+  expect(page.rows.map(row=>Number(row.weekly_hours_limit)).sort()).toEqual([20,29])
+  const before=(await db.query('SELECT * FROM patient_service_contracts ORDER BY id')).rows
+  await readServiceContracts(PATIENT);await readClientContractPage({patientId:PATIENT,asOf:'2026-03-01'})
+  expect((await db.query('SELECT * FROM patient_service_contracts ORDER BY id')).rows).toEqual(before)
+  expect((await setContractStatus(first.data!.id,'inactive')).error).toBeNull()
+  expect((await setContractStatus(first.data!.id,'active')).error).toBeNull()
+  expect((await updateContractDetails(second.data!.id,{weekly_hours_limit:31})).error).toBeNull()
+  expect((await readServiceContracts(PATIENT)).data!.map(row=>row.status)).toEqual(['active','active'])
+  expect((await readServiceContracts(PATIENT)).data!.find(row=>row.id===first.data!.id)?.end_date).toBe('2030-12-31')
+})
+
+test('future/expired contracts do not rewrite peers or revive previously inactive rows',async()=>{
+  const first=await createServiceContract(contract())
+  await setContractStatus(first.data!.id,'inactive')
+  await createServiceContract({...contract(),effective_date:'2999-01-01'})
+  await createServiceContract({...contract(),effective_date:'2020-01-01',end_date:'2020-12-31'})
+  const rows=(await readServiceContracts(PATIENT)).data!
+  expect(rows.find(row=>row.id===first.data!.id)).toMatchObject({status:'inactive',end_date:null})
+  const page=await readClientContractPage({patientId:PATIENT,asOf:'2026-03-01'})
+  expect(page.rows.filter(row=>row.phase==='future')).toHaveLength(1)
+  expect(page.rows.filter(row=>row.phase==='ended')).toHaveLength(2)
+})
+
+test('creating another contract rolls back fully on audit failure without closing the first',async()=>{
+  const first=await createServiceContract(contract());failAudit=true
+  expect((await createServiceContract({...contract(),effective_date:'2026-02-01'})).error).toBeTruthy()
+  expect((await db.query('SELECT id,status,end_date FROM patient_service_contracts')).rows).toEqual([{id:first.data!.id,status:'active',end_date:null}])
+})
+
+test.each(['scheduled_visits','visit_series','visit_financials'])('linked %s preserves the contract identity on delete',async table=>{
+  const created=await createServiceContract(contract())
+  await db.query(`INSERT INTO ${table}(agency_id,contract_id) VALUES($1,$2)`,[AGENCY,created.data!.id])
+  expect((await deleteContract(created.data!.id)).error?.message).toContain('linked')
+  expect((await db.query('SELECT id FROM patient_service_contracts')).rows).toEqual([{id:created.data!.id}])
+})
+
+test('overall client cap stays separate from concurrent billing contract limits',async()=>{
+  await createWeeklyHours({patient_id:PATIENT,total_hours:40,effective_date:'2026-01-01'})
+  await createWeeklyHours({patient_id:PATIENT,total_hours:45,effective_date:'2026-02-01'})
+  await createServiceContract(contract());await createServiceContract({...contract(),weekly_hours_limit:30})
+  expect(Number((await readActiveWeeklyHours(PATIENT,'2026-03-01'))!.total_hours)).toBe(45)
+  expect((await readServiceContracts(PATIENT)).data).toHaveLength(2)
 })
 
 test('creates and reads an agency-scoped contract with identifier-only audits', async () => {
@@ -208,7 +263,7 @@ test('contract pagination, server search/filter/sort and summaries remain bounde
   const first=await readClientContractPage(query),second=await readClientContractPage({...query,page:1}),last=await readClientContractPage({...query,page:2})
   expect(first.rows).toHaveLength(25);expect(second.rows).toHaveLength(25);expect(last.rows).toHaveLength(10)
   expect(new Set([...first.rows,...second.rows,...last.rows].map(r=>r.id)).size).toBe(60)
-  expect(first.totalCount).toBe(60);expect(first.summary).toHaveLength(2)
+  expect(first.totalCount).toBe(60);expect(first.summary).toHaveLength(0)
   expect(JSON.stringify(first)).not.toContain('Synthetic private note')
   const filtered=await readClientContractPage({...query,search:'Synthetic 1',serviceType:'skilled'})
   expect(filtered.totalCount).toBe(5)
@@ -271,7 +326,6 @@ test('actions suppress provider errors and cannot report successful changes afte
 
 test('013 installs forced RLS, exact policies, scoped grants, and the timeline index', async () => {
   await db.exec(`
-    CREATE TABLE visit_financials(id uuid);
     ALTER TABLE visit_financials ENABLE ROW LEVEL SECURITY;
     CREATE POLICY visit_financials_manager_update ON visit_financials FOR UPDATE TO mycaresight_app USING (true) WITH CHECK (true);
     CREATE FUNCTION visit_financial_manager_can_read(uuid) RETURNS boolean LANGUAGE sql STABLE AS 'SELECT true';
@@ -300,8 +354,7 @@ test('contract list computes current status without row locks or modifying store
 
 test('full contract edits retain identity/code, validate date order and leave other date boundaries and financial snapshots alone',async()=>{
   const created=await createServiceContract(contract())
-  await db.exec("CREATE TABLE visit_financials(contract_id uuid,snapshot jsonb)")
-  await db.query("INSERT INTO visit_financials VALUES($1,'{\"syntheticRate\":42}')",[created.data!.id])
+  await db.query("INSERT INTO visit_financials(contract_id,snapshot) VALUES($1,'{\"syntheticRate\":42}')",[created.data!.id])
   const change={...contract(),id:created.data!.id,contract_type:'Insurance',service_type:'skilled',bill_unit_type:'visit',
     weekly_hours_limit:33,effective_date:'2020-02-01',end_date:'2030-01-01',status:'inactive',bill_rate:70,note:'Synthetic edit',bill_mileage:true,mileage_bill_rate_per_mile:1.5}
   const result=await saveClientContractAction(change)

@@ -60,9 +60,7 @@ export default function ClientServiceContracts({patientId,onChanged,onInteractio
   }
   return <section className="space-y-4" aria-label="Service Contracts">
     <div><h2 className="text-lg font-semibold">Service Contracts</h2><p className="text-sm text-gray-500">Manage billing contracts, weekly hours and contract history.</p></div>
-    {!loading&&!error&&<div className="rounded-lg border border-gray-200 p-4"><h3 className="font-medium">Latest contracted weekly hours</h3><div className="mt-2 flex flex-wrap gap-6">
-      {(['non_skilled','skilled'] as const).map(service=>{const row=data.summary.find(r=>r.service_type===service);return <p key={service}>{service==='skilled'?'Skilled':'Non-Skilled'}: {row?`${row.weekly_hours_limit} hours · ${row.effective_date} · ${row.phase}`:'Not set'}</p>})}
-    </div></div>}
+    <p className="text-sm text-gray-500">Contracts may overlap. Weekly hours apply separately to each contract; any overall client cap still applies.</p>
     <DataTable label="Client service contracts" entityLabel="contracts" rows={data.rows} columns={columns} getRowKey={r=>r.id} getRowLabel={name}
       pagination={{page:query.page,pageSize:25,totalCount:data.totalCount,onPageChange:page=>setQuery(p=>p.page===page?p:{...p,page})}}
       search={{value:search,onChange:setSearch,label:'Search contracts',placeholder:'Search contracts…'}}

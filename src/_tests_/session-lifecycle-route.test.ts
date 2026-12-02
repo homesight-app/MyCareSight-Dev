@@ -11,7 +11,7 @@ const previousOrigin = process.env.AUTH_URL
 const previousNodeEnv = process.env.NODE_ENV
 const previousLegacyOrigin = process.env.NEXTAUTH_URL
 const deadline = { sessionToken: 'synthetic-cookie', userId: 'synthetic-user', email: 'synthetic@example.test', role: 'admin' as const,
-  agencyId: null, fullName: null, serverNow: new Date('2026-01-01T00:00:00Z'), expiresAt: new Date('2026-01-01T00:20:00Z'), absoluteExpiresAt: new Date('2026-01-01T08:00:00Z') }
+  agencyId: null, fullName: null, serverNow: new Date('2026-01-01T00:00:00Z'), expiresAt: new Date('2026-01-01T00:45:00Z'), absoluteExpiresAt: new Date('2026-01-01T08:00:00Z') }
 function request(method: string, origin: string | null = 'https://app.example.test') {
   return new NextRequest('https://app.example.test/api/session/status', { method,
     headers: { ...(origin ? { origin } : {}), cookie: '__Secure-authjs.session-token=synthetic-cookie', authorization: 'Bearer ignored' } })

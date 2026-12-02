@@ -21,6 +21,7 @@ test.beforeAll(async () => {
   fs.writeFileSync(adapter, `window.profileReview={saves:[],statusSaves:[],fail:false,lastEnd:null};
     export async function saveClientPersonalInfoAction(id,input){window.profileReview.saves.push(input);return window.profileReview.fail?{success:false,error:'Synthetic unavailable'}:{success:true}}
     export async function changeClientStatusAction(input){window.profileReview.statusSaves.push(input);if(window.profileReview.fail)return {success:false,error:'Synthetic unavailable'};
+      if(input.status==='active'&&['on_hold','inactive'].includes(input.expectedStatus))window.profileReview.lastEnd=null;
       if(input.endDate)window.profileReview.lastEnd=input.endDate;return {success:true,status:input.status,serviceEndDate:window.profileReview.lastEnd}}
     export async function branchOptionsAction(){throw Error('Branches must remain unloaded')}
     export const toast={error:()=>{},success:()=>{}};`)
@@ -128,4 +129,9 @@ test('milestone dates use the existing profile and status editors, with a requir
   await expect(page.getByText('January 1, 2999', { exact: true })).toBeVisible()
   await expect(page.getByText('Scheduled:', { exact: true })).toHaveCount(0)
   expect(await page.evaluate(() => (window as any).profileReview.statusSaves.length)).toBe(2)
+  await page.getByLabel('Client Status', { exact: true }).selectOption('active')
+  await page.getByRole('button', { name: 'Save Status', exact: true }).click()
+  await expect(page.getByLabel('Client Status', { exact: true })).toHaveValue('active')
+  await expect(page.getByText('Service End Date:', { exact: true }).locator('..').getByText('N/A', { exact: true })).toBeVisible()
+  await expect(page.getByText('October 1, 2026', { exact: true })).toBeVisible()
 })

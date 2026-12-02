@@ -8,7 +8,7 @@ Client status changes are manual. All four statuses remain selectable. Saving ap
 - Initial Assessment Date is optional and entered in the existing Overview editor.
 - Service Start Date is optional/manual, with the first actual recorded visit as the fallback when blank.
 - Choosing On Hold or Inactive prompts for a Service End Date and required reason. Future dates are accepted, with an explicit message that the selected status takes effect now. There is no Effective Time Zone field because no timed action is scheduled.
-- Latest End Date is saved with the status, permanent reason note and metadata audits in the existing transaction. Previous stops remain in Notes; reactivation preserves the latest stop and first start. Stale date/status edits are rejected; identical retries are no-ops.
+- Latest End Date is saved with the status, permanent reason note and metadata audits in the existing transaction. Previous stops remain in Notes; returning from On Hold/Inactive to Active clears the current End Date and preserves the first start/assessment dates. Stale date/status edits are rejected; identical retries are no-ops.
 - Dates alone do not change status. The user must explicitly save a status change when appropriate. No visits, EVV, schedules or billing history are cancelled or rewritten.
 
 ## Deployment

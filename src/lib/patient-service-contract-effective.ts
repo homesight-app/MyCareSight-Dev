@@ -45,18 +45,16 @@ export function patientServiceContractPickCurrentForTimeline(
 
 export type PatientServiceContractUiPhase = 'current' | 'future' | 'ended'
 
-/** Badge for a row vs full list: which phase the row is in for calendar day `asOf`. */
+/** Each billing contract has its own date window; overlapping peers stay current. */
 export function patientServiceContractUiPhase(
   row: PatientServiceContractRow,
-  allRows: PatientServiceContractRow[],
+  _allRows: PatientServiceContractRow[],
   asOf: string
 ): PatientServiceContractUiPhase {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(asOf)) return 'ended'
+  if (row.status === 'inactive') return 'ended'
   if (row.effective_date > asOf) return 'future'
-  const peers = allRows.filter((r) => r.contract_type === row.contract_type && r.service_type === row.service_type)
-  const winner = patientServiceContractPickCurrentForTimeline(peers, asOf)
-  if (winner && winner.id === row.id) return 'current'
-  return 'ended'
+  return patientServiceContractOverlapsDate(row, asOf) ? 'current' : 'ended'
 }
 
 /** Billing contracts the user may attach to a visit on `asOf` (visit / repeat start date). */

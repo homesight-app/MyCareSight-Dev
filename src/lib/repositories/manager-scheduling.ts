@@ -30,7 +30,7 @@ async function requirePatient(actor:{agencyId:string},patientId:string){
   if(!row)throw new SchedulingError('Patient not found in your agency.')
 }
 async function requireVisit(actor:{agencyId:string},visitId:string){
-  const [row]=await sql<{id:string;patient_id:string;visit_series_id:string|null;caregiver_member_id:string|null;status:string;visit_date:string;patient_address_id:string|null}[]>`SELECT id,patient_id,visit_series_id,caregiver_member_id,status,visit_date,patient_address_id
+  const [row]=await sql<{id:string;patient_id:string;visit_series_id:string|null;caregiver_member_id:string|null;status:string;visit_date:string;patient_address_id:string|null;contract_id:string|null}[]>`SELECT id,patient_id,visit_series_id,caregiver_member_id,status,visit_date,patient_address_id,contract_id
     FROM public.scheduled_visits WHERE id=${visitId}::uuid AND agency_id=${actor.agencyId}::uuid FOR UPDATE`
   if(!row)throw new SchedulingError('Visit not found in your agency.')
   return row
@@ -67,17 +67,46 @@ async function assertNoVisitEvidence(actor:{agencyId:string},visitIds:string[]){
   if(linked?.has_links)throw new SchedulingError('Visits with time, billing, correction, or note evidence cannot be deleted.')
 }
 async function validateLinks(actor:{agencyId:string},patientId:string,input:{
-  caregiver_id?:string|null;contract_id?:string|null;patient_address_id?:string|null
+  caregiver_id?:string|null;contract_id?:string|null;patient_address_id?:string|null;
+  date?:string;dates?:string[];service_type?:string|null;repeat_end?:string|null;repeat_start?:string|null;is_recurring?:boolean
 }){
   if(input.caregiver_id){const [row]=await sql`SELECT id FROM public.caregiver_members
     WHERE id=${input.caregiver_id}::uuid AND agency_id=${actor.agencyId}::uuid AND status='active' FOR UPDATE`
     if(!row)throw new SchedulingError('An active caregiver was not found in your agency.')}
-  if(input.contract_id){const [row]=await sql`SELECT id FROM public.patient_service_contracts
-    WHERE id=${input.contract_id}::uuid AND agency_id=${actor.agencyId}::uuid AND patient_id=${patientId}::uuid LIMIT 1`
-    if(!row)throw new SchedulingError('Service contract does not belong to this patient.')}
+  if(input.contract_id){const [row]=await sql<{effective_date:string;end_date:string|null;status:string;service_type:string;contract_type:string}[]>`SELECT effective_date::text,end_date::text,status,service_type,contract_type FROM public.patient_service_contracts
+    WHERE id=${input.contract_id}::uuid AND agency_id=${actor.agencyId}::uuid AND patient_id=${patientId}::uuid FOR SHARE`
+    if(!row)throw new SchedulingError('Service contract does not belong to this patient.')
+    const dates=input.dates??(input.date?[input.date]:[])
+    if(row.contract_type==='weekly_hours'||row.status==='inactive'||(input.service_type&&row.service_type!==input.service_type)
+      ||dates.some(date=>date<row.effective_date||(row.end_date!==null&&date>row.end_date))){
+      throw new SchedulingError('Select an enabled billing contract matching the service and every visit date.')
+    }
+    if((input.dates||input.is_recurring)&&row.end_date&&(!input.repeat_end||input.repeat_end>row.end_date)){
+      throw new SchedulingError('End this recurring series by the selected contract end date, or select a contract covering the full series.')
+    }
+  }
   if(input.patient_address_id){const [row]=await sql`SELECT id FROM public.patient_addresses
     WHERE id=${input.patient_address_id}::uuid AND agency_id=${actor.agencyId}::uuid AND patient_id=${patientId}::uuid LIMIT 1`
     if(!row)throw new SchedulingError('Address does not belong to this patient.')}
+}
+
+/** One scoped batch check after an update, including inherited contract/date values. */
+async function assertVisitContractIntegrity(actor:{agencyId:string},ids:string[]){
+  if(ids.length===0)return
+  // Match schedules.ts/toLocalVisitParts, including local development outside UTC.
+  const timeZone=Intl.DateTimeFormat().resolvedOptions().timeZone
+  const [invalid]=await sql`SELECT visit.id FROM public.scheduled_visits visit
+    LEFT JOIN public.patient_service_contracts contract ON contract.id=visit.contract_id
+      AND contract.agency_id=visit.agency_id AND contract.patient_id=visit.patient_id
+    WHERE visit.agency_id=${actor.agencyId}::uuid AND visit.id=ANY(${ids}::uuid[])
+      AND visit.contract_id IS NOT NULL AND visit.status NOT IN ('completed','cancelled','missed','voided')
+      AND (contract.id IS NULL OR contract.contract_type='weekly_hours' OR contract.status='inactive'
+        OR contract.service_type<>coalesce(visit.service_type,'non_skilled')
+        OR NOT (((visit.visit_date+coalesce(visit.scheduled_start_time,'00:00'::time))
+          AT TIME ZONE 'UTC' AT TIME ZONE ${timeZone})::date
+          BETWEEN contract.effective_date AND coalesce(contract.end_date,'infinity'::date)))
+    LIMIT 1`
+  if(invalid)throw new SchedulingError('The selected contract does not cover the service and dates of all affected visits. No changes were saved.')
 }
 
 async function lockCaregivers(actor:{agencyId:string},caregiverIds:string[]){
@@ -172,14 +201,14 @@ export async function managerInsertSchedule(input:Parameters<typeof schedules.in
   const parsed=scheduleCreateSchema.safeParse(input);if(!parsed.success)return {data:null,error:new Error(parsed.error.issues[0]?.message??'Invalid schedule.')}
   try{return await withCareOperationsManager(async actor=>{await requirePatient(actor,parsed.data.patient_id);await validateLinks(actor,parsed.data.patient_id,parsed.data)
     const timezone=await resolveScheduleTimezone(actor,parsed.data.patient_id,parsed.data.patient_address_id)
-    const result=ensure(await schedules.insertSchedule(parsed.data));if(result.data?.id){await applyScheduleTimezone(actor,[result.data.id],timezone);await assertAssignmentIntegrity(actor,[result.data.id])}await audit(actor,result.data?.id??null,'INSERT','create_schedule');return result})
+    const result=ensure(await schedules.insertSchedule(parsed.data));if(result.data?.id){await applyScheduleTimezone(actor,[result.data.id],timezone);await assertVisitContractIntegrity(actor,[result.data.id]);await assertAssignmentIntegrity(actor,[result.data.id])}await audit(actor,result.data?.id??null,'INSERT','create_schedule');return result})
   }catch(error){return {data:null,error:asError(error)}}
 }
 export async function managerInsertRecurringSchedules(input:Parameters<typeof schedules.insertRecurringSchedulesFromSeries>[0]){
   const parsed=recurringScheduleCreateSchema.safeParse(input);if(!parsed.success)return {data:null,error:new Error(parsed.error.issues[0]?.message??'Invalid recurring schedule.')}
   try{return await withCareOperationsManager(async actor=>{await requirePatient(actor,parsed.data.patient_id);await validateLinks(actor,parsed.data.patient_id,parsed.data)
     const timezone=await resolveScheduleTimezone(actor,parsed.data.patient_id,parsed.data.patient_address_id)
-    const result=ensure(await schedules.insertRecurringSchedulesFromSeries(parsed.data));const ids=(result.data??[]).map(row=>row.id);await applyScheduleTimezone(actor,ids,timezone);await assertAssignmentIntegrity(actor,ids);await audit(actor,null,'INSERT','create_recurring_schedules',result.data?.length??0);return result})
+    const result=ensure(await schedules.insertRecurringSchedulesFromSeries(parsed.data));const ids=(result.data??[]).map(row=>row.id);await applyScheduleTimezone(actor,ids,timezone);await assertVisitContractIntegrity(actor,ids);await assertAssignmentIntegrity(actor,ids);await audit(actor,null,'INSERT','create_recurring_schedules',result.data?.length??0);return result})
   }catch(error){return {data:null,error:asError(error)}}
 }
 
@@ -213,6 +242,7 @@ export async function managerReplaceSchedules(input:ScheduleReplacementInput){
         if(result.data?.id){createdIds.push(result.data.id);await applyScheduleTimezone(actor,[result.data.id],await resolveScheduleTimezone(actor,patientId,visit.patient_address_id))}
       }
     }
+    await assertVisitContractIntegrity(actor,createdIds)
     await assertPatientScheduleIntegrity(actor,patientId,createdIds)
     await assertAssignmentIntegrity(actor,createdIds)
     await audit(actor,null,'REPLACE','replace_client_schedules',createdIds.length)
@@ -232,7 +262,7 @@ export async function managerUpdateSchedule(id:string,input:Parameters<typeof sc
       throw new SchedulingError('Completed visit time, caregiver, and billing links require an audited correction.')
     }
     await validateLinks(actor,visit.patient_id,{...parsed.data,caregiver_id:parsed.data.caregiver_id===undefined?visit.caregiver_member_id:parsed.data.caregiver_id})
-    const result=ensure(await schedules.updateSchedule(id,parsed.data));await assertAssignmentIntegrity(actor,[id]);await audit(actor,id,'UPDATE','update_schedule');return result})
+    const result=ensure(await schedules.updateSchedule(id,parsed.data));await assertVisitContractIntegrity(actor,[id]);await assertAssignmentIntegrity(actor,[id]);await audit(actor,id,'UPDATE','update_schedule');return result})
   }catch(error){return {data:null,error:asError(error)}}
 }
 export async function managerUpdateRecurringSchedules(input:Parameters<typeof schedules.updateRecurringSchedulesByScope>[0]){
@@ -241,6 +271,9 @@ export async function managerUpdateRecurringSchedules(input:Parameters<typeof sc
     return {updated_ids:[],error:{message:'Correct completed or missed visits individually in Visit Management.'}}
   }
   try{return await withCareOperationsManager(async actor=>{const seed=await requireVisit(actor,parsed.data.seed_schedule_id)
+    if(seed.visit_series_id&&parsed.data.scope!=='this_visit'&&parsed.data.patch.contract_id!==undefined&&parsed.data.patch.contract_id!==seed.contract_id){
+      throw new SchedulingError('Change the contract for this visit only, or create a new recurring series for the new contract. Existing series retain their selected contract.')
+    }
     if(seed.visit_series_id){await sql`SELECT id FROM public.scheduled_visits WHERE agency_id=${actor.agencyId}::uuid
       AND visit_series_id=${seed.visit_series_id}::uuid ORDER BY id FOR UPDATE`
       if(parsed.data.patch.caregiver_id===undefined){const caregivers=await sql<{caregiver_member_id:string}[]>`SELECT DISTINCT caregiver_member_id
@@ -248,7 +281,7 @@ export async function managerUpdateRecurringSchedules(input:Parameters<typeof sc
           AND caregiver_member_id IS NOT NULL`;await lockCaregivers(actor,caregivers.map(row=>row.caregiver_member_id))}}
     if(parsed.data.patch.caregiver_id)await lockCaregivers(actor,[parsed.data.patch.caregiver_id])
     const result=await schedules.updateRecurringSchedulesByScope(parsed.data);if(result.error)throw new SchedulingError(result.error.message)
-    await assertAssignmentIntegrity(actor,result.updated_ids);await audit(actor,parsed.data.seed_schedule_id,'UPDATE','update_recurring_schedules',result.updated_ids.length);return result})
+    await assertVisitContractIntegrity(actor,result.updated_ids);await assertAssignmentIntegrity(actor,result.updated_ids);await audit(actor,parsed.data.seed_schedule_id,'UPDATE','update_recurring_schedules',result.updated_ids.length);return result})
   }catch(error){return {updated_ids:[],error:{message:error instanceof SchedulingError?error.message:'Unable to update recurring visits. No changes were saved.'}}}
 }
 export async function managerDeleteSchedule(id:string){

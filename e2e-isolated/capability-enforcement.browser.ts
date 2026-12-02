@@ -1,17 +1,20 @@
 import { test, expect } from '@playwright/test'
 import fs from 'node:fs'
 import path from 'node:path'
+import { execFileSync } from 'node:child_process'
 import webpack from 'webpack'
 import postcss from 'postcss'
 import tailwindcss from 'tailwindcss'
 
+const contractBaseline = process.env.CONTRACT_REVIEW_BASELINE === '1'
 let directory: string, bundle: string, css: string
 test.beforeAll(async () => {
   const cache = path.resolve('node_modules/.cache')
   fs.mkdirSync(cache, { recursive: true })
   directory = fs.mkdtempSync(path.join(cache, 'capability-enforcement-'))
   const loader = path.join(directory, 'loader.cjs')
-  fs.writeFileSync(loader, `const ts=require(${JSON.stringify(require.resolve('typescript'))});module.exports=function(source){return ts.transpileModule(source,{fileName:this.resourcePath,compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2020}}).outputText}`)
+  const prior = contractBaseline ? { [path.resolve('src/components/ClientServiceContracts.tsx')]: execFileSync('git',['show','HEAD:src/components/ClientServiceContracts.tsx'],{encoding:'utf8'}) } : {}
+  fs.writeFileSync(loader, `const ts=require(${JSON.stringify(require.resolve('typescript'))});const prior=${JSON.stringify(prior)};module.exports=function(source){return ts.transpileModule(prior[this.resourcePath]??source,{fileName:this.resourcePath,compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2020}}).outputText}`)
   const adapters = path.join(directory, 'adapters.js')
   fs.writeFileSync(adapters, `window.capabilityReview={writes:[],navigations:[],locked:0};export const toast={error(){},success(){}};export function useRouter(){return {refresh(){},push(url){window.capabilityReview.navigations.push(url)}}};export function usePathname(){return '/pages/agency/leads'};export const signOut='https://app.example.test/synthetic-logout';export async function createPlan(input){window.capabilityReview.writes.push(input);return {success:true}};export const updatePlan=createPlan;export async function deletePlan(){return {success:true}}`)
   const entry = path.join(directory, 'entry.js')
@@ -20,11 +23,12 @@ test.beforeAll(async () => {
     const id=n=>'95000000-0000-4000-8000-'+String(n).padStart(12,'0');
     window.contractReview={queries:[],details:0,codes:0,saves:[],changes:[],fail:false,navigationQueries:[]};
     let rows=Array.from({length:60},(_,n)=>({id:id(n+1),patient_id:id(100),contract_name:'Synthetic Contract '+String(n+1).padStart(2,'0'),contract_type:'Private Pay',service_type:n%2?'skilled':'non_skilled',billing_code_id:id(101),bill_rate:42,bill_unit_type:'hour',weekly_hours_limit:20,effective_date:'2026-01-01',end_date:null,status:'active',created_at:'2026-01-01',phase:n<2?'current':'ended'}));
-    export async function listClientContractsAction(input){window.contractReview.queries.push(input);if(window.contractReview.fail)return {success:false,error:'Synthetic unavailable'};let found=rows.filter(r=>r.contract_name.toLowerCase().includes(input.search.toLowerCase())&&(input.serviceType==='all'||r.service_type===input.serviceType)&&(input.phase==='all'||r.phase===input.phase));if(input.sort==='name')found=found.sort((a,b)=>a.contract_name.localeCompare(b.contract_name)*(input.dir==='asc'?1:-1));return {success:true,data:{rows:found.slice(input.page*25,input.page*25+25),totalCount:found.length,summary:rows.slice(0,2)}}}
+    let nextId=200;window.resetContractReviewRows=()=>{rows=[]};
+    export async function listClientContractsAction(input){window.contractReview.queries.push(input);if(window.contractReview.fail)return {success:false,error:'Synthetic unavailable'};let found=rows.filter(r=>r.contract_name.toLowerCase().includes(input.search.toLowerCase())&&(input.serviceType==='all'||r.service_type===input.serviceType)&&(input.phase==='all'||r.phase===input.phase));if(input.sort==='name')found=found.sort((a,b)=>a.contract_name.localeCompare(b.contract_name)*(input.dir==='asc'?1:-1));return {success:true,data:{rows:found.slice(input.page*25,input.page*25+25),totalCount:found.length,summary:[]}}}
     export async function readContractEditorAction(patientId,contractId){window.contractReview.details++;return {success:true,data:{...rows.find(r=>r.id===contractId),note:'Synthetic draft note'}}}
     export async function contractBillingOptionsAction(){window.contractReview.codes++;return {success:true,data:[{id:id(101),code:'S5125',name:'Synthetic code',unit_type:'hour'}]}}
-    export async function saveClientContractAction(input){window.contractReview.saves.push(input);return {success:true,data:{...input,id:input.id||id(102),status:'active',created_at:'2026-01-01'}}}
-    export async function changeClientContractAction(contractId,operation){window.contractReview.changes.push({contractId,operation});rows=operation==='delete'?rows.filter(r=>r.id!==contractId):rows.map(r=>r.id===contractId?{...r,status:operation}:r);return {success:true}}
+    export async function saveClientContractAction(input){window.contractReview.saves.push(input);const saved={...input,id:input.id||id(nextId++),status:input.status||'active',created_at:'2026-01-01',phase:input.status==='inactive'?'ended':'current'};rows=input.id?rows.map(r=>r.id===input.id?saved:r):[...rows,saved];return {success:true,data:saved}}
+    export async function changeClientContractAction(contractId,operation){window.contractReview.changes.push({contractId,operation});rows=operation==='delete'?rows.filter(r=>r.id!==contractId):rows.map(r=>r.id===contractId?{...r,status:operation,phase:operation==='active'?'current':'ended'}:r);return {success:true}}
     export async function readClientNavigationAction(input){window.contractReview.navigationQueries.push(input);const found=rows.filter(r=>r.contract_name.toLowerCase().includes(input.search.toLowerCase())).map(r=>({id:r.id,first_name:'Synthetic',last_name:r.contract_name}));return {success:true,data:{previousId:id(2),nextId:id(3),rows:input.includeList?found.slice(input.page*50,input.page*50+50):[],totalCount:input.includeList?found.length:0}}}
   `)
   fs.writeFileSync(entry, `import React from 'react';import {createRoot} from 'react-dom/client';
@@ -139,7 +143,7 @@ test('contracts use the standard toolbar and server pagination without loading e
   await expect(page.getByRole('button',{name:'Open Synthetic Contract 01',exact:true})).toBeVisible()
   expect(await page.evaluate(()=>(window as any).contractReview.details)).toBe(0)
   expect(await page.evaluate(()=>(window as any).contractReview.codes)).toBe(0)
-  await page.screenshot({path:'node_modules/.cache/service-contracts-desktop.png'})
+  await page.screenshot({path:'node_modules/.cache/service-contracts-desktop'+(contractBaseline?'-before':'-after')+'.png'})
   await page.getByRole('button',{name:/Next/}).click()
   await expect(page.getByRole('button',{name:'Open Synthetic Contract 26',exact:true})).toBeVisible()
   await expect(page.getByRole('button',{name:'Open Synthetic Contract 01',exact:true})).toHaveCount(0)
@@ -206,6 +210,38 @@ test('status and delete retain explicit actions and confirmed deletion',async({p
   await page.getByRole('menuitem',{name:'Delete Contract',exact:true}).click()
   await expect(page.getByRole('button',{name:'Open Synthetic Contract 01',exact:true})).toHaveCount(0)
   expect(await page.evaluate(()=>(window as any).contractReview.changes.at(-1).operation)).toBe('delete')
+})
+
+for(const service of ['non_skilled','skilled'])test(`concurrent ${service} contracts keep independent visible caps and editable service types`,async({page})=>{
+  await page.evaluate(()=>{(window as any).resetContractReviewRows();(window as any).mountCapabilityReview('contracts')})
+  await expect(page.getByText('No contracts match these filters.')).toBeVisible()
+  for(const [index,hours] of [22,29].entries()){
+    await page.getByRole('button',{name:'Add Contract',exact:true}).focus()
+    await page.keyboard.press('Enter')
+    await page.getByLabel('Contract name',{exact:true}).fill(`Synthetic concurrent ${index+1}`)
+    await page.getByLabel(/^Service type\s*\*$/).selectOption(service)
+    await page.getByLabel('Billing rate ($)',{exact:true}).fill(String(40+index*20))
+    await page.getByLabel('Weekly hours limit',{exact:true}).fill(String(hours))
+    await page.getByLabel(/^Effective date/).fill(index?'2026-02-01':'2026-01-01')
+    await page.getByRole('button',{name:'Save Contract',exact:true}).click()
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await expect(page.getByRole('button',{name:`Open Synthetic concurrent ${index+1}`,exact:true})).toBeVisible()
+  }
+  for(const [index,hours] of [22,29].entries()){
+    const row=page.getByRole('row').filter({hasText:`Synthetic concurrent ${index+1}`})
+    await expect(row.getByText('active',{exact:true})).toBeVisible()
+    await expect(row.getByText('current',{exact:true})).toBeVisible()
+    await expect(row.getByText(service==='skilled'?'Skilled':'Non-Skilled',{exact:true})).toBeVisible()
+    await expect(row.getByText(String(hours),{exact:true})).toBeVisible()
+  }
+  await expect(page.getByRole('heading',{name:'Latest contracted weekly hours'})).toHaveCount(0)
+  await page.getByRole('button',{name:'Open Synthetic concurrent 1',exact:true}).focus()
+  await page.keyboard.press('Enter')
+  await expect(page.getByLabel(/^Service type\s*\*$/)).toHaveValue(service)
+  await expect(page.getByLabel('End date',{exact:true})).toHaveValue('')
+  await expect(page.getByLabel('Weekly hours limit',{exact:true})).toHaveValue('22')
+  await page.getByRole('button',{name:'Cancel',exact:true}).click()
+  await page.screenshot({path:`node_modules/.cache/concurrent-contracts-${service}.png`,fullPage:true})
 })
 
 test('failed contract reads show a local retry without stale rows',async({page})=>{

@@ -27,7 +27,8 @@ export async function changeClientStatus(input: unknown): Promise<ClientStatusSa
     if (!patient) throw new BranchError('Client not found or not authorized.')
     const oldEnd = patient.service_end_date ? databaseDate(patient.service_end_date) : null
     const closing = clientStatusNeedsReason(data.status)
-    const endDate = closing ? data.endDate! : oldEnd
+    const reactivating = data.status === 'active' && clientStatusNeedsReason(patient.status)
+    const endDate = closing ? data.endDate! : reactivating ? null : oldEnd
     const startDate = patient.service_start_date || patient.first_visit_date
     if (closing && startDate && endDate! < databaseDate(startDate))
       throw new BranchError('Service end date cannot be before the first service date.')

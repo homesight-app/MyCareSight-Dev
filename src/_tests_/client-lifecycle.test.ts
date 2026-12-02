@@ -132,7 +132,7 @@ test('each service stop updates the latest End Date and retains earlier dates in
   await changeClientStatus(request('on_hold'))
   await changeClientStatus(request('active', 'on_hold'))
   expect((await db.query('SELECT service_start_date::text,service_end_date::text FROM patients WHERE id=$1', [PATIENT])).rows[0])
-    .toEqual({ service_start_date: '2026-10-01', service_end_date: '2026-11-20' })
+    .toEqual({ service_start_date: '2026-10-01', service_end_date: null })
   await changeClientStatus({ ...request('on_hold', 'active'), endDate: '2026-11-25' })
   await changeClientStatus({ ...request('inactive', 'on_hold'), endDate: '2026-11-27' })
   expect((await db.query('SELECT service_start_date::text,service_end_date::text,initial_assessment_date::text FROM patients WHERE id=$1', [PATIENT])).rows[0])
@@ -142,6 +142,27 @@ test('each service stop updates the latest End Date and retains earlier dates in
   const audit = JSON.stringify((await snapshot()).audit)
   expect(audit).not.toContain('2026-11-')
   expect(audit).not.toContain('Synthetic status reason')
+})
+
+test.each(['on_hold','inactive'] as const)('reactivating %s clears the current End Date, retaining milestones/history and replay safety',async status=>{
+  await db.query('UPDATE patients SET service_start_date=$1,initial_assessment_date=$2 WHERE id=$3',['2026-10-01','2026-09-28',PATIENT])
+  await changeClientStatus(request(status))
+  const before=await snapshot()
+  expect(await changeClientStatus(request('active',status))).toEqual({status:'active',changed:true,serviceEndDate:null})
+  expect((await db.query('SELECT service_start_date::text,service_end_date::text,initial_assessment_date::text FROM patients WHERE id=$1',[PATIENT])).rows[0])
+    .toEqual({service_start_date:'2026-10-01',service_end_date:null,initial_assessment_date:'2026-09-28'})
+  const after=await snapshot();expect(after.notes).toEqual(before.notes)
+  expect(JSON.stringify(after.notes)).toContain('2026-11-20')
+  expect(JSON.stringify(after.audit)).toContain('"end_date_changed":true')
+  expect(await changeClientStatus(request('active',status))).toEqual({status:'active',changed:false,serviceEndDate:null})
+  expect(await snapshot()).toEqual(after)
+})
+
+test('a failed reactivation audit restores the closed status and End Date',async()=>{
+  await changeClientStatus(request('inactive'))
+  const before=await snapshot();failAudit=true
+  await expect(changeClientStatus(request('active','inactive'))).rejects.toThrow()
+  expect(await snapshot()).toEqual(before)
 })
 
 test('End Date corrections are reasoned, replay-safe and protected from stale concurrent edits', async () => {

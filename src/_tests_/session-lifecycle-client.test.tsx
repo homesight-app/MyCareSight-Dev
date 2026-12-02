@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen } from '@testing-library/react'
 import { SessionLifecycle } from '@/components/SessionLifecycle'
 
 jest.mock('next/navigation', () => ({ usePathname: () => '/pages/agency/clients' }))
-const deadline = () => ({ serverNow: Date.now(), expiresAt: Date.now() + 20 * 60_000, absoluteExpiresAt: Date.now() + 8 * 60 * 60_000 })
+const deadline = () => ({ serverNow: Date.now(), expiresAt: Date.now() + 45 * 60_000, absoluteExpiresAt: Date.now() + 8 * 60 * 60_000 })
 const ok = () => ({ ok: true, status: 200, json: async () => deadline() })
 const originalFetch = global.fetch
 let warning: jest.SpyInstance
@@ -91,7 +91,7 @@ test('automatic recovery does not discard an unsaved draft or replay a failed ac
   fetchMock.mockImplementation(async()=>({ok:true,status:200,json:async()=>({...fixed,serverNow:Date.now()})}))
   await mount()
   fireEvent.change(screen.getByLabelText('Synthetic draft'),{target:{value:'Synthetic unsaved draft'}})
-  await act(async()=>{jest.advanceTimersByTime(15*60_000)})
+  await act(async()=>{jest.advanceTimersByTime(40*60_000)})
   expect(screen.getByRole('button',{name:'Stay signed in'})).toBeVisible()
   fetchMock.mockResolvedValueOnce({ok:false,status:503,json:async()=>({status:'unavailable',stage:'activity-write'})})
   fireEvent.click(screen.getByRole('button',{name:'Stay signed in'}))

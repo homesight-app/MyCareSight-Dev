@@ -9,7 +9,7 @@ import { timeBillingDecisionSchema, type TimeBillingDecisionInput } from '@/lib/
 import { assertAgencyCapability } from '@/lib/feature-access'
 
 type Manager = { id:string; role:'company_owner'|'care_coordinator'; agencyId:string }
-type Visit = { id:string; agency_id:string; patient_id:string; caregiver_member_id:string|null; visit_date:string; status:string }
+type Visit = { id:string; agency_id:string; patient_id:string; caregiver_member_id:string|null; visit_date:string; contract_date:string; status:string; contract_id:string|null; service_type:string|null }
 type TimeEntry = { id:string; actual_hours:number|null; billable_hours:number|null }
 type Approval = { id:string; pay_rate:number|null; bill_rate:number|null }
 type Financial = {
@@ -42,7 +42,9 @@ async function currentManager<T>(run:(actor:Manager)=>Promise<T>):Promise<T>{
 }
 
 async function lockedVisit(actor:Manager,id:string):Promise<Visit>{
-  const [visit]=await sql<Visit[]>`SELECT id,agency_id,patient_id,caregiver_member_id,visit_date::text,status
+  const timeZone=Intl.DateTimeFormat().resolvedOptions().timeZone
+  const [visit]=await sql<Visit[]>`SELECT id,agency_id,patient_id,caregiver_member_id,visit_date::text,
+    (((visit_date+coalesce(scheduled_start_time,'00:00'::time)) AT TIME ZONE 'UTC' AT TIME ZONE ${timeZone})::date)::text AS contract_date,status,contract_id,service_type
     FROM public.scheduled_visits WHERE id=${id}::uuid AND agency_id=${actor.agencyId}::uuid FOR UPDATE`
   if(!visit) throw new AccessError('Visit not found.')
   if(visit.status!=='completed') throw new AccessError('Complete the visit before reviewing its time and billing.')
@@ -65,14 +67,20 @@ async function payRate(visit:Visit,serviceType:string){
   return resolvePayRateForVisit(visit.caregiver_member_id!,serviceType,visit.visit_date,rows)
 }
 
-async function billContract(visit:Visit,serviceType:string):Promise<Contract|null>{
-  const [row]=await sql<Contract[]>`SELECT id,billing_code_id,bill_rate,bill_unit_type
+async function billContract(visit:Visit,serviceType:string,previousContractId:string|null):Promise<Contract|null>{
+  const selectedId=visit.contract_id??previousContractId
+  if(visit.contract_id&&previousContractId&&visit.contract_id!==previousContractId){
+    throw new AccessError('The visit and financial contract links disagree. Review the visit before approval.')
+  }
+  const rows=await sql<Contract[]>`SELECT id,billing_code_id,bill_rate,bill_unit_type
     FROM public.patient_service_contracts
     WHERE agency_id=${visit.agency_id}::uuid AND patient_id=${visit.patient_id}::uuid
       AND service_type=${serviceType} AND contract_type<>'weekly_hours' AND status<>'inactive'
-      AND effective_date<=${visit.visit_date}::date AND (end_date IS NULL OR end_date>=${visit.visit_date}::date)
-    ORDER BY effective_date DESC,created_at DESC,updated_at DESC,id DESC LIMIT 1`
-  return row??null
+      AND (${selectedId}::uuid IS NULL OR id=${selectedId}::uuid)
+      AND effective_date<=${visit.contract_date}::date AND (end_date IS NULL OR end_date>=${visit.contract_date}::date)
+    ORDER BY id LIMIT 2 FOR SHARE`
+  if(!selectedId&&rows.length>1)throw new AccessError('Several billing contracts cover this legacy visit. Its contract association must be reviewed before approval.')
+  return rows[0]??null
 }
 
 async function audit(actor:Manager,visit:Visit,entryId:string,approvalId:string,financialId:string,
@@ -92,6 +100,7 @@ export async function decideTimeBillingVisit(input:TimeBillingDecisionInput):Pro
   try{
     await currentManager(async actor=>{
       const visit=await lockedVisit(actor,data.scheduledVisitId)
+      if(data.serviceType!==(visit.service_type??'non_skilled'))throw new AccessError('The billing service type must match the recorded visit. Review the visit before approval.')
       const entry=await lockedTimeEntry(visit)
       const [approval]=await sql<Approval[]>`SELECT id,pay_rate,bill_rate FROM public.visit_approvals
         WHERE visit_time_entry_id=${entry.id}::uuid FOR UPDATE`
@@ -115,7 +124,7 @@ export async function decideTimeBillingVisit(input:TimeBillingDecisionInput):Pro
       let financialId:string
 
       if(data.decision==='approved'){
-        const [pay,contract]=await Promise.all([payRate(visit,data.serviceType),billContract(visit,data.serviceType)])
+        const [pay,contract]=await Promise.all([payRate(visit,data.serviceType),billContract(visit,data.serviceType,financial.contract_id)])
         if(pay?.rate==null||!Number.isFinite(Number(pay.rate))||Number(pay.rate)<0){
           throw new AccessError('Set a valid caregiver pay rate before approval.')
         }

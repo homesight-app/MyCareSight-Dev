@@ -7,6 +7,7 @@ import { BranchError } from '@/lib/repositories/agency-branches'
 import { CACHE_TAG_AGENCY_CLIENT_DETAIL } from '@/lib/cache-tags'
 import { z } from 'zod'
 import { cancelClientStatusSchedule } from '@/lib/repositories/client-status-schedules'
+import { reportDatabaseDiagnostic } from '@/lib/observability/database-diagnostics'
 
 export async function changeClientStatusAction(input: unknown) {
   const parsed = clientStatusChangeSchema.safeParse(input)
@@ -36,6 +37,7 @@ export async function cancelClientStatusScheduleAction(input: unknown) {
     } catch { /* The committed cancellation remains successful. */ }
     return { success: true as const, ...result }
   } catch (error) {
+    if (!(error instanceof BranchError)) reportDatabaseDiagnostic('client-status-cancel','failed',error)
     return { success: false as const, error: error instanceof BranchError ? error.message : 'Unable to cancel scheduled status change. Refresh before retrying.' }
   }
 }

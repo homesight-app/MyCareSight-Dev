@@ -279,6 +279,44 @@
         "production",
         "environment-base"
       ]
+    },
+    {
+      "id": "052",
+      "name": "client-status-reason-insert-access",
+      "file": "052-client-status-reason-insert-access.sql",
+      "verifier": "052-verify-client-status-reason-insert-access.sql",
+      "checksumSha256": "e8ecdb180ea8db88c1be38865d828e510953f9432f98a01a262e4f694b1567e6",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": []
+      },
+      "environments": [
+        "development",
+        "uat",
+        "production-staging",
+        "production",
+        "environment-base"
+      ]
+    },
+    {
+      "id": "053",
+      "name": "manual-client-status-only",
+      "file": "053-manual-client-status-only.sql",
+      "verifier": "053-verify-manual-client-status-only.sql",
+      "checksumSha256": "611d97dad588754b017058ac330492d53b9eae869314f4edd9d6763cdde1aec0",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": []
+      },
+      "environments": [
+        "development",
+        "uat",
+        "production-staging",
+        "production",
+        "environment-base"
+      ]
     }
   ]
 }

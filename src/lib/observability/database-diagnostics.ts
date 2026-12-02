@@ -64,6 +64,9 @@ export function classifyDatabaseFailure(error: unknown): DatabaseFailureDiagnost
 }
 
 type Stage = 'session-validity-read' | 'current-identity-read' | 'session-context'
+  | 'client-status-context' | 'client-status-capability' | 'client-status-read' | 'client-status-plan-read'
+  | 'client-status-worker-health' | 'client-status-note' | 'client-status-plan-insert'
+  | 'client-status-update' | 'client-status-audit' | 'client-status-commit' | 'client-status-cancel'
 type Outcome = 'retrying' | 'failed' | 'recovered'
 const duration = (value: number | undefined) => value===undefined || !Number.isFinite(value) ? undefined : Math.min(3600000,Math.max(0,Math.round(value)))
 
@@ -74,5 +77,5 @@ export function reportDatabaseDiagnostic(stage: Stage, outcome: Outcome, error: 
     ...(timing.attempt===1||timing.attempt===2?{attempt:timing.attempt}:{}),
     ...(duration(timing.elapsedMs)===undefined?{}:{elapsedMs:duration(timing.elapsedMs)}),
     ...(duration(timing.totalMs)===undefined?{}:{totalMs:duration(timing.totalMs)}),
-  })) } catch { /* Diagnostic/export failure must not change session validity or recovery. */ }
+  })) } catch { /* Diagnostic/export failure must not change operation outcomes. */ }
 }

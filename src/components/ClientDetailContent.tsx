@@ -1,6 +1,6 @@
 'use client'
 import ClientStatusManagement from './ClientStatusManagement'
-import { clientStatusLabel, type ClientStatus, type ScheduledClientStatus } from '@/lib/client-status'
+import { clientStatusLabel, type ClientStatus } from '@/lib/client-status'
 
 import ClientPersonalInfo from './ClientPersonalInfo'
 import ClientDetailTabs from './ClientDetailTabs'
@@ -230,7 +230,6 @@ interface SmallClient {
   service_start_date?: string | null
   service_end_date?: string | null
   first_visit_date?: string | null
-  scheduled_status?: ScheduledClientStatus | null
   phone_number: string | null
   email_address: string | null
   primary_address?: { street_address: string | null; city: string | null; state: string | null; zip_code: string | null } | null
@@ -552,8 +551,8 @@ export default function ClientDetailContent({ client, representatives = [], care
   useEffect(() => {
     setClientStatus(client.status as ClientStatus)
     setLocalClient(previous => ({ ...previous, service_end_date: client.service_end_date,
-      scheduled_status: client.scheduled_status, first_visit_date: client.first_visit_date }))
-  }, [client.id, client.status, client.service_end_date, client.scheduled_status, client.first_visit_date])
+      first_visit_date: client.first_visit_date }))
+  }, [client.id, client.status, client.service_end_date, client.first_visit_date])
 
   useEffect(() => {
   }, [client.id])
@@ -3488,9 +3487,8 @@ export default function ClientDetailContent({ client, representatives = [], care
 
               {/* Status Management Card */}
               <ClientStatusManagement patientId={client.id} status={clientStatus} endDate={localClient.service_end_date ?? null}
-                pendingChange={localClient.scheduled_status} onRefresh={() => router.refresh()}
-                onSaved={(status, endDate, plan) => {
-                  setLocalClient(previous => ({ ...previous, service_end_date: endDate ?? null, scheduled_status: plan ?? null }))
+                onSaved={(status, endDate) => {
+                  setLocalClient(previous => ({ ...previous, service_end_date: endDate ?? null }))
                   setClientStatus(status); router.refresh()
                 }} />
 

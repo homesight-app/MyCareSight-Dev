@@ -1,9 +1,10 @@
 'use client'
-import ClientStatusModal from './ClientStatusModal'
-import { clientStatusLabel, type ClientStatus } from '@/lib/client-status'
+import ClientStatusManagement from './ClientStatusManagement'
+import { clientStatusLabel, type ClientStatus, type ScheduledClientStatus } from '@/lib/client-status'
 
 import ClientPersonalInfo from './ClientPersonalInfo'
 import ClientDetailTabs from './ClientDetailTabs'
+import { clientProfileAddress } from '@/lib/client-profile-address'
 
 import { useState, useEffect, useLayoutEffect, useRef, useMemo } from 'react'
 import { createPortal, flushSync } from 'react-dom'
@@ -225,8 +226,14 @@ interface SmallClient {
   city: string
   state: string
   zip_code: string
-  phone_number: string
-  email_address: string
+  initial_assessment_date?: string | null
+  service_start_date?: string | null
+  service_end_date?: string | null
+  first_visit_date?: string | null
+  scheduled_status?: ScheduledClientStatus | null
+  phone_number: string | null
+  email_address: string | null
+  primary_address?: { street_address: string | null; city: string | null; state: string | null; zip_code: string | null } | null
   emergency_contact_name: string
   emergency_phone: string
   primary_diagnosis: string | null
@@ -541,6 +548,13 @@ export default function ClientDetailContent({ client, representatives = [], care
     setLocalClient(client)
   }, [client.id])
 
+  // Refresh server-maintained lifecycle fields without resetting unrelated editor drafts.
+  useEffect(() => {
+    setClientStatus(client.status as ClientStatus)
+    setLocalClient(previous => ({ ...previous, service_end_date: client.service_end_date,
+      scheduled_status: client.scheduled_status, first_visit_date: client.first_visit_date }))
+  }, [client.id, client.status, client.service_end_date, client.scheduled_status, client.first_visit_date])
+
   useEffect(() => {
   }, [client.id])
 
@@ -805,7 +819,6 @@ export default function ClientDetailContent({ client, representatives = [], care
     return toLocalDateString(d)
   }
 
-  const [statusModalOpen, setStatusModalOpen] = useState(false)
 
   const handleLoginAccessToggle = async (checked: boolean) => {
     setLoginAccess(checked)
@@ -3417,7 +3430,7 @@ export default function ClientDetailContent({ client, representatives = [], care
             </div>
             <div className="flex min-w-0 items-start gap-2 text-gray-600 mb-4">
               <MapPin className="w-4 h-4 mt-0.5 shrink-0" />
-              <span className="min-w-0 break-words">{localClient.street_address}, {localClient.city}, {localClient.state} {localClient.zip_code}</span>
+              <span className="min-w-0 break-words">{clientProfileAddress(localClient, addresses)}</span>
             </div>
             <div className="grid grid-cols-1 gap-x-6 gap-y-3 text-sm sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-5">
               <div className="flex min-w-0 items-start gap-2">
@@ -3438,7 +3451,7 @@ export default function ClientDetailContent({ client, representatives = [], care
               </div>
               <div className="flex min-w-0 items-start gap-2">
                 <Calendar className="w-4 h-4 mt-0.5 shrink-0 text-gray-400" />
-                <span className="min-w-0 break-words"><strong>Enrolled:</strong> {formatShortDate(localClient.created_at)}</span>
+                <span className="min-w-0 break-words"><strong>Created Date:</strong> {formatShortDate(localClient.created_at)}</span>
               </div>
             </div>
           </div>
@@ -3474,39 +3487,12 @@ export default function ClientDetailContent({ client, representatives = [], care
                 onSaved={data => { setLocalClient(previous => ({ ...previous, ...data })); router.refresh() }} />
 
               {/* Status Management Card */}
-              <div className="bg-gray-50 rounded-lg p-6 border border-gray-200">
-                <h3 className="text-lg font-semibold text-gray-900 mb-4">Status Management</h3>
-                <div className="space-y-4">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <p className="text-sm font-medium text-gray-900">Client Status</p>
-                      <p className="text-xs text-gray-500">Manage the client lifecycle status</p>
-                    </div>
-                    <Button variant="secondary" onClick={() => setStatusModalOpen(true)} aria-label="Change client status">
-                      {clientStatusLabel(clientStatus)}
-                    </Button>
-                    {statusModalOpen && <ClientStatusModal patientId={client.id} currentStatus={clientStatus}
-                      onClose={() => setStatusModalOpen(false)} onSaved={status => {
-                        setClientStatus(status); setStatusModalOpen(false); router.refresh()
-                      }} />}
-                  </div>
-                  {/* <div className="flex items-center justify-between">
-                    <div>
-                      <p className="text-sm font-medium text-gray-900">Login Access</p>
-                      <p className="text-xs text-gray-500">Control portal login access for this client</p>
-                    </div>
-                    <label className="relative inline-flex items-center cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={loginAccess}
-                        onChange={(e) => handleLoginAccessToggle(e.target.checked)}
-                        className="sr-only peer"
-                      />
-                      <div className="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-blue-300 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-600"></div>
-                    </label>
-                  </div> */}
-                </div>
-              </div>
+              <ClientStatusManagement patientId={client.id} status={clientStatus} endDate={localClient.service_end_date ?? null}
+                pendingChange={localClient.scheduled_status} onRefresh={() => router.refresh()}
+                onSaved={(status, endDate, plan) => {
+                  setLocalClient(previous => ({ ...previous, service_end_date: endDate ?? null, scheduled_status: plan ?? null }))
+                  setClientStatus(status); router.refresh()
+                }} />
 
               {/* Addresses Card */}
               <div className="bg-gray-50 rounded-lg p-6 border border-gray-200">

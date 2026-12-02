@@ -1,6 +1,5 @@
 import { app, type InvocationContext, type Timer } from '@azure/functions'
-import { jobsEnabled, queueName, clientStatusSchedulerEnabled } from './config.js'
-import { applyClientStatusSchedules } from './client-status.js'
+import { jobsEnabled, queueName } from './config.js'
 import { sql } from './db.js'
 import { discoverLeadReminders, discoverVisitRefills } from './discovery.js'
 import { errorCode, failure, info, sanitizedError } from './log.js'
@@ -15,7 +14,6 @@ async function guarded(context:InvocationContext,event:string,fn:()=>Promise<unk
 }
 
 app.timer('syncVisitStatuses',{schedule:'0 */5 * * * *',handler:(_timer:Timer,ctx)=>guarded(ctx,'sync_visit_statuses',()=>syncVisitStatuses(sql))})
-app.timer('applyClientStatusSchedules',{schedule:'0 * * * * *',handler:(_timer:Timer,ctx)=>guarded(ctx,'apply_client_status_schedules',()=>applyClientStatusSchedules(sql),clientStatusSchedulerEnabled())})
 app.timer('discoverVisitRefills',{schedule:'0 0 14 * * *',handler:(_timer:Timer,ctx)=>guarded(ctx,'discover_visit_refills',()=>discoverVisitRefills(sql))})
 app.timer('discoverLeadReminders',{schedule:'0 0 8 * * *',handler:(_timer:Timer,ctx)=>guarded(ctx,'discover_lead_reminders',()=>discoverLeadReminders(sql))})
 app.timer('dispatchJobOutbox',{schedule:'0 * * * * *',handler:(_timer:Timer,ctx)=>guarded(ctx,'dispatch_job_outbox',()=>dispatchOutbox(sql))})

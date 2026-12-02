@@ -21,17 +21,15 @@ test.beforeAll(async () => {
   fs.writeFileSync(adapter, `window.profileReview={saves:[],statusSaves:[],fail:false,lastEnd:null};
     export async function saveClientPersonalInfoAction(id,input){window.profileReview.saves.push(input);return window.profileReview.fail?{success:false,error:'Synthetic unavailable'}:{success:true}}
     export async function changeClientStatusAction(input){window.profileReview.statusSaves.push(input);if(window.profileReview.fail)return {success:false,error:'Synthetic unavailable'};
-      if(input.endDate>'2998-01-01')return {success:true,scheduled:true,status:input.expectedStatus,serviceEndDate:window.profileReview.lastEnd,pendingChange:{id:'98000000-0000-4000-8000-000000000002',targetStatus:input.status,endDate:input.endDate,timeZone:input.timeZone,effectiveAt:'2999-01-01T00:00:00Z',state:'pending',resultCode:null}};
       if(input.endDate)window.profileReview.lastEnd=input.endDate;return {success:true,status:input.status,serviceEndDate:window.profileReview.lastEnd}}
-    export async function cancelClientStatusScheduleAction(){return {success:true,status:'on_hold',serviceEndDate:window.profileReview.lastEnd,pendingChange:null}}
     export async function branchOptionsAction(){throw Error('Branches must remain unloaded')}
     export const toast={error:()=>{},success:()=>{}};`)
   fs.writeFileSync(entry, `import React,{useState} from 'react';import {createRoot} from 'react-dom/client';
     import Profile from '@/components/ClientPersonalInfo';import Tabs from '@/components/ClientDetailTabs';import StatusManagement from '@/components/ClientStatusManagement';import {formatDate as displayDate} from '@/lib/format-date';
     const tabs=[['overview','Overview'],['medical','Medical Info'],['representatives','Representatives'],['contracts','Service Contracts'],['schedule','Schedule'],['adls','Non-Skilled Tasks'],['skilled-tasks','Skilled Tasks'],['documents','Documents'],['caregiver-requirements','Caregiver Competencies'],['incidents','Incidents'],['notes','Notes']].map(([id,label])=>({id,label}));
-    function App(){const [client,setClient]=useState({id:'98000000-0000-4000-8000-000000000001',first_name:'Synthetic',last_name:'Client',gender:'Other',date_of_birth:'1980-01-02',phone_number:'',email_address:'',created_at:'2026-11-01T12:00:00Z',first_visit_date:'2026-11-21',service_start_date:null,service_end_date:null,status:'active'});const [pending,setPending]=useState(null);
+    function App(){const [client,setClient]=useState({id:'98000000-0000-4000-8000-000000000001',first_name:'Synthetic',last_name:'Client',gender:'Other',date_of_birth:'1980-01-02',phone_number:'',email_address:'',created_at:'2026-11-01T12:00:00Z',first_visit_date:'2026-11-21',service_start_date:null,service_end_date:null,status:'active'});
       return <main className="p-6 space-y-6"><h1 className="text-xl">Synthetic client profile review</h1><Tabs tabs={tabs} activeTab="overview" canUseCareOperations={false} onLocked={()=>{}} onNavigate={()=>{}}/>
-        <div className="max-w-3xl"><Profile client={client} formatDate={value=>displayDate(value,{month:'long',day:'numeric',year:'numeric'})} dobFromAge={()=>'1980-01-02'} onSaved={data=>setClient(previous=>({...previous,...data}))}/></div><StatusManagement patientId={client.id} status={client.status} endDate={client.service_end_date} pendingChange={pending} onSaved={(status,end,plan)=>{setClient(previous=>({...previous,status,service_end_date:end}));setPending(plan??null)}}/></main>}
+        <div className="max-w-3xl"><Profile client={client} formatDate={value=>displayDate(value,{month:'long',day:'numeric',year:'numeric'})} dobFromAge={()=>'1980-01-02'} onSaved={data=>setClient(previous=>({...previous,...data}))}/></div><StatusManagement patientId={client.id} status={client.status} endDate={client.service_end_date} onSaved={(status,end)=>setClient(previous=>({...previous,status,service_end_date:end}))}/></main>}
     createRoot(document.getElementById('root')).render(<App/>);`)
   await new Promise<void>((resolve, reject) => {
     const compiler = webpack({
@@ -126,14 +124,8 @@ test('milestone dates use the existing profile and status editors, with a requir
   await page.getByLabel('Reason', { exact: false }).fill('Synthetic correction')
   await page.getByRole('button', { name: 'Save Status', exact: true }).click()
   await expect(page.getByRole('dialog')).toHaveCount(0)
-  await expect(page.getByText('Scheduled:', { exact: true })).toBeVisible()
   await expect(page.getByLabel('Client Status', { exact: true })).toHaveValue('on_hold')
-  await expect(page.getByText('November 25, 2026', { exact: true })).toBeVisible()
-  expect(await page.evaluate(() => (window as any).profileReview.statusSaves.length)).toBe(2)
-  await page.getByRole('button', { name: 'Edit scheduled change' }).click()
-  await expect(page.getByLabel('Service End Date', { exact: false })).toHaveValue('2999-01-01')
-  await page.getByRole('button', { name: 'Cancel', exact: true }).click()
-  await page.getByRole('button', { name: 'Cancel scheduled change' }).click()
+  await expect(page.getByText('January 1, 2999', { exact: true })).toBeVisible()
   await expect(page.getByText('Scheduled:', { exact: true })).toHaveCount(0)
-  await expect(page.getByLabel('Client Status', { exact: true })).toHaveValue('on_hold')
+  expect(await page.evaluate(() => (window as any).profileReview.statusSaves.length)).toBe(2)
 })

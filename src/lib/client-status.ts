@@ -13,8 +13,6 @@ export type ClientStatusSaveResult = {
   status: ClientStatus
   changed: boolean
   serviceEndDate: string | null
-  scheduled?: boolean
-  pendingChange?: ScheduledClientStatus | null
 }
 export const CLIENT_STATUS_LABELS: Record<ClientStatus, string> = {
   in_progress: 'In-Progress', active: 'Active', on_hold: 'On Hold', inactive: 'Inactive',

@@ -3,6 +3,7 @@ import 'server-only'
 import { z } from 'zod'
 import sql, { withActorContext } from '@/db'
 import { getSession } from '@/lib/auth'
+import { reportDatabaseDiagnostic } from '@/lib/observability/database-diagnostics'
 import {
   noteCreateSchema, noteUpdateSchema, noteDeleteSchema,
   type NoteCreateInput, type NoteUpdateInput, type NoteDeleteInput,
@@ -97,7 +98,10 @@ export async function createClientStatusReason(input: {agencyId: string; patient
       await audit(actor,data.agencyId,row.id,'INSERT',{subject_type:'patient',subject_id:data.patientId,is_status_reason:true})
       return {error:null,id:row.id}
     })
-  } catch(error) { return {error:message(error)} }
+  } catch(error) {
+    if (!(error instanceof AccessError)) reportDatabaseDiagnostic('client-status-note','failed',error)
+    return {error:message(error)}
+  }
 }
 
 export async function updateInternalNote(input: NoteUpdateInput): Promise<{error:string|null;oldTaggedPatientId?:string|null;oldTaggedCaregiverId?:string|null}> {

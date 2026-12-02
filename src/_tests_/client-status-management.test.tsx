@@ -1,17 +1,16 @@
 import { useState } from 'react'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import ClientStatusManagement from '@/components/ClientStatusManagement'
-import { changeClientStatusAction, cancelClientStatusScheduleAction } from '@/app/actions/client-status'
-import type { ClientStatus, ScheduledClientStatus } from '@/lib/client-status'
+import { changeClientStatusAction } from '@/app/actions/client-status'
+import type { ClientStatus } from '@/lib/client-status'
 
 jest.mock('@/app/actions/client-status', () => ({ changeClientStatusAction: jest.fn(), cancelClientStatusScheduleAction: jest.fn() }))
 jest.mock('sonner', () => ({ toast: { error: jest.fn(), success: jest.fn() } }))
 function ProfileStatus() {
   const [status, setStatus] = useState<ClientStatus>('active')
   const [end, setEnd] = useState<string | null>(null)
-  const [pending, setPending] = useState<ScheduledClientStatus | null>(null)
-  return <ClientStatusManagement patientId="95000000-0000-4000-8000-000000000001" status={status} endDate={end} pendingChange={pending}
-    onSaved={(next, date, plan) => { setStatus(next); setEnd(date ?? end); setPending(plan ?? null) }} />
+  return <ClientStatusManagement patientId="95000000-0000-4000-8000-000000000001" status={status} endDate={end}
+    onSaved={(next, date) => { setStatus(next); setEnd(date ?? end) }} />
 }
 beforeEach(() => {
   jest.clearAllMocks()
@@ -20,23 +19,23 @@ beforeEach(() => {
     return { success: true, status: data.status, changed: true, serviceEndDate: data.endDate ?? null }
   })
 })
-test('future scheduling shows a notice without changing Active; cancellation removes only the plan', async () => {
-  const plan: ScheduledClientStatus = { id: '95000000-0000-4000-8000-000000000002', targetStatus: 'on_hold', endDate: '2999-01-01', timeZone: 'UTC', effectiveAt: '2999-01-01T00:00:00Z', state: 'pending', resultCode: null }
-  jest.mocked(changeClientStatusAction).mockResolvedValueOnce({ success: true, status: 'active', changed: true, serviceEndDate: null, scheduled: true, pendingChange: plan })
-  jest.mocked(cancelClientStatusScheduleAction).mockResolvedValue({ success: true, status: 'active', serviceEndDate: null, changed: true, pendingChange: null })
+test('future dates apply the selected status immediately and have no scheduling or time-zone controls', async () => {
   render(<ProfileStatus />)
   const status = screen.getByRole('combobox', { name: 'Client Status' })
   fireEvent.change(status, { target: { value: 'on_hold' } })
-  fireEvent.change(screen.getByLabelText(/^Service End Date/), { target: { value: plan.endDate } })
-  fireEvent.change(screen.getByLabelText(/^Reason/), { target: { value: 'Synthetic planned closure' } })
+  fireEvent.change(screen.getByLabelText(/^Service End Date/), { target: { value: '2999-01-01' } })
+  expect(screen.getByText(/selected status applies immediately/)).toBeVisible()
+  expect(screen.queryByLabelText('Effective Time Zone')).not.toBeInTheDocument()
+  fireEvent.change(screen.getByLabelText(/^Reason/), { target: { value: 'Synthetic service stop' } })
   fireEvent.click(screen.getByRole('button', { name: 'Save Status' }))
-  await screen.findByText('Scheduled:')
-  expect(status).toHaveValue('active')
-  fireEvent.click(screen.getByRole('button', { name: 'Cancel scheduled change' }))
-  await waitFor(() => expect(screen.queryByText('Scheduled:')).not.toBeInTheDocument())
-  expect(status).toHaveValue('active')
-  expect(cancelClientStatusScheduleAction).toHaveBeenCalledWith({ patientId: '95000000-0000-4000-8000-000000000001', scheduleId: plan.id })
+  await waitFor(() => expect(status).toHaveValue('on_hold'))
+  expect(screen.queryByText('Scheduled:')).not.toBeInTheDocument()
+  expect(changeClientStatusAction).toHaveBeenCalledWith(expect.objectContaining({status:'on_hold',endDate:'2999-01-01'}))
+  const data = jest.mocked(changeClientStatusAction).mock.calls[0][0] as Record<string,unknown>
+  expect(data.requestId).toBeUndefined()
+  expect(data.timeZone).toBeUndefined()
 })
+
 test('an active client has an editable four-status dropdown; selection is confirmed through the existing dialog', async () => {
   render(<ProfileStatus />)
   const status = screen.getByRole('combobox', { name: 'Client Status' })

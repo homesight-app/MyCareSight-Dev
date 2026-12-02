@@ -3,12 +3,12 @@ import { readFileSync } from 'node:fs'
 import { PGlite } from '@electric-sql/pglite'
 import { getSession } from '@/lib/auth'
 import { changeClientStatus } from '@/lib/repositories/client-status'
-import { cancelClientStatusSchedule } from '@/lib/repositories/client-status-schedules'
 
 jest.mock('server-only', () => ({}), { virtual: true })
 jest.mock('@/lib/auth', () => ({ getSession: jest.fn() }))
 jest.mock('@/lib/feature-access', () => ({ assertAgencyCapability: jest.fn().mockResolvedValue(undefined) }))
 let db: PGlite
+let queries: string[] = []
 jest.mock('@/db', () => {
   const tag = (strings: TemplateStringsArray, ...values: unknown[]) => ({ strings, values,
     then(resolve: (rows: unknown[]) => unknown, reject: (error: unknown) => unknown) {
@@ -19,7 +19,9 @@ jest.mock('@/db', () => {
         if (value && typeof value === 'object' && 'strings' in value && 'values' in value) return result + text + compile(value as typeof part)
         parameters.push(value); return result + text + '$' + parameters.length
       }, '')
-      return db.query(compile(this), parameters).then(result => result.rows).then(resolve, reject)
+      const query = compile(this)
+      queries.push(query)
+      return db.query(query, parameters).then(result => result.rows).then(resolve, reject)
     },
   })
   return { __esModule: true, default: tag, withActorContext: async (_id: string, run: () => unknown) => run(),
@@ -36,7 +38,7 @@ const id = (value: number) => `94000000-0000-4000-8000-${String(value).padStart(
 const owner = id(1), agency = id(2), patient = id(3), otherAgency = id(4), otherPatient = id(5), planId = id(6)
 const future = () => new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10)
 const input = () => ({ patientId: patient, status: 'on_hold', expectedStatus: 'active', reason: 'Synthetic protected reason',
-  endDate: future(), timeZone: 'UTC', requestId: id(100), expectedScheduleId: null })
+  endDate: future() })
 describe.each([
   { enabled: false, forced: false },
   { enabled: true, forced: false },
@@ -67,6 +69,10 @@ beforeAll(async () => {
         WHERE actor.id=nullif(current_setting('app.current_user_id',true),'')::uuid AND actor.agency_id=agency
         AND actor.is_active AND actor.role IN ('company_owner','care_coordinator') AND m.status='active') $$;
     GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO mycaresight_app;
+    -- Match 008's real column grants; table-wide writes hid the missing 048 flag grant.
+    REVOKE INSERT,UPDATE ON public.internal_notes FROM mycaresight_app;
+    GRANT INSERT(agency_id,subject_type,subject_id,content,created_by,tagged_patient_id,tagged_caregiver_id),
+      UPDATE(content,updated_by,updated_at,tagged_patient_id,tagged_caregiver_id) ON public.internal_notes TO mycaresight_app;
     RESET ROLE;`)
   for (const table of ['agencies', 'patients', 'internal_notes', 'audit_log', 'scheduled_visits', 'visit_time_entries', 'user_profiles', 'user_agency_roles', 'plan_capabilities', 'capability_catalog']) {
     if (table !== 'audit_log' || auditBaseline.enabled) await db.exec(`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`)
@@ -79,7 +85,9 @@ beforeAll(async () => {
     await db.exec(`CREATE POLICY fixture_app_scope ON ${table} TO mycaresight_app USING(${predicate}) WITH CHECK(${predicate})`)
   }
   for (const [migration, verifier] of [['048-client-lifecycle-statuses.sql','048-verify-client-lifecycle-statuses.sql'],
-    ['050-client-service-dates.sql','050-verify-client-service-dates.sql'],['051-scheduled-client-status.sql','051-verify-scheduled-client-status.sql']]) {
+    ['050-client-service-dates.sql','050-verify-client-service-dates.sql'],['051-scheduled-client-status.sql','051-verify-scheduled-client-status.sql'],
+    ['052-client-status-reason-insert-access.sql','052-verify-client-status-reason-insert-access.sql'],
+    ['053-manual-client-status-only.sql','053-verify-manual-client-status-only.sql']]) {
     await db.exec('BEGIN; SET LOCAL ROLE mycaresight_schema_owner')
     await db.exec(readFileSync('scripts/migrations/' + migration, 'utf8'))
     if (migration === '051-scheduled-client-status.sql') {
@@ -104,146 +112,125 @@ beforeEach(async () => {
   await db.query("INSERT INTO plan_capabilities VALUES ($1,'client_management')", [planId])
   await db.exec("INSERT INTO capability_catalog VALUES ('client_management',true)")
   await db.query("INSERT INTO patients(id,agency_id,status) VALUES ($1,$3,'active'),($2,$4,'active')", [patient, otherPatient, agency, otherAgency])
-  await db.exec('INSERT INTO client_status_worker_health VALUES(true,clock_timestamp())')
+  queries = []
   jest.mocked(getSession).mockResolvedValue({ user: { id: owner }, profile: { role: 'company_owner', agency_id: agency } } as Awaited<ReturnType<typeof getSession>>)
 })
 afterAll(async () => { await db.close() })
 
-test('migration retains the actual audit flags and forced patient/note protection', async () => {
-  const rows = (await db.query('SELECT relname,relrowsecurity,relforcerowsecurity FROM pg_class WHERE oid IN ($1::regclass,$2::regclass,$3::regclass) ORDER BY relname',
-    ['public.audit_log','public.internal_notes','public.patients'])).rows
-  expect(rows).toEqual([
-    { relname: 'audit_log', relrowsecurity: auditBaseline.enabled, relforcerowsecurity: auditBaseline.forced },
-    { relname: 'internal_notes', relrowsecurity: true, relforcerowsecurity: true },
-    { relname: 'patients', relrowsecurity: true, relforcerowsecurity: true },
-  ])
-})
-
-test.each(['patients','internal_notes'])('migration still rejects missing forced protection on %s', async table => {
-  await db.exec(`BEGIN; ALTER TABLE public.${table} NO FORCE ROW LEVEL SECURITY; SET LOCAL ROLE mycaresight_schema_owner`)
+test('missing status-reason INSERT permission reproduces the failure; 052 repairs it without broadening other writes', async () => {
+  const info = jest.spyOn(console,'info').mockImplementation(() => {})
   try {
-    await expect(db.exec(readFileSync('scripts/migrations/051-scheduled-client-status.sql', 'utf8')))
-      .rejects.toThrow(`051 requires forced RLS on public.${table}.`)
-  } finally { await db.exec('ROLLBACK') }
+    await db.exec('REVOKE INSERT(is_status_reason) ON public.internal_notes FROM mycaresight_app')
+    await expect(changeClientStatus({ ...input(), endDate: '2026-11-30' })).rejects.toThrow('Client status note failed')
+    expect((await db.query('SELECT status,service_end_date FROM patients WHERE id=$1', [patient])).rows[0])
+      .toEqual({ status: 'active', service_end_date: null })
+    expect((await db.query('SELECT count(*)::int n FROM internal_notes')).rows[0]).toEqual({ n: 0 })
+    expect((await db.query('SELECT count(*)::int n FROM audit_log')).rows[0]).toEqual({ n: 0 })
+    const output = info.mock.calls.map(([line]) => JSON.parse(String(line).replace('[database] ','')))
+    expect(output).toContainEqual(expect.objectContaining({ stage: 'client-status-note', codes: ['42501'], categories: ['permission'] }))
+    for (const privateValue of [patient,agency,owner,'Synthetic protected reason']) expect(JSON.stringify(output)).not.toContain(privateValue)
+    await db.exec('BEGIN; SET LOCAL ROLE mycaresight_schema_owner')
+    await db.exec(readFileSync('scripts/migrations/052-client-status-reason-insert-access.sql','utf8'))
+    await expect(db.exec('SELECT 1/0')).rejects.toThrow()
+    await db.exec('ROLLBACK')
+    expect((await db.query("SELECT has_column_privilege('mycaresight_app','internal_notes','is_status_reason','INSERT') AS allowed")).rows[0])
+      .toEqual({ allowed: false })
+    await db.exec('BEGIN; SET LOCAL ROLE mycaresight_schema_owner')
+    await db.exec(readFileSync('scripts/migrations/052-client-status-reason-insert-access.sql','utf8'))
+    const verification = await db.exec(readFileSync('scripts/migrations/052-verify-client-status-reason-insert-access.sql','utf8'))
+    expect(Object.values(verification.at(-1)!.rows[0]).every(value => value === true)).toBe(true)
+    await db.exec('COMMIT')
+    expect((await db.query("SELECT has_column_privilege('mycaresight_app','internal_notes','is_status_reason','UPDATE') AS marker_update,has_table_privilege('mycaresight_app','internal_notes','INSERT') AS full_insert")).rows[0])
+      .toEqual({ marker_update: false, full_insert: false })
+    expect(await changeClientStatus({ ...input(), endDate: '2026-11-30' })).toMatchObject({ status: 'on_hold', serviceEndDate: '2026-11-30' })
+    await expect(db.query("UPDATE internal_notes SET is_status_reason=false")).rejects.toThrow('retained as history')
+  } finally { info.mockRestore() }
 })
-async function worker() {
-  await db.exec('SET SESSION AUTHORIZATION mycaresight_jobs')
-  try { return (await db.query('SELECT * FROM public.apply_due_client_status_schedules(100)')).rows[0] }
-  finally { await db.exec('SET SESSION AUTHORIZATION postgres; RESET ROLE') }
+
+test.each(['2026-11-30','2999-01-01',new Date().toISOString().slice(0,10)])('manual End Date %s applies immediately without a scheduler', async endDate => {
+  expect(await changeClientStatus({ ...input(), endDate })).toEqual({ status: 'on_hold', serviceEndDate: endDate, changed: true })
+  expect((await db.query('SELECT status,service_end_date::text FROM patients WHERE id=$1',[patient])).rows[0]).toEqual({ status:'on_hold',service_end_date:endDate })
+  expect((await db.query('SELECT count(*)::int n FROM patient_status_schedules')).rows[0]).toEqual({n:0})
+  expect((await db.query('SELECT count(*)::int n FROM internal_notes')).rows[0]).toEqual({n:1})
+  expect(queries.join(' ')).not.toMatch(/patient_status_schedules|client_status_worker_health/)
+  const audit = JSON.stringify((await db.query('SELECT details FROM audit_log')).rows)
+  expect(audit).not.toContain('Synthetic protected reason')
+  expect(audit).not.toContain(endDate)
+})
+
+test('replaying a manual save does not duplicate notes or audits', async () => {
+  const saved = await changeClientStatus(input())
+  const audit = (await db.query('SELECT count(*)::int n FROM audit_log')).rows
+  expect(await changeClientStatus(input())).toEqual({...saved,changed:false})
+  expect((await db.query('SELECT count(*)::int n FROM internal_notes')).rows[0]).toEqual({n:1})
+  expect((await db.query('SELECT count(*)::int n FROM audit_log')).rows).toEqual(audit)
+})
+
+test('an old scheduling dialog must refresh instead of silently applying its future status now', async () => {
+  await expect(changeClientStatus({...input(),requestId:id(100),timeZone:'UTC'})).rejects.toThrow('Refresh the page')
+  expect(queries).toHaveLength(0)
+  expect((await db.query('SELECT status FROM patients WHERE id=$1',[patient])).rows[0]).toEqual({status:'active'})
+})
+
+test('future end-date corrections are immediate, reasoned and guarded against stale overwrites', async () => {
+  await changeClientStatus({...input(),endDate:'2999-01-01'})
+  await expect(changeClientStatus({...input(),expectedStatus:'on_hold',expectedEndDate:'2999-01-02',endDate:'2999-02-01'})).rejects.toThrow('end date changed')
+  expect(await changeClientStatus({...input(),expectedStatus:'on_hold',expectedEndDate:'2999-01-01',endDate:'2999-02-01'})).toMatchObject({status:'on_hold',serviceEndDate:'2999-02-01'})
+  expect((await db.query('SELECT count(*)::int n FROM internal_notes')).rows[0]).toEqual({n:2})
+})
+
+test('tenant, active membership and first service date restrictions remain enforced', async () => {
+  await expect(changeClientStatus({...input(),patientId:otherPatient})).rejects.toThrow('not authorized')
+  await db.query('UPDATE patients SET service_start_date=$1::date WHERE id=$2',['2999-01-02',patient])
+  await expect(changeClientStatus({...input(),endDate:'2999-01-01'})).rejects.toThrow('before the first service')
+  await db.query('UPDATE user_profiles SET is_active=false WHERE id=$1',[owner])
+  await expect(changeClientStatus(input())).rejects.toThrow('Forbidden')
+  expect((await db.query('SELECT count(*)::int n FROM internal_notes')).rows[0]).toEqual({n:0})
+})
+
+async function legacyPlan() {
+  const note = (await db.query<{id:string}>("INSERT INTO internal_notes(agency_id,subject_type,subject_id,content,created_by,is_status_reason) VALUES($1,'patient',$2,'Synthetic legacy reason',$3,true) RETURNING id",[agency,patient,owner])).rows[0]
+  await db.query("INSERT INTO patient_status_schedules(id,agency_id,patient_id,requested_by,request_id,expected_status,target_status,end_date,time_zone,reason_note_id) VALUES($1,$2,$3,$4,$5,'active','on_hold',current_date,'UTC',$6)",[id(200),agency,patient,owner,id(201),note.id])
 }
-async function makeDue(scheduleId: string) {
-  // Only the isolated synthetic superuser changes the fixture's clock boundary.
-  await db.query("UPDATE patient_status_schedules SET end_date=(clock_timestamp() AT TIME ZONE time_zone)::date WHERE id=$1", [scheduleId])
-}
 
-test('future change leaves the current patient active, writes a durable plan/reason, and replays without duplication', async () => {
-  const saved = await changeClientStatus(input())
-  expect(saved).toMatchObject({ status: 'active', serviceEndDate: null, scheduled: true })
-  expect(saved.pendingChange?.endDate).toBe(future())
-  expect((await db.query('SELECT status,service_end_date FROM patients WHERE id=$1', [patient])).rows[0]).toEqual({ status: 'active', service_end_date: null })
-  expect((await changeClientStatus(input())).pendingChange?.id).toBe(saved.pendingChange?.id)
-  expect((await db.query('SELECT count(*)::int n FROM patient_status_schedules')).rows[0]).toEqual({ n: 1 })
-  expect((await db.query('SELECT count(*)::int n FROM internal_notes')).rows[0]).toEqual({ n: 1 })
-  expect(JSON.stringify((await db.query('SELECT details FROM audit_log')).rows)).not.toContain('Synthetic protected reason')
-})
-
-test('worker applies only due changes with atomic history/audit and is idempotent', async () => {
-  const saved = await changeClientStatus(input())
-  expect(await worker()).toEqual({ examined_count: 0, applied_count: 0, skipped_count: 0 })
-  await makeDue(saved.pendingChange!.id)
-  expect(await worker()).toEqual({ examined_count: 1, applied_count: 1, skipped_count: 0 })
-  expect((await db.query('SELECT status,service_end_date::text FROM patients WHERE id=$1', [patient])).rows[0])
-    .toMatchObject({ status: 'on_hold', service_end_date: expect.any(String) })
-  expect((await db.query('SELECT state FROM patient_status_schedules')).rows[0]).toEqual({ state: 'applied' })
-  const count = (await db.query('SELECT count(*)::int n FROM internal_notes')).rows
-  expect(count).toEqual([{ n: 2 }])
-  expect(await worker()).toEqual({ examined_count: 0, applied_count: 0, skipped_count: 0 })
-  expect((await db.query('SELECT count(*)::int n FROM internal_notes')).rows).toEqual(count)
-})
-
-test('unhealthy worker and foreign-agency requests cannot create future plans', async () => {
-  await db.exec('DELETE FROM client_status_worker_health')
-  await expect(changeClientStatus(input())).rejects.toThrow('enabled and healthy')
-  await expect(changeClientStatus({ ...input(), patientId: otherPatient })).rejects.toThrow('not authorized')
-  expect((await db.query('SELECT count(*)::int n FROM patient_status_schedules')).rows[0]).toEqual({ n: 0 })
-})
-
-test.each(['requester','capability','client'])('due request with revoked or stale %s is retained for review without changing the patient', async reason => {
-  const saved = await changeClientStatus(input())
-  await makeDue(saved.pendingChange!.id)
-  if (reason === 'requester') await db.query('UPDATE user_profiles SET is_active=false WHERE id=$1', [owner])
-  if (reason === 'capability') await db.exec('UPDATE capability_catalog SET is_active=false')
-  if (reason === 'client') await db.query("UPDATE patients SET status='inactive' WHERE id=$1", [patient])
-  expect(await worker()).toEqual({ examined_count: 1, applied_count: 0, skipped_count: 1 })
-  expect((await db.query('SELECT state FROM patient_status_schedules')).rows[0]).toEqual({ state: reason === 'client' ? 'stale' : 'blocked' })
-})
-
-test('reviewed cancellation preserves patient status; blind replacement is rejected', async () => {
-  const saved = await changeClientStatus(input())
-  await expect(changeClientStatus({ ...input(), requestId: id(101) })).rejects.toThrow('needs review')
-  await cancelClientStatusSchedule(patient, saved.pendingChange!.id)
-  expect((await db.query('SELECT status FROM patients WHERE id=$1', [patient])).rows[0]).toEqual({ status: 'active' })
-  expect((await db.query('SELECT state FROM patient_status_schedules')).rows[0]).toEqual({ state: 'cancelled' })
-  expect(await worker()).toEqual({ examined_count: 0, applied_count: 0, skipped_count: 0 })
-})
-
-test('runtime roles cannot call owner processing or mutate planned dates/health directly', async () => {
-  const saved = await changeClientStatus(input())
-  await db.exec('SET SESSION AUTHORIZATION mycaresight_app')
+test('053 preserves legacy plans and history, but old workers and applications cannot apply/create them', async () => {
+  await legacyPlan()
+  await db.exec('BEGIN; SET LOCAL ROLE mycaresight_schema_owner')
+  await db.exec(readFileSync('scripts/migrations/053-manual-client-status-only.sql','utf8'))
+  const verification = await db.exec(readFileSync('scripts/migrations/053-verify-manual-client-status-only.sql','utf8'))
+  expect(Object.values(verification.at(-1)!.rows[0]).every(value=>value===true)).toBe(true)
+  await db.exec('COMMIT; SET SESSION AUTHORIZATION mycaresight_jobs')
   await expect(db.query('SELECT * FROM apply_due_client_status_schedules(100)')).rejects.toThrow()
-  await expect(db.query('UPDATE patient_status_schedules SET end_date=current_date WHERE id=$1', [saved.pendingChange!.id])).rejects.toThrow()
-  await expect(db.query('UPDATE client_status_worker_health SET last_seen_at=now()')).rejects.toThrow()
-  await db.exec('SET SESSION AUTHORIZATION postgres; SET SESSION AUTHORIZATION mycaresight_jobs')
-  await expect(db.query('SELECT content FROM internal_notes')).rejects.toThrow()
-  await expect(db.query("UPDATE patients SET status='inactive'")).rejects.toThrow()
-  await db.exec('SET SESSION AUTHORIZATION postgres; RESET ROLE')
+  await db.exec('SET SESSION AUTHORIZATION postgres; SET SESSION AUTHORIZATION mycaresight_app')
+  await expect(db.query("INSERT INTO patient_status_schedules(agency_id) VALUES($1)",[agency])).rejects.toThrow()
+  await db.exec('SET SESSION AUTHORIZATION postgres; SET ROLE mycaresight_schema_owner')
+  await expect(db.query('SELECT * FROM apply_due_client_status_schedules(100)')).rejects.toThrow('processing is retired')
+  await db.exec('RESET ROLE')
+  // Simulate an older body retaining execution access: its removed forced-RLS
+  // health policy still prevents any automatic status/date mutation.
+  const previous = readFileSync('scripts/migrations/051-scheduled-client-status.sql','utf8')
+  const from = previous.indexOf('CREATE FUNCTION public.apply_due_client_status_schedules(')
+  const to = previous.indexOf('REVOKE ALL ON FUNCTION public.apply_due_client_status_schedules',from)
+  await db.exec(previous.slice(from,to).replace('CREATE FUNCTION','CREATE OR REPLACE FUNCTION'))
+  await db.exec('GRANT EXECUTE ON FUNCTION public.apply_due_client_status_schedules(integer) TO mycaresight_jobs; SET SESSION AUTHORIZATION mycaresight_jobs')
+  await expect(db.query('SELECT * FROM apply_due_client_status_schedules(100)')).rejects.toThrow()
+  await db.exec('SET SESSION AUTHORIZATION postgres; BEGIN; SET LOCAL ROLE mycaresight_schema_owner')
+  await db.exec(readFileSync('scripts/migrations/053-manual-client-status-only.sql','utf8'))
+  await db.exec('COMMIT')
+  expect((await db.query('SELECT state FROM patient_status_schedules')).rows).toEqual([{state:'pending'}])
+  expect((await db.query('SELECT status FROM patients WHERE id=$1',[patient])).rows[0]).toEqual({status:'active'})
+  expect(await changeClientStatus({...input(),status:'inactive',endDate:'2999-01-01'})).toMatchObject({status:'inactive'})
+  expect((await db.query('SELECT state FROM patient_status_schedules')).rows).toEqual([{state:'pending'}])
+  expect((await db.query('SELECT count(*)::int n FROM internal_notes')).rows[0]).toEqual({n:2})
 })
 
-test.each([null, 0, 101])('worker refuses unbounded or invalid batch limit %s', async limit => {
-  await db.exec('SET SESSION AUTHORIZATION mycaresight_jobs')
-  try { await expect(db.query('SELECT * FROM public.apply_due_client_status_schedules($1::int)', [limit])).rejects.toThrow('bounded batch') }
-  finally { await db.exec('SET SESSION AUTHORIZATION postgres; RESET ROLE') }
+test('manual audit failure rolls back status, end date and permanent note', async () => {
+  await db.exec("CREATE FUNCTION synthetic_manual_audit_failure() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.details->>'operation'='change_client_status' THEN RAISE EXCEPTION 'Synthetic failure'; END IF; RETURN NEW; END $$; CREATE TRIGGER synthetic_manual_audit_failure BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION synthetic_manual_audit_failure()")
+  try { await expect(changeClientStatus(input())).rejects.toThrow('Synthetic failure') }
+  finally { await db.exec('DROP TRIGGER synthetic_manual_audit_failure ON audit_log; DROP FUNCTION synthetic_manual_audit_failure()') }
+  expect((await db.query('SELECT status,service_end_date FROM patients WHERE id=$1',[patient])).rows[0]).toEqual({status:'active',service_end_date:null})
+  expect((await db.query('SELECT count(*)::int n FROM internal_notes')).rows[0]).toEqual({n:0})
+  expect((await db.query('SELECT count(*)::int n FROM audit_log')).rows[0]).toEqual({n:0})
 })
 
-test('a reviewed replacement retains both reasons and only the latest plan remains pending', async () => {
-  const original = await changeClientStatus(input())
-  const replacement = await changeClientStatus({ ...input(), requestId: id(101), expectedScheduleId: original.pendingChange!.id, status: 'inactive' })
-  expect(replacement).toMatchObject({ status: 'active', scheduled: true, pendingChange: { targetStatus: 'inactive' } })
-  expect((await db.query('SELECT state FROM patient_status_schedules ORDER BY created_at,id')).rows).toEqual([{ state: 'cancelled' }, { state: 'pending' }])
-  expect((await db.query('SELECT count(*)::int n FROM internal_notes')).rows[0]).toEqual({ n: 3 })
-  await expect(changeClientStatus(input())).rejects.toThrow('replaced or cancelled')
-})
-
-test('future calendar dates become midnight in their reviewed zone, including daylight-saving offsets', async () => {
-  const winter = await changeClientStatus({ ...input(), endDate: '2999-01-15', timeZone: 'America/Los_Angeles' })
-  expect(winter.pendingChange?.effectiveAt).toBe('2999-01-15T08:00:00.000Z')
-  const summer = await changeClientStatus({ ...input(), requestId: id(101), expectedScheduleId: winter.pendingChange!.id,
-    endDate: '2999-07-15', timeZone: 'America/Los_Angeles' })
-  expect(summer.pendingChange?.effectiveAt).toBe('2999-07-15T07:00:00.000Z')
-  expect(summer.status).toBe('active')
-})
-
-test('a first service date changed after planning blocks the due change without rewriting the client', async () => {
-  const saved = await changeClientStatus(input())
-  await makeDue(saved.pendingChange!.id)
-  await db.query('UPDATE patients SET service_start_date=$1::date WHERE id=$2', [future(), patient])
-  expect(await worker()).toEqual({ examined_count: 1, applied_count: 0, skipped_count: 1 })
-  expect((await db.query('SELECT state,result_code FROM patient_status_schedules')).rows[0]).toEqual({ state: 'blocked', result_code: 'START_AFTER_END' })
-  expect((await db.query('SELECT status,service_end_date FROM patients WHERE id=$1', [patient])).rows[0]).toEqual({ status: 'active', service_end_date: null })
-})
-
-test('a worker audit failure rolls back status, dates, notes, schedule state and heartbeat', async () => {
-  const saved = await changeClientStatus(input())
-  await makeDue(saved.pendingChange!.id)
-  const oldHealth = (await db.query('SELECT last_seen_at FROM client_status_worker_health')).rows
-  await db.exec(`CREATE FUNCTION synthetic_status_audit_failure() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
-    IF NEW.details->>'operation'='apply_scheduled_client_status' THEN RAISE EXCEPTION 'Synthetic failure'; END IF; RETURN NEW; END $$;
-    CREATE TRIGGER synthetic_status_audit_failure BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION synthetic_status_audit_failure()`)
-  try { await expect(worker()).rejects.toThrow('Synthetic failure') }
-  finally { await db.exec('DROP TRIGGER synthetic_status_audit_failure ON audit_log; DROP FUNCTION synthetic_status_audit_failure()') }
-  expect((await db.query('SELECT status,service_end_date FROM patients WHERE id=$1', [patient])).rows[0]).toEqual({ status: 'active', service_end_date: null })
-  expect((await db.query('SELECT state FROM patient_status_schedules')).rows[0]).toEqual({ state: 'pending' })
-  expect((await db.query('SELECT count(*)::int n FROM internal_notes')).rows[0]).toEqual({ n: 1 })
-  expect((await db.query('SELECT last_seen_at FROM client_status_worker_health')).rows).toEqual(oldHealth)
-})
 })

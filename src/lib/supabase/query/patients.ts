@@ -373,10 +373,6 @@ export async function getPatientByIdAndAgencyId(patientId: string, agencyId: str
         p.street_address,p.city,p.state,p.zip_code,p.phone_number,p.email_address,p.login_access,
         p.initial_assessment_date,p.service_start_date,p.service_end_date,
         ${firstRecordedClientServiceDate()} AS first_visit_date,
-        (SELECT json_build_object('id',s.id,'targetStatus',s.target_status,'endDate',s.end_date,'timeZone',s.time_zone,
-          'effectiveAt',s.effective_at,'state',s.state,'resultCode',s.result_code)
-          FROM public.patient_status_schedules s WHERE s.agency_id=p.agency_id AND s.patient_id=p.id
-            AND s.state IN ('pending','blocked','stale') LIMIT 1) AS scheduled_status,
         (SELECT json_build_object('street_address',pa.street_address,'city',pa.city,'state',pa.state,'zip_code',pa.zip_code)
           FROM public.patient_addresses pa WHERE pa.patient_id=p.id AND pa.agency_id=p.agency_id AND pa.is_primary
           ORDER BY pa.id LIMIT 1) AS primary_address,

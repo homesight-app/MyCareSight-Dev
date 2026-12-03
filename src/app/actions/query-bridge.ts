@@ -10,6 +10,7 @@ import { withAuthorizedApplication } from '@/lib/repositories/application-access
 import { CACHE_TAG_AGENCY_CLIENT_DETAIL } from '@/lib/cache-tags'
 import { withClientCarePlanAccess } from '@/lib/repositories/client-care-plan-access'
 import { requireAgencyCapability } from '@/lib/feature-access'
+import {updatePersonalProfile} from '@/app/actions/users'
 
 export type {
   PatientAdlDayScheduleUpsert,
@@ -589,5 +590,11 @@ export async function getUserProfileFull(...args: Parameters<typeof q.getUserPro
 }
 
 export async function updateUserProfile(...args: Parameters<typeof q.updateUserProfile>) {
-  return ctx(() => q.updateUserProfile(...args))
+  const session=await getSession()
+  const [id,data]=args
+  if(!session||id!==session.user.id||!data||Object.keys(data).some(key=>!['full_name','updated_at'].includes(key))){
+    return {data:null,error:{message:'Profile updates require the current account and approved fields. Refresh this page.'}}
+  }
+  const result=await updatePersonalProfile({fullName:data.full_name??session.profile?.full_name??''})
+  return {data:result.data,error:result.error?{message:result.error}:null}
 }

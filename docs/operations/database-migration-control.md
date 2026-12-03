@@ -1,5 +1,7 @@
 # Database Migration Control
 
+Managed migration 055 adds agency-managed employment fields and write guards to the existing private personnel boundary. It follows pending 054 (verified account email changes), uses the same transactional runner/verifier/checksum ledger, and performs no automatic employment-date backfill. See [profile and personnel acceptance](user-email-change.md#unified-profile-and-agency-people-editing). Neither migration was applied to a hosted database by this local implementation.
+
 Status: Phase 3 UAT workflow gate prepared locally. Development and UAT operator rehearsals passed; the workflow change is not deployed until its environment configuration is completed and the reviewed branch is merged.
 
 Development ownership-bootstrap acceptance completed on 2026-11-03. The final verifier passed every role, membership, ownership, extension, and runtime-isolation assertion. A direct `psql` login as `mycaresight_migrator` successfully used explicit `SET LOCAL ROLE mycaresight_schema_owner`, and the synthetic application smoke test passed. Migrations 038 through 040 were subsequently applied and verified manually in Development and UAT; GitHub database-writing automation remains disabled.
@@ -19,6 +21,8 @@ If the Development rehearsal reveals a regression after commit, run `001-rollbac
 The migration-control boundary replaces manual guesses about missing SQL with an ordered, checksummed manifest and an append-only database ledger. It is provider-neutral and uses the existing PostgreSQL driver. It must never log connection strings, database contents, PHI, or SQL result data beyond migration metadata.
 
 ## Files and commands
+
+Managed migration **054** adds verified self-service and administrator login-email changes. It creates authentication request metadata, restricted grants, cancellation triggers and durable rate-limit scopes, with an in-transaction verifier. Apply it through this runner before deploying the matching application. See [the email-change operations guide](user-email-change.md) for acceptance and rollback; no separately applied email-change SQL is needed.
 
 - `scripts/database-migrations/manifest.json` records the immutable legacy inventory digest and managed migrations beginning with 038.
 - `scripts/migrations/038-database-migration-ledger.sql` creates the append-only ledger.

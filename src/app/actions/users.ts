@@ -1,6 +1,8 @@
 'use server'
 
 import { z } from 'zod'
+import {managedUserProfileSchema} from '@/lib/schemas/email-change'
+import {personalProfileUpdateSchema} from '@/lib/schemas/profile'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { revalidatePath } from 'next/cache'
 import * as q from '@/lib/supabase/query'
@@ -11,6 +13,7 @@ import { setUserPasswordSchema, type SetUserPasswordFormData } from '@/lib/schem
 import { zodErrorToFieldErrors } from '@/lib/validation'
 import { sendInvitationEmail } from '@/lib/email'
 import sql, { withUserContext } from '@/db'
+import {synchronizeAccountContacts} from '@/lib/repositories/person-account-identity'
 
 const createUserAccountSchema = z.object({
   email: z.string().email('Invalid email address'),
@@ -40,49 +43,56 @@ const createStaffSchema = z.object({
 
 export async function updatePersonalProfile(payload: {
   fullName: string
-  phone: string | null
-  jobTitle: string | null
-  department: string | null
-  workLocation: string | null
-  startDate: string | null
+  phone?: string | null
 }) {
   const session = await getSession()
   if (!session) return { error: 'Not authenticated', data: null }
 
-  const userId = session.user.id
-  const role = session.profile?.role
-  const now = new Date().toISOString()
-
-  try {
-    await sql`
-      UPDATE user_profiles SET ${sql({
-        full_name: payload.fullName,
-        phone: payload.phone,
-        job_title: payload.jobTitle,
-        department: payload.department,
-        work_location: payload.workLocation,
-        start_date: payload.startDate,
-        updated_at: now,
-      })} WHERE id = ${userId}
-    `
-
-    const { first_name, last_name } = parseFullName(payload.fullName)
-    if (role === 'company_owner') {
-      await sql`UPDATE agency_admins SET ${sql({ contact_name: payload.fullName, contact_phone: payload.phone, updated_at: now })} WHERE user_id = ${userId}`
-    } else if (role === 'care_coordinator') {
-      await sql`UPDATE care_coordinators SET ${sql({ first_name, last_name, updated_at: now })} WHERE user_id = ${userId}`
-    } else if (role === 'staff_member') {
-      await sql`UPDATE caregiver_members SET ${sql({ first_name, last_name, phone: payload.phone, updated_at: now })} WHERE user_id = ${userId}`
-    } else if (role === 'expert') {
-      await sql`UPDATE licensing_experts SET ${sql({ first_name, last_name, updated_at: now })} WHERE user_id = ${userId}`
+  const parsed = personalProfileUpdateSchema.safeParse(payload)
+  if (!parsed.success)
+    return {
+      error: 'Check your profile details.',
+      data: null,
+      fieldErrors: zodErrorToFieldErrors(parsed.error),
     }
-
-    revalidatePath('/pages/agency/profile')
-    revalidatePath('/pages/caregiver/profile')
-    revalidatePath('/pages/expert/profile')
+  const userId = session.user.id
+  try {
+    await withUserContext(userId, '', null, async () => {
+      const [current] = await sql<
+        { role: string; agency_id: string | null }[]
+      >`SELECT role,agency_id FROM public.user_profiles
+        WHERE id=${userId}::uuid AND is_active=true FOR UPDATE`
+      if (!current) throw new Error('Profile unavailable')
+      if (AGENCY_SCOPED_ROLES.has(current.role)) {
+        const [member] =
+          await sql`SELECT 1 FROM public.user_agency_roles WHERE user_id=${userId}::uuid
+          AND agency_id=${current.agency_id}::uuid AND role=${current.role} AND status='active' LIMIT 1`
+        if (!member) throw new Error('Membership unavailable')
+      }
+      await sql`SELECT set_config('app.current_user_role',${current.role},true),set_config('app.current_agency_id',${current.agency_id ?? ''},true)`
+      const d = parsed.data,
+        now = new Date().toISOString()
+      const values={full_name:d.fullName,updated_at:now,...(d.phone!==undefined?{phone:d.phone}:{})}
+      const changed =
+        await sql`UPDATE public.user_profiles SET ${sql(values)} WHERE id=${userId}::uuid RETURNING id`
+      if (changed.length !== 1) throw new Error('Profile update not recorded')
+      await synchronizeAccountContacts(userId,['full_name',...(d.phone!==undefined?['phone' as const]:[])])
+      await sql`INSERT INTO public.audit_log(table_name,record_id,action,performed_by_user_id,details)
+        VALUES('user_profiles',${userId}::uuid,'UPDATE',${userId}::uuid,${JSON.stringify({ operation: 'self_profile_update', changed_fields: Object.keys(values).filter((key) => key !== 'updated_at') })}::jsonb)`
+    })
+    for (const route of [
+      '/pages/admin/profile',
+      '/pages/agency/profile',
+      '/pages/caregiver/profile',
+      '/pages/expert/profile',
+    ])
+      revalidatePath(route)
     return { error: null, data: { success: true } }
-  } catch (err: unknown) {
-    return { error: err instanceof Error ? err.message : 'Failed to update profile', data: null }
+  } catch {
+    return {
+      error: 'Unable to save your profile. Refresh before retrying.',
+      data: null,
+    }
   }
 }
 
@@ -206,12 +216,14 @@ export async function updateUserProfileAction(
   if (!session) return { error: 'Not authenticated', data: null }
   if (session.profile?.role !== 'admin') return { error: 'Forbidden', data: null }
 
-  if (payload.role && session.user.id === userId) {
-    return { error: 'You cannot change your own role.', data: null }
-  }
+  const parsed=managedUserProfileSchema.safeParse(payload)
+  if(!z.uuid().safeParse(userId).success||!parsed.success)return {error:'Check the user details.',data:null,fieldErrors:parsed.success?{}:zodErrorToFieldErrors(parsed.error)}
+  payload=parsed.data
 
   try {
     const result = await withUserContext(session.user.id, 'admin', null, async () => {
+      const [actor]=await sql<{id:string}[]>`SELECT id FROM public.user_profiles WHERE id=${session.user.id}::uuid AND role='admin' AND is_active=true`
+      if(!actor)return {error:'Forbidden',data:null}
       const now = new Date().toISOString()
       const [current] = await sql<{
         id: string
@@ -235,12 +247,8 @@ export async function updateUserProfileAction(
         ? (payload.agencyId !== undefined ? payload.agencyId : current.agency_id)
         : null
 
-      if (newEmail !== current.email) {
-        const [emailExists] = await sql<{ id: string }[]>`
-          SELECT id FROM user_profiles WHERE lower(email) = lower(${newEmail}) AND id != ${userId} LIMIT 1
-        `
-        if (emailExists) return { error: 'A user with this email already exists.', data: null }
-      }
+      if(session.user.id===userId&&newRole!==current.role)return {error:'You cannot change your own role.',data:null}
+      if(newEmail!==current.email.toLowerCase().trim())return {error:'Email changes require confirmation. Use Change login email.',data:null}
 
       const updates: Record<string, unknown> = { updated_at: now }
       const changes: { field: string; old: string | null; new: string | null }[] = []
@@ -248,12 +256,6 @@ export async function updateUserProfileAction(
       if (newFullName !== current.full_name) {
         updates.full_name = newFullName
         changes.push({ field: 'full_name', old: current.full_name, new: newFullName })
-      }
-      if (newEmail !== current.email) {
-        updates.email = newEmail
-        updates.invite_token = null
-        updates.invite_token_expires_at = null
-        changes.push({ field: 'email', old: current.email, new: newEmail })
       }
       if (newRole !== current.role) {
         updates.role = newRole
@@ -291,6 +293,8 @@ export async function updateUserProfileAction(
         })
       }
 
+      if(changes.some(change=>change.field==='full_name'))await synchronizeAccountContacts(userId,['full_name'])
+
       const roleChange = changes.find(change => change.field === 'role')
       const agencyChange = changes.find(change => change.field === 'agency_id')
       const { error: auditErr } = await q.insertAuditLog({
@@ -318,7 +322,7 @@ export async function updateUserProfileAction(
     revalidatePath('/pages/expert/profile')
     return result
   } catch (err) {
-    return { error: err instanceof Error ? err.message : 'Failed to update user', data: null }
+    return { error: 'Unable to save user changes. Refresh before retrying.', data: null }
   }
 }
 
@@ -348,6 +352,8 @@ export async function setUserPassword(
     )
     if (!managesAgency) return { success: false, error: 'Forbidden' }
   }
+
+  if (userId === session.user.id) return { success: false, error: 'Use Change Password with your current password for your own account.' }
 
   const idResult = z.string().uuid().safeParse(userId)
   if (!idResult.success) return { success: false, error: 'User not found' }
@@ -689,6 +695,7 @@ export async function createUserAccount(
     const { data: existingProfile } = await q.getUserProfileByEmail(normalizedEmail)
 
     if (existingProfile) {
+      if (existingProfile.id === session.user.id) return { error: 'Use Change Password with your current password for your own account.', data: null }
       const passwordHash = await hashPassword(password)
       await sql`
         UPDATE user_profiles
@@ -837,6 +844,7 @@ export async function createAgencyAdminAccount(
     const [existingProfile] = await sql<{ id: string }[]>`SELECT id FROM user_profiles WHERE email = ${normalizedEmail} LIMIT 1`
 
     if (existingProfile) {
+      if (existingProfile.id === session.user.id) return { error: 'Use Change Password with your current password for your own account.', data: null }
       const [existingAdmin] = await sql<{ id: string }[]>`SELECT id FROM agency_admins WHERE user_id = ${existingProfile.id} LIMIT 1`
       if (!existingAdmin) {
         await sql`INSERT INTO agency_admins ${sql({
@@ -923,6 +931,7 @@ export async function createStaffUserAccount(
     const [existingProfile] = await sql<{ id: string }[]>`SELECT id FROM user_profiles WHERE email = ${normalizedEmail} LIMIT 1`
 
     if (existingProfile) {
+      if (existingProfile.id === session.user.id) return { error: 'Use Change Password with your current password for your own account.', data: null }
       const passwordHash = await hashPassword(tempPassword)
       await sql`UPDATE user_profiles SET password_hash = ${passwordHash}, updated_at = ${new Date().toISOString()} WHERE id = ${existingProfile.id}`
       await sendInvitationEmail(normalizedEmail, fullName, tempPassword, agencyName)

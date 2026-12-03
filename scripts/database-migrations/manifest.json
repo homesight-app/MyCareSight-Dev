@@ -317,6 +317,44 @@
         "production",
         "environment-base"
       ]
+    },
+    {
+      "id": "054",
+      "name": "verified-user-email-change",
+      "file": "054-verified-user-email-change.sql",
+      "verifier": "054-verify-verified-user-email-change.sql",
+      "checksumSha256": "0104d4532a7f700a2197be372f974b3261affe7090b9728e273d5905d745bbbf",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": []
+      },
+      "environments": [
+        "development",
+        "uat",
+        "production-staging",
+        "production",
+        "environment-base"
+      ]
+    },
+    {
+      "id": "055",
+      "name": "agency-managed-employment",
+      "file": "055-agency-managed-employment.sql",
+      "verifier": "055-verify-agency-managed-employment.sql",
+      "checksumSha256": "d69fbb9d89657a9a5a3501989b0c4472c8c5553944b1a811402c1d5b64412d8c",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": []
+      },
+      "environments": [
+        "development",
+        "uat",
+        "production-staging",
+        "production",
+        "environment-base"
+      ]
     }
   ]
 }

@@ -1,4 +1,6 @@
 /** @jest-environment node */
+jest.mock('@/lib/repositories/person-account-identity',()=>({synchronizeAccountContacts:jest.fn()}))
+
 
 import sql, { withUserContext } from '@/db'
 import { getSession } from '@/lib/auth'
@@ -39,6 +41,12 @@ beforeEach(() => {
     profile: { role: 'admin' },
   } as Awaited<ReturnType<typeof getSession>>)
   jest.mocked(hashPassword).mockResolvedValue('$argon2id$synthetic')
+})
+
+test('administrators cannot bypass their own current-password check through Reset Password', async () => {
+  await expect(setUserPassword(ACTOR_ID, {password:'synthetic-password',confirmPassword:'synthetic-password'})).resolves.toMatchObject({success:false,error:expect.stringContaining('current password')})
+  expect(hashPassword).not.toHaveBeenCalled()
+  expect(mockSql).not.toHaveBeenCalled()
 })
 
 test('sets an eligible account password and clears only its account lockout', async () => {

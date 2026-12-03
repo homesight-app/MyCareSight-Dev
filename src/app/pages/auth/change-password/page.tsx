@@ -2,30 +2,14 @@
 
 import { useState, useEffect } from 'react'
 import { useRouter } from 'next/navigation'
-import { useSession } from 'next-auth/react'
+import { useSession, signOut } from 'next-auth/react'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
-import * as z from 'zod'
+import {changePasswordFormSchema, type ChangePasswordFormData} from '@/lib/schemas/user'
 import { Lock, ArrowLeft } from 'lucide-react'
 import Link from 'next/link'
 import { changePasswordAction } from '@/app/actions/auth'
 
-const changePasswordSchema = z
-  .object({
-    currentPassword: z.string().min(1, 'Current password is required'),
-    newPassword: z.string().min(6, 'Password must be at least 6 characters'),
-    confirmPassword: z.string().min(6, 'Please confirm your password'),
-  })
-  .refine((data) => data.newPassword === data.confirmPassword, {
-    message: "Passwords don't match",
-    path: ['confirmPassword'],
-  })
-  .refine((data) => data.currentPassword !== data.newPassword, {
-    message: 'New password must be different from current password',
-    path: ['newPassword'],
-  })
-
-type ChangePasswordFormData = z.infer<typeof changePasswordSchema>
 
 export default function ChangePasswordPage() {
   const router = useRouter()
@@ -39,7 +23,8 @@ export default function ChangePasswordPage() {
     handleSubmit,
     formState: { errors },
   } = useForm<ChangePasswordFormData>({
-    resolver: zodResolver(changePasswordSchema),
+    resolver: zodResolver(changePasswordFormSchema),
+    mode: 'onBlur',
   })
 
   useEffect(() => {
@@ -67,13 +52,7 @@ export default function ChangePasswordPage() {
       setSuccess(true)
       setIsLoading(false)
 
-      setTimeout(() => {
-        let redirectPath = '/pages/agency'
-        if (userRole === 'admin') redirectPath = '/pages/admin'
-        else if (userRole === 'expert') redirectPath = '/pages/expert/clients'
-        else if (userRole === 'staff_member') redirectPath = '/pages/caregiver'
-        router.push(redirectPath)
-      }, 2000)
+      await signOut({ callbackUrl: '/pages/auth/login?passwordChanged=true' })
     } catch {
       setError('An unexpected error occurred. Please try again.')
       setIsLoading(false)
@@ -101,7 +80,7 @@ export default function ChangePasswordPage() {
         </div>
 
         <div className="bg-white rounded-2xl sm:rounded-3xl shadow-2xl p-6 sm:p-8 border border-gray-100">
-          <form onSubmit={handleSubmit(onSubmit)} className="space-y-6">
+          <form noValidate onSubmit={handleSubmit(onSubmit)} className="space-y-6">
             {error && (
               <div className="bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-xl text-sm">
                 {error}
@@ -122,6 +101,8 @@ export default function ChangePasswordPage() {
                 </div>
                 <input
                   id="currentPassword"
+                  autoComplete="current-password"
+                  aria-invalid={!!errors.currentPassword}
                   type="password"
                   {...register('currentPassword')}
                   placeholder="Enter current password"
@@ -144,6 +125,8 @@ export default function ChangePasswordPage() {
                 </div>
                 <input
                   id="newPassword"
+                  autoComplete="new-password"
+                  aria-invalid={!!errors.newPassword}
                   type="password"
                   {...register('newPassword')}
                   placeholder="Enter new password"
@@ -155,7 +138,7 @@ export default function ChangePasswordPage() {
                   {errors.newPassword.message}
                 </p>
               )}
-              <p className="mt-1 text-xs text-gray-500">Must be at least 6 characters</p>
+              <p className="mt-1 text-xs text-gray-500">Must be at least 8 characters</p>
             </div>
             <div>
               <label htmlFor="confirmPassword" className="block text-sm font-semibold text-gray-700 mb-2">
@@ -167,6 +150,8 @@ export default function ChangePasswordPage() {
                 </div>
                 <input
                   id="confirmPassword"
+                  autoComplete="new-password"
+                  aria-invalid={!!errors.confirmPassword}
                   type="password"
                   {...register('confirmPassword')}
                   placeholder="Confirm new password"

@@ -249,6 +249,21 @@ Migration 052 adds only `INSERT(is_status_reason)` for `mycaresight_app`, retain
 
 For a UAT status-save failure, confirm that the matching deployment applied 052. The read-only catalog check `SELECT has_column_privilege('mycaresight_app','public.internal_notes','is_status_reason','INSERT') AS status_reason_insert_allowed;` exposes no record data. New server diagnostics use `[database]` with fixed stages `client-status-note`, `client-status-update`, `client-status-audit`, etc., and allowlisted SQL/transport codes. A 42501 note-stage event identifies a permission failure; unknown failures stay unclassified. Never share reason text, SQL parameters, client IDs, request payloads or raw errors. Business mutations are not retried automatically.
 
+## Migration test runner ownership
+
+`scripts/database-migrations/*.test.mjs` uses Node's test runner and must not be transformed or collected as a second Jest suite. `jest.config.ts` excludes only those Node-runner files; `src/_tests_/migration-supersession.test.ts` still launches the suite with `node --test`, asserts successful execution and checks its 17 passing cases. The full CI command includes that wrapper. The synthetic 047 runner harness exposes the actual migration-control module exports, overriding only synthetic target configuration and intentional verifier failure, so new CLI imports do not silently drift from a hand-maintained partial mock.
+
+For a local CI check in PowerShell:
+
+```powershell
+npm.cmd run test:ci -- --runInBand
+npm.cmd run typecheck
+npm.cmd run lint
+npm.cmd run db:migrations:validate
+```
+
+`--runInBand` limits local test concurrency; it does not narrow test selection. These checks use synthetic fixtures/offline migration validation, do not apply migrations to Neon and do not change a ledger. A failed PR check requires committing/pushing the corrected test/configuration files so GitHub tests the new commit; rerunning an unchanged failing commit does not include local fixes. Reverting this test-only correction requires no application or database rollback.
+
 ## GitHub enablement gate
 
 Do not extend `db:migrations:apply` to protected staging or production jobs until:

@@ -12,7 +12,7 @@ import ClientStatusModal from "@/components/ClientStatusModal";
 import { CLIENT_STATUSES, clientStatusLabel } from "@/lib/client-status";
 import type { ClientsListPatient } from "@/lib/map-inserted-patient-to-list-row";
 import { patientFullName } from "@/lib/patient-name";
-import { recordBranchLabel } from "@/lib/agency-branches";
+import { recordBranchLabel, branchOptionLabel } from "@/lib/agency-branches";
 import type { ClientListQuery, ClientListSortKey } from "@/lib/client-list";
 import { useAgencyBranchOptions } from "@/hooks/useAgencyBranchOptions";
 
@@ -254,8 +254,7 @@ export default function ClientsContent({
             { value: "", label: "All branches" },
             ...choices.map((branch) => ({
               value: branch.id,
-              label:
-                branch.name + (branch.status !== "active" ? " (inactive)" : ""),
+              label: branchOptionLabel(branch),
             })),
             ...(query.branch &&
             !choices.some((branch) => branch.id === query.branch)

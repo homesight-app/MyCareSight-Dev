@@ -8,6 +8,7 @@ import { execFileSync } from 'node:child_process'
 
 let directory: string, bundle: string, css: string
 test.beforeAll(async () => {
+  test.setTimeout(90000)
   const cache = path.resolve('node_modules/.cache')
   fs.mkdirSync(cache, { recursive: true })
   directory = fs.mkdtempSync(path.join(cache, 'go-live-intake-'))
@@ -38,7 +39,7 @@ test.beforeAll(async () => {
     export async function getActiveAgencyOptionsAction(){return {data:[]}}
     export async function getAgencyLeadStagesAction(){return {data:[{key:'new',label:'New'}]}}
     export async function getPeopleForAgency(){return {keyStaff:[]}}
-    export async function branchOptionsAction(){window.intakeReview.options++;return {success:true,data:[{id:id(1),name:'Main',status:'active',is_default:true},{id:id(2),name:'West',status:'active',is_default:false}]}}
+    export async function branchOptionsAction(){window.intakeReview.options++;return {success:true,data:[{id:id(1),name:'Main',status:'active',is_default:true},...(window.intakeReview.singleBranch?[]:[{id:id(2),name:'West',status:'active',is_default:false}])]}}
     export async function createAgencyLeadStageAction(){return {success:false,error:'Synthetic unused action'}}
     export async function updateAgencyLeadStageAction(){return {success:true}}
     export async function deleteAgencyLeadStageAction(){return {success:true}}
@@ -55,7 +56,7 @@ test.beforeAll(async () => {
     const stageBase={color:'bg-gray-100 text-gray-600',is_entry:false,is_won:false,is_lost:false};
     const stages=[{...stageBase,id:'entry',key:'new',label:'New',sort_order:0,is_entry:true},{...stageBase,id:'contacted',key:'contacted',label:'Contacted',sort_order:10},{...stageBase,id:'quoted',key:'quoted',label:'Quoted',sort_order:20},{...stageBase,id:'won',key:'closed_signed',label:'Closed - Won',sort_order:90,is_won:true},{...stageBase,id:'lost',key:'closed_not_signed',label:'Closed - Lost',sort_order:91,is_lost:true}];
     function StatusHarness(){const [open,setOpen]=React.useState(false);return React.createElement('div',null,React.createElement('button',{onClick:()=>setOpen(true)},'Change status'),open?React.createElement(StatusModal,{patientId:id(10),currentStatus:'in_progress',onClose:()=>setOpen(false),onSaved:status=>{window.intakeReview.savedStatus=status;setOpen(false)}}):null)}
-    window.mountLeadTable=baseline=>root.render(React.createElement(baseline?BaselineLeadTable:LeadTable,{key:String(baseline),leads:[{...lead,lead_type:'patient',status:'active',created_at:'2026-01-01T00:00:00Z',lead_owner_id:null,proposal_sent_date:null}],context:{...AGENCY_LEAD_CONTEXT,agencyId:id(21)},branchesEnabled:true,initialSearch:'Synthetic',initialServiceType:'other',initialSource:'Phone'}));
+    window.mountLeadTable=(baseline,seeded=false)=>root.render(React.createElement(baseline?BaselineLeadTable:LeadTable,{key:String(baseline),leads:[{...lead,lead_type:'patient',status:'active',created_at:'2026-01-01T00:00:00Z',lead_owner_id:null,proposal_sent_date:null}],context:{...AGENCY_LEAD_CONTEXT,agencyId:id(21)},branchesEnabled:true,initialBranchOptions:seeded?{success:true,data:[{id:id(1),name:'Main',status:'active',is_default:true},{id:id(2),name:'West',status:'active',is_default:false}]}:undefined,initialSearch:'Synthetic',initialServiceType:'other',initialSource:'Phone'}));
     window.mountStatus=()=>root.render(React.createElement(StatusHarness));
     window.mountLeadDetail=()=>root.render(React.createElement(LeadDetail,{lead:{...lead,lead_type:'patient',agency_id:id(21),status:'active',created_at:'2026-01-01T00:00:00Z',stage:'closed_signed'},context:AGENCY_LEAD_CONTEXT,notes:[],tasks:[],documents:[],currentUserId:id(20)}));
     window.mountIntake=mode=>root.render(mode.startsWith('stages')?React.createElement(mode==='stages-baseline'?BaselineStages:StageSettings,{key:mode,agencyId:id(21),initialStages:stages}):mode.startsWith('lead')?React.createElement(Lead,{key:mode,isOpen:true,onClose:done,onSuccess:done,context:AGENCY_LEAD_CONTEXT,branchesEnabled:true,canEditBranch:true,editLead:mode==='lead-edit'?lead:null}):React.createElement(mode==='client-baseline'?Baseline:Client,{key:mode,isOpen:true,onClose:done,onSuccess:done}));
@@ -88,6 +89,25 @@ test.beforeEach(async ({ page }) => {
   await page.goto('https://app.example.test/')
   await page.addStyleTag({ content: css })
   await page.addScriptTag({ content: bundle })
+})
+
+test('server-seeded lead table and Add Lead share choices without a browser branch read', async ({ page }) => {
+  await page.evaluate(() => (window as any).mountLeadTable(false, true))
+  await expect(page.getByRole('combobox', { name: 'Filter leads by branch' })).toBeEnabled()
+  await expect(page.getByRole('combobox', { name: 'Filter leads by branch' }).locator('option')).toHaveText(['All branches', 'Main (default)', 'West'])
+  await expect(page.getByText('Loading branch choices…')).toHaveCount(0)
+  await page.getByRole('button', { name: 'Add Lead', exact: true }).focus()
+  await page.keyboard.press('Enter')
+  await expect(page.getByLabel('Branch', { exact: true })).toHaveValue('96000000-0000-4000-8000-000000000001')
+  await page.getByLabel('First Name').fill('Synthetic')
+  await page.getByLabel('Last Name').fill('Lead')
+  await page.getByLabel('Branch', { exact: true }).focus()
+  await page.keyboard.press('End'); await page.keyboard.press('Enter')
+  await expect(page.getByLabel('Branch', { exact: true })).toHaveValue('96000000-0000-4000-8000-000000000002')
+  await page.getByRole('button', { name: 'Add Lead', exact: true }).last().click()
+  await expect.poll(() => page.evaluate(() => (window as any).intakeReview.writes.length)).toBe(1)
+  expect(await page.evaluate(() => (window as any).intakeReview.options)).toBe(0)
+  expect(await page.evaluate(() => (window as any).intakeReview.writes[0])).toMatchObject({ kind: 'lead', data: { branchId: '96000000-0000-4000-8000-000000000002' } })
 })
 
 test('client intake accepts names alone and keyboard submission', async ({ page }) => {
@@ -130,6 +150,8 @@ test('supplied invalid email is associated inline; a server error keeps entered 
 test('lead creation selects an agency branch using the keyboard without a Price field', async ({ page }) => {
   await page.evaluate(() => (window as any).mountIntake('lead'))
   await expect(page.getByLabel(/^Branch/)).toBeEnabled()
+  await expect(page.getByLabel('Branch', { exact: true })).toHaveValue('96000000-0000-4000-8000-000000000001')
+  await expect(page.getByLabel('Branch', { exact: true }).locator('option')).toHaveText(['Main (default)','West'])
   await page.getByLabel('First Name').fill('Synthetic')
   await page.getByLabel('Last Name').fill('Lead')
   await page.getByLabel('Branch', { exact: true }).focus()
@@ -140,6 +162,20 @@ test('lead creation selects an agency branch using the keyboard without a Price 
   expect(await page.evaluate(() => (window as any).intakeReview.writes[0])).toMatchObject({ kind: 'lead', data: { branchId: '96000000-0000-4000-8000-000000000002' } })
   expect(await page.evaluate(() => (window as any).intakeReview.writes[0].data)).not.toHaveProperty('price')
   expect(await page.evaluate(() => (window as any).intakeReview.options)).toBe(1)
+})
+
+test('single-branch intake shows and submits the actual default once',async({page})=>{
+  await page.evaluate(()=>{(window as any).intakeReview.singleBranch=true;(window as any).mountIntake('lead')})
+  const branch=page.getByLabel('Branch',{exact:true})
+  await expect(branch).toHaveValue('96000000-0000-4000-8000-000000000001')
+  await expect(branch.locator('option')).toHaveText(['Main (default)'])
+  await page.screenshot({path:path.resolve('node_modules/.cache/synthetic-single-branch-lead.png')})
+  await page.getByLabel('First Name').fill('Synthetic')
+  await page.getByLabel('Last Name').fill('Lead')
+  await page.getByRole('button',{name:'Add Lead',exact:true}).focus()
+  await page.keyboard.press('Enter')
+  await expect.poll(()=>page.evaluate(()=>(window as any).intakeReview.writes.length)).toBe(1)
+  expect(await page.evaluate(()=>(window as any).intakeReview.writes[0])).toMatchObject({kind:'lead',data:{branchId:'96000000-0000-4000-8000-000000000001'}})
 })
 
 test('existing agency lead preserves its stored Price by omitting it from edits', async ({ page }) => {

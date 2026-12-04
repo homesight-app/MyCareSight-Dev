@@ -158,8 +158,22 @@ test('the agency list Add Lead entry point passes branch availability to its exi
   await waitFor(() => expect(branchOptionsAction).toHaveBeenCalledTimes(1))
   fireEvent.click(screen.getByRole('button', { name: 'Add Lead' }))
   await waitFor(() => expect(screen.getByLabelText('Branch')).toBeEnabled())
-  expect(branchOptionsAction).toHaveBeenCalledTimes(2)
+  expect(branchOptionsAction).toHaveBeenCalledTimes(1)
   expect(screen.queryByLabelText('Price ($)')).not.toBeInTheDocument()
+})
+
+test('server-seeded lead choices are immediately usable and shared with Add Lead without another action', async () => {
+  const seed = { success: true as const, data: [{ id: main, name: 'Main', status: 'active' as const, is_default: true }] }
+  render(<StrictMode><LeadsContent leads={[]} context={AGENCY_LEAD_CONTEXT} branchesEnabled initialBranchOptions={seed} /></StrictMode>)
+  expect(screen.getByRole('option', { name: 'Main (default)' })).toBeInTheDocument()
+  expect(screen.queryByText('Loading branch choices…')).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Add Lead' }))
+  await waitFor(() => expect(screen.getByLabelText('Branch')).toHaveValue(main))
+  expect(branchOptionsAction).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Add Lead' }))
+  await waitFor(() => expect(screen.getByLabelText('Branch')).toHaveValue(main))
+  expect(branchOptionsAction).not.toHaveBeenCalled()
 })
 
 test('agency list fallback tab counts use the new closed outcome codes', () => {

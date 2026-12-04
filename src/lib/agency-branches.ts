@@ -42,6 +42,23 @@ export type AgencyBranch = {
 
 export type BranchRecordKind = 'lead' | 'client' | 'application'
 
+export type AgencyBranchOption = Pick<AgencyBranch, 'id' | 'name' | 'status'> & {
+  is_default?: boolean
+}
+
+/** Present authorized choices consistently without mutating the source rows. */
+export function sortBranchOptions<T extends AgencyBranchOption>(branches: readonly T[]): T[] {
+  return [...branches].sort((left, right) =>
+    Number(!!right.is_default) - Number(!!left.is_default) ||
+    left.name.localeCompare(right.name, 'en', { sensitivity: 'base' }) ||
+    left.id.localeCompare(right.id))
+}
+
+export function branchOptionLabel(branch: Omit<AgencyBranchOption, 'id'>): string {
+  return branch.name + (branch.is_default ? ' (default)' : '') +
+    (branch.status === 'inactive' ? ' (inactive)' : '')
+}
+
 /** Missing metadata must never be presented as a missing assignment. */
 export function recordBranchLabel(record: { branch_id?: string | null; branch_name?: string | null }): string {
   return record.branch_name || (record.branch_id === null ? 'Not assigned' : 'Branch unavailable')

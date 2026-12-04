@@ -7,6 +7,7 @@ import { toast } from 'sonner'
 import Button from '@/components/ui/PrimaryButton'
 import { branchOptionsAction, requestProgramBranchesAction } from '@/app/actions/agency-branches'
 import { programBranchRequestSchema } from '@/lib/schemas/agency-branches'
+import { branchOptionLabel } from '@/lib/agency-branches'
 import type { z } from 'zod'
 
 /** Reuses the shared review modal; no parallel enrollment or catalog picker. */
@@ -43,7 +44,7 @@ export default function ProgramBranchRequestForm({ playbookId, state, onSaved, o
     {choices?.success && <fieldset disabled={isSubmitting}>
       <legend className="font-semibold">Branches <span className="text-danger">*</span></legend>
       {choices.data.filter(branch => branch.status === 'active').map(branch => <label key={branch.id} className="block">
-        <input type="checkbox" {...register('branchIds')} value={branch.id} /> {branch.name}{branch.is_default && ' (default)'}
+        <input type="checkbox" {...register('branchIds')} value={branch.id} /> {branchOptionLabel(branch)}
       </label>)}
     </fieldset>}
     {errors.branchIds && <p role="alert" className="text-danger">{errors.branchIds.message}</p>}

@@ -13,6 +13,7 @@ const west = '20000000-0000-4000-8000-000000000002'
 const recordId = '20000000-0000-4000-8000-000000000003'
 
 test.beforeAll(async () => {
+  test.setTimeout(90000)
   const cache = path.resolve('node_modules/.cache')
   fs.mkdirSync(cache, { recursive: true })
   directory = fs.mkdtempSync(path.join(cache, 'agency-branches-'))
@@ -42,6 +43,7 @@ test.beforeAll(async () => {
     export async function getPeopleForAgency(){return {keyStaff:[]}}
     export async function requestProgramBranchesAction(input){window.branchHarness.writes.push(input);return {success:true,id:input.requestId}}
     export async function updatePatientStatus(id,status){window.branchHarness.writes.push({id,status});window.clientRows=window.clientRows.map(row=>row.id===id?{...row,status}:row);return {error:null}}
+    export async function changeClientStatusAction(input){window.branchHarness.writes.push(input);return {success:true,status:input.status,changed:true}}
     export async function cancelProgramRequest(id){window.branchHarness.writes.push({cancel:id});return {error:null}}
     export async function getLicenseTypes(){return {data:[],error:null}}
     export async function getStandalonePlaybooksByState(){return {data:[{id:ids.recordId,name:'Synthetic Catalog Service',state:null}],error:null}}
@@ -116,6 +118,7 @@ test.beforeAll(async () => {
         '@/app/actions/agency-lead-stages$': actions, '@/app/actions/agency-people$': actions,
         '@/app/actions/query-bridge$': actions, '@/components/AddNewClientModal$': addClient,
         '@/app/actions/applications$': actions,
+        '@/app/actions/client-status$': actions,
         '@': path.resolve('src'),
       } },
       module: { rules: [{ test: /\.tsx?$/, exclude: /node_modules/, use: loader }] },

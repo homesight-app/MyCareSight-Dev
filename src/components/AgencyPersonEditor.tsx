@@ -1,51 +1,52 @@
-'use client'
-import { useRef, useState } from 'react'
-import { useForm } from 'react-hook-form'
-import { zodResolver } from '@hookform/resolvers/zod'
-import Modal from '@/components/Modal'
-import Tabs from '@/components/ui/Tabs'
-import Button from '@/components/ui/PrimaryButton'
-import PhoneInput from '@/components/ui/PhoneInput'
-import EmailInput from '@/components/ui/EmailInput'
-import EmailChangeForm from '@/components/EmailChangeForm'
-import ResetPasswordModal from '@/components/ResetPasswordModal'
-import ChangePasswordModal from '@/components/ChangePasswordModal'
+"use client";
+import { useId, useRef, useState } from "react";
+import { useForm } from "react-hook-form";
+import { zodResolver } from "@hookform/resolvers/zod";
+import Modal from "@/components/Modal";
+import Tabs from "@/components/ui/Tabs";
+import Button from "@/components/ui/PrimaryButton";
+import Badge from "@/components/ui/Badge";
+import PhoneInput from "@/components/ui/PhoneInput";
+import EmailInput from "@/components/ui/EmailInput";
+import EmailChangeForm from "@/components/EmailChangeForm";
+import ResetPasswordModal from "@/components/ResetPasswordModal";
+import ChangePasswordModal from "@/components/ChangePasswordModal";
 import PersonnelDetailsEditor, {
   type PersonnelDetailsEditorHandle,
-} from '@/components/PersonnelDetailsEditor'
+} from "@/components/PersonnelDetailsEditor";
 import {
   agencyPersonValuesSchema,
   type AgencyPersonValues,
-} from '@/lib/schemas/agency-person'
-import { OFFICER_ROLES } from '@/lib/constants/agency-people'
-import { saveAgencyPersonAction } from '@/app/actions/agency-person-editor'
+} from "@/lib/schemas/agency-person";
+import { OFFICER_ROLES } from "@/lib/constants/agency-people";
+import { saveAgencyPersonAction } from "@/app/actions/agency-person-editor";
 
 type Person = {
-  keyStaffId: string | null
-  userProfileId: string | null
-  firstName: string
-  lastName: string
-  fullName: string
-  phone: string | null
-  email: string | null
-  officerRoles: string[]
-  credential: 'company_owner' | 'care_coordinator' | null
-}
+  keyStaffId: string | null;
+  userProfileId: string | null;
+  firstName: string;
+  lastName: string;
+  fullName: string;
+  phone: string | null;
+  email: string | null;
+  officerRoles: string[];
+  credential: "company_owner" | "care_coordinator" | null;
+};
 interface Props {
-  isOpen: boolean
-  onClose: () => void
-  agencyId: string
-  person: Person
-  onSuccess: () => void
+  isOpen: boolean;
+  onClose: () => void;
+  agencyId: string;
+  person: Person;
+  onSuccess: () => void;
   viewer?: {
-    id: string
-    role: string
-    canReadPersonnel: boolean
-    canManageAccess: boolean
-  }
+    id: string;
+    role: string;
+    canReadPersonnel: boolean;
+    canManageAccess: boolean;
+  };
 }
 const inputClass =
-  'w-full rounded-ui-control border border-ui-border-strong bg-surface px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-focus'
+  "w-full rounded-ui-control border border-ui-border-strong bg-surface px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-focus";
 
 export default function AgencyPersonEditor({
   isOpen,
@@ -55,52 +56,54 @@ export default function AgencyPersonEditor({
   onSuccess,
   viewer,
 }: Props) {
-  const [tab, setTab] = useState('general'),
+  const [tab, setTab] = useState("general"),
     [detailsOpened, setDetailsOpened] = useState(false),
+    [securityOpened, setSecurityOpened] = useState(false),
     [serverError, setServerError] = useState<string | null>(null),
     [passwordOpen, setPasswordOpen] = useState(false),
-    [emailBusy, setEmailBusy] = useState(false)
-  const details = useRef<PersonnelDetailsEditorHandle>(null)
+    [emailOpen, setEmailOpen] = useState(false),
+    [emailBusy, setEmailBusy] = useState(false);
+  const details = useRef<PersonnelDetailsEditorHandle>(null);
+  const formId = useId();
   const {
     register,
     handleSubmit,
     setError,
-    setValue,
     watch,
     formState: { errors, isSubmitting },
   } = useForm<AgencyPersonValues>({
     resolver: zodResolver(agencyPersonValuesSchema),
-    mode: 'onBlur',
+    mode: "onBlur",
     defaultValues: {
       firstName: person.firstName,
       lastName: person.lastName,
-      phone: person.phone ?? '',
-      contactEmail: person.email ?? '',
+      phone: person.phone ?? "",
+      contactEmail: person.email ?? "",
       officerRoles: person.officerRoles,
-      credential: person.credential ?? '',
+      credential: person.credential ?? "",
     },
-  })
-  const canReadPersonnel = !!person.userProfileId && !!viewer?.canReadPersonnel
+  });
+  const canReadPersonnel = !!person.userProfileId && !!viewer?.canReadPersonnel;
   const canManageAccess =
-    !!viewer?.canManageAccess && viewer.id !== person.userProfileId
-  const isSelf = viewer?.id === person.userProfileId
-  const busy = isSubmitting || emailBusy
-  const credential = watch('credential')
+    !!viewer?.canManageAccess && viewer.id !== person.userProfileId;
+  const isSelf = viewer?.id === person.userProfileId;
+  const busy = isSubmitting || emailBusy;
+  const credential = watch("credential");
   const officerRoleOptions = [
     ...OFFICER_ROLES,
     ...person.officerRoles
       .filter((key) => !OFFICER_ROLES.some((role) => role.key === key))
       .map((key) => ({ key, label: key })),
-  ]
+  ];
   const submit = handleSubmit(
     async (values) => {
-      setServerError(null)
-      let personnel
+      setServerError(null);
+      let personnel;
       if (details.current?.isDirty()) {
-        personnel = await details.current.validate()
+        personnel = await details.current.validate();
         if (!personnel) {
-          setTab('details')
-          return
+          setTab("details");
+          return;
         }
       }
       try {
@@ -110,49 +113,62 @@ export default function AgencyPersonEditor({
           keyStaffId: person.keyStaffId,
           values,
           ...(personnel ? { personnel } : {}),
-        })
+        });
         if (!result.success) {
-          setServerError(result.error ?? 'Unable to save this person.')
-          const privateErrors: Record<string, string[]> = {}
+          setServerError(result.error ?? "Unable to save this person.");
+          const privateErrors: Record<string, string[]> = {};
           for (const [key, messages] of Object.entries(
-            result.fieldErrors ?? {}
+            result.fieldErrors ?? {},
           )) {
-            if (key.startsWith('personnel.'))
-              privateErrors[key.slice(10)] = messages
-            else if (key.startsWith('values.'))
+            if (key.startsWith("personnel."))
+              privateErrors[key.slice(10)] = messages;
+            else if (key.startsWith("values."))
               setError(key.slice(7) as keyof AgencyPersonValues, {
                 message: messages[0],
-              })
+              });
           }
           if (Object.keys(privateErrors).length) {
-            details.current?.setServerErrors(privateErrors)
-            setTab('details')
+            details.current?.setServerErrors(privateErrors);
+            setTab("details");
+          } else if (result.fieldErrors?.["values.credential"]) {
+            setTab("access");
+            setSecurityOpened(true);
+          } else if (
+            Object.keys(result.fieldErrors ?? {}).some((key) =>
+              key.startsWith("values."),
+            )
+          ) {
+            setTab("general");
           }
-          return
+          return;
         }
-        onSuccess()
-        onClose()
+        onSuccess();
+        onClose();
       } catch {
         setServerError(
-          'Unable to confirm the save. Refresh before retrying. Backend changes must be checked before a retry.'
-        )
+          "Unable to confirm the save. Refresh before retrying. Backend changes must be checked before a retry.",
+        );
       }
     },
-    () => setTab('general')
-  )
+    (validationErrors) => {
+      const next = validationErrors.credential ? "access" : "general";
+      setTab(next);
+      if (next === "access") setSecurityOpened(true);
+    },
+  );
   const close = () => {
-    if (!busy && !passwordOpen) onClose()
-  }
+    if (!busy && !passwordOpen && !emailOpen) onClose();
+  };
   const fieldError = (field: keyof AgencyPersonValues) =>
     errors[field] && (
       <p
-        id={'person-error-' + field}
+        id={"person-error-" + field}
         role="alert"
         className="text-sm text-danger"
       >
         {errors[field]?.message}
       </p>
-    )
+    );
   return (
     <>
       <Modal
@@ -161,50 +177,89 @@ export default function AgencyPersonEditor({
         title="Edit Person"
         size="lg"
         closeOnBackdropClick={false}
-        closeOnEscape={!passwordOpen}
+        closeOnEscape={!passwordOpen && !emailOpen}
+        headerAccessory={
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center gap-3">
+              <div
+                aria-hidden="true"
+                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-primary-subtle text-sm font-semibold text-primary"
+              >
+                {person.firstName.slice(0, 1)}
+                {person.lastName.slice(0, 1)}
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="break-words text-sm font-semibold">
+                  {person.fullName}
+                </p>
+                {person.email && (
+                  <p className="break-all text-xs text-foreground-muted">
+                    {person.email}
+                  </p>
+                )}
+              </div>
+              <Badge
+                size="sm"
+                color={person.credential ? "blue" : "gray"}
+                label={
+                  person.credential === "company_owner"
+                    ? "Agency Admin"
+                    : person.credential === "care_coordinator"
+                      ? "Care Coordinator"
+                      : "No portal credential"
+                }
+              />
+            </div>
+            <Tabs
+              items={[
+                { key: "general", label: "General" },
+                ...(canReadPersonnel
+                  ? [{ key: "details", label: "Employment & Private Details" }]
+                  : []),
+                ...(person.userProfileId || person.credential
+                  ? [{ key: "access", label: "Access & Security" }]
+                  : []),
+              ]}
+              active={tab}
+              onChange={(next) => {
+                if (busy || emailOpen || passwordOpen) return;
+                setTab(next);
+                if (next === "details") setDetailsOpened(true);
+                if (next === "access") setSecurityOpened(true);
+              }}
+            />
+          </div>
+        }
       >
         <div className="space-y-4">
-          <Tabs
-            items={[
-              { key: 'general', label: 'General' },
-              ...(canReadPersonnel
-                ? [{ key: 'details', label: 'Employment & Private Details' }]
-                : []),
-            ]}
-            active={tab}
-            onChange={(next) => {
-              if (busy) return
-              setTab(next)
-              if (next === 'details') setDetailsOpened(true)
-            }}
-          />
           <form
+            id={formId}
             noValidate
             onSubmit={submit}
             className="space-y-4"
             aria-label="Edit person details"
           >
             <fieldset
-              disabled={busy}
-              hidden={tab !== 'general'}
+              disabled={busy || emailOpen}
+              hidden={tab !== "general"}
               className="space-y-4"
             >
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {(['firstName', 'lastName'] as const).map((field) => (
+                {(["firstName", "lastName"] as const).map((field) => (
                   <div key={field}>
                     <label
-                      htmlFor={'person-' + field}
+                      htmlFor={"person-" + field}
                       className="block text-sm font-medium mb-1"
                     >
-                      {field === 'firstName' ? 'First Name' : 'Last Name'}{' '}
+                      {field === "firstName" ? "First Name" : "Last Name"}{" "}
                       <span className="text-danger">*</span>
                     </label>
                     <input
-                      id={'person-' + field}
+                      id={"person-" + field}
                       {...register(field)}
                       aria-invalid={!!errors[field]}
                       aria-describedby={
-                        errors[field] ? 'person-error-' + field : undefined
+                        errors[field] ? "person-error-" + field : undefined
                       }
                       className={inputClass}
                     />
@@ -220,14 +275,14 @@ export default function AgencyPersonEditor({
                   </label>
                   <PhoneInput
                     id="person-phone"
-                    {...register('phone')}
+                    {...register("phone")}
                     aria-invalid={!!errors.phone}
                     aria-describedby={
-                      errors.phone ? 'person-error-phone' : undefined
+                      errors.phone ? "person-error-phone" : undefined
                     }
                     className={inputClass}
                   />
-                  {fieldError('phone')}
+                  {fieldError("phone")}
                 </div>
                 {!person.userProfileId && (
                   <div>
@@ -239,16 +294,16 @@ export default function AgencyPersonEditor({
                     </label>
                     <EmailInput
                       id="person-contact-email"
-                      {...register('contactEmail')}
+                      {...register("contactEmail")}
                       aria-invalid={!!errors.contactEmail}
                       aria-describedby={
                         errors.contactEmail
-                          ? 'person-error-contactEmail'
+                          ? "person-error-contactEmail"
                           : undefined
                       }
                       className={inputClass}
                     />
-                    {fieldError('contactEmail')}
+                    {fieldError("contactEmail")}
                   </div>
                 )}
               </div>
@@ -260,50 +315,87 @@ export default function AgencyPersonEditor({
                   {officerRoleOptions.map((role) => (
                     <label
                       key={role.key}
-                      className="flex items-center gap-2 rounded-ui-control border border-ui-border px-3 py-2 text-sm"
+                      className="flex items-start gap-2 py-1.5 text-sm"
                     >
                       <input
                         type="checkbox"
+                        className="mt-0.5 h-4 w-4 shrink-0 accent-primary focus-visible:ring-2 focus-visible:ring-focus"
                         value={role.key}
-                        {...register('officerRoles')}
+                        {...register("officerRoles")}
                       />
                       {role.label}
                     </label>
                   ))}
                 </div>
-                {fieldError('officerRoles')}
+                {fieldError("officerRoles")}
                 <p className="mt-1 text-xs text-foreground-muted">
-                  Officer roles describe agency responsibilities; system
-                  credentials control portal access.
+                  Officer roles describe agency responsibilities. Portal access
+                  is managed separately
+                  {person.userProfileId || person.credential
+                    ? " under Access & Security"
+                    : ""}
+                  .
                 </p>
               </fieldset>
+            </fieldset>
+            <fieldset
+              disabled={busy || emailOpen || !canManageAccess}
+              hidden={tab !== "access"}
+              className="space-y-3"
+            >
               {person.credential && (
-                <fieldset>
-                  <legend className="text-sm font-medium mb-2">
-                    System credential
-                  </legend>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div>
+                  <h3
+                    id={formId + "-access-heading"}
+                    className="text-sm font-semibold"
+                  >
+                    System access
+                  </h3>
+                  <p className="mt-1 text-xs text-foreground-muted">
+                    Choose the portal access for this person.
+                  </p>
+                  <div
+                    role="radiogroup"
+                    aria-labelledby={formId + "-access-heading"}
+                    className="mt-3 space-y-3"
+                  >
                     {(
                       [
-                        ['company_owner', 'Agency Admin'],
-                        ['care_coordinator', 'Care Coordinator'],
+                        [
+                          "company_owner",
+                          "Agency Admin",
+                          "Full agency administration.",
+                        ],
+                        [
+                          "care_coordinator",
+                          "Care Coordinator",
+                          "Client and care coordination within granted permissions.",
+                        ],
                       ] as const
-                    ).map(([value, label]) => (
-                      <Button
+                    ).map(([value, label, description]) => (
+                      <label
                         key={value}
-                        type="button"
-                        variant={credential === value ? 'primary' : 'secondary'}
-                        disabled={!canManageAccess}
-                        aria-pressed={credential === value}
-                        onClick={() =>
-                          setValue('credential', value, {
-                            shouldDirty: true,
-                            shouldValidate: true,
-                          })
-                        }
+                        className="flex items-start gap-3 text-sm"
                       >
-                        {label}
-                      </Button>
+                        <input
+                          type="radio"
+                          value={value}
+                          {...register("credential")}
+                          checked={credential === value}
+                          aria-label={label}
+                          aria-describedby={formId + "-access-" + value}
+                          className="mt-0.5 h-4 w-4 shrink-0 accent-primary focus-visible:ring-2 focus-visible:ring-focus"
+                        />
+                        <span>
+                          <span className="block font-medium">{label}</span>
+                          <span
+                            id={formId + "-access-" + value}
+                            className="block text-xs text-foreground-muted"
+                          >
+                            {description}
+                          </span>
+                        </span>
+                      </label>
                     ))}
                   </div>
                   {isSelf && (
@@ -311,47 +403,35 @@ export default function AgencyPersonEditor({
                       You cannot change your own system credential.
                     </p>
                   )}
-                  {fieldError('credential')}
-                </fieldset>
+                  {fieldError("credential")}
+                </div>
               )}
             </fieldset>
             {detailsOpened && canReadPersonnel && (
-              <div hidden={tab !== 'details'}>
+              <div hidden={tab !== "details"}>
                 <PersonnelDetailsEditor
                   ref={details}
                   target={{ agencyId, userProfileId: person.userProfileId! }}
                   personName={person.fullName}
-                  busy={busy}
+                  busy={busy || emailOpen}
                 />
               </div>
             )}
-            {serverError && (
-              <p role="alert" className="text-sm text-danger">
-                {serverError}
-              </p>
-            )}
-            <div className="flex justify-end gap-3 border-t border-ui-border pt-4">
-              <Button
-                type="button"
-                variant="secondary"
-                onClick={close}
-                disabled={busy}
-              >
-                Cancel
-              </Button>
-              <Button type="submit" loading={isSubmitting} disabled={emailBusy}>
-                Save Changes
-              </Button>
-            </div>
           </form>
-          {tab === 'general' && person.userProfileId && (
-            <section aria-label="Account security" className="space-y-3">
+          {securityOpened && person.userProfileId && (
+            <section
+              hidden={tab !== "access"}
+              aria-label="Account security"
+              className="space-y-4"
+            >
               {viewer?.canManageAccess || isSelf ? (
                 <EmailChangeForm
                   userId={person.userProfileId}
-                  currentEmail={person.email ?? ''}
+                  currentEmail={person.email ?? ""}
                   disabled={isSubmitting}
                   onBusyChange={setEmailBusy}
+                  stackedModal
+                  onOpenChange={setEmailOpen}
                 />
               ) : (
                 <div className="border-t border-ui-border pt-3">
@@ -364,17 +444,56 @@ export default function AgencyPersonEditor({
                 </div>
               )}
               {(canManageAccess || isSelf) && (
-                <Button
-                  type="button"
-                  variant="secondary"
-                  disabled={busy}
-                  onClick={() => setPasswordOpen(true)}
-                >
-                  Change Password
-                </Button>
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-ui-border pt-4">
+                  <div>
+                    <h3 className="text-sm font-semibold">Password</h3>
+                    <p className="text-xs text-foreground-muted">
+                      {isSelf
+                        ? "Change your account password."
+                        : "Set a new password for this account."}
+                    </p>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={busy || emailOpen}
+                    onClick={() => setPasswordOpen(true)}
+                  >
+                    {isSelf ? "Change Password" : "Change Password >> "}
+                  </Button>
+                </div>
               )}
             </section>
           )}
+          <div
+            className="sticky bottom-0 z-10 space-y-3 border-t border-ui-border bg-surface py-4"
+            aria-label="Person editor actions"
+          >
+            {serverError && (
+              <p role="alert" className="text-sm text-danger">
+                {serverError}
+              </p>
+            )}
+            <div className="flex justify-end gap-3">
+              <Button
+                type="button"
+                variant="secondary"
+                onClick={close}
+                disabled={busy || emailOpen}
+              >
+                Cancel
+              </Button>
+              <Button
+                form={formId}
+                type="submit"
+                loading={isSubmitting}
+                disabled={emailBusy || emailOpen}
+              >
+                Save Changes
+              </Button>
+            </div>
+          </div>
         </div>
       </Modal>
       {passwordOpen &&
@@ -386,11 +505,11 @@ export default function AgencyPersonEditor({
             isOpen
             onClose={() => setPasswordOpen(false)}
             userName={person.fullName}
-            userEmail={person.email ?? ''}
+            userEmail={person.email ?? ""}
             userId={person.userProfileId}
             agencyId={agencyId}
           />
         ))}
     </>
-  )
+  );
 }

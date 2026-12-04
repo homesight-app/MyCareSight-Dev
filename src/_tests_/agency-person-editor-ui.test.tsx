@@ -16,15 +16,39 @@ jest.mock('@/app/actions/agency-person-editor', () => ({
 }))
 jest.mock('@/components/EmailChangeForm', () => ({
   __esModule: true,
-  default: () => <div>Verified email controls</div>,
+  default: ({
+    onOpenChange,
+    stackedModal,
+  }: {
+    onOpenChange?: (open: boolean) => void
+    stackedModal?: boolean
+  }) => (
+    <div data-testid="email-controls" data-stacked={String(stackedModal)}>
+      <span>Verified email controls</span>
+      <button type="button" onClick={() => onOpenChange?.(true)}>
+        Open email editor
+      </button>
+      <button type="button" onClick={() => onOpenChange?.(false)}>
+        Close email editor
+      </button>
+    </div>
+  ),
 }))
 jest.mock('@/components/ChangePasswordModal', () => ({
   __esModule: true,
-  default: () => null,
+  default: ({ onClose }: { onClose: () => void }) => (
+    <div role="dialog" aria-label="Change own password">
+      <button onClick={onClose}>Close password</button>
+    </div>
+  ),
 }))
 jest.mock('@/components/ResetPasswordModal', () => ({
   __esModule: true,
-  default: () => null,
+  default: ({ onClose }: { onClose: () => void }) => (
+    <div role="dialog" aria-label="Reset account password">
+      <button onClick={onClose}>Close password</button>
+    </div>
+  ),
 }))
 
 const agencyId = 'a6000000-0000-4000-8000-000000000003'
@@ -52,7 +76,11 @@ const privateData = {
   home_address_zip: '',
   can_edit_sensitive: true,
 }
-function open(canManage = true) {
+function open(
+  canManage = true,
+  self = false,
+  selectedPerson: Parameters<typeof AgencyPersonEditor>[0]['person'] = person
+) {
   const onSuccess = jest.fn(),
     onClose = jest.fn()
   render(
@@ -61,9 +89,11 @@ function open(canManage = true) {
       onClose={onClose}
       onSuccess={onSuccess}
       agencyId={agencyId}
-      person={person}
+      person={selectedPerson}
       viewer={{
-        id: 'a6000000-0000-4000-8000-000000000001',
+        id: self
+          ? person.userProfileId
+          : 'a6000000-0000-4000-8000-000000000001',
         role: canManage ? 'company_owner' : 'care_coordinator',
         canReadPersonnel: true,
         canManageAccess: canManage,
@@ -163,7 +193,11 @@ test('coordinator employment stays read-only while permitted address controls re
     data: { ...privateData, can_edit_sensitive: false },
   })
   open(false)
-  expect(screen.getByRole('button', { name: 'Agency Admin' })).toBeDisabled()
+  fireEvent.click(screen.getByRole('tab', { name: 'Access & Security' }))
+  expect(screen.getByRole('radio', { name: 'Agency Admin' })).toBeDisabled()
+  expect(
+    screen.queryByRole('button', { name: /Change Password/ })
+  ).not.toBeInTheDocument()
   fireEvent.click(
     screen.getByRole('tab', { name: 'Employment & Private Details' })
   )
@@ -175,6 +209,164 @@ test('coordinator employment stays read-only while permitted address controls re
   expect(
     screen.queryByRole('button', { name: 'Remove SSN' })
   ).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+  await waitFor(() =>
+    expect(saveAgencyPersonAction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        values: expect.objectContaining({ credential: 'company_owner' }),
+      })
+    )
+  )
+})
+
+test('General has only person responsibilities and one footer; access choices are radios on their own tab', async () => {
+  open()
+  expect(screen.getAllByRole('button', { name: 'Save Changes' })).toHaveLength(
+    1
+  )
+  expect(screen.getAllByRole('button', { name: 'Cancel' })).toHaveLength(1)
+  expect(screen.queryByRole('radio')).not.toBeInTheDocument()
+  expect(screen.queryByText('Verified email controls')).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('tab', { name: 'Access & Security' }))
+  expect(screen.getByRole('radio', { name: 'Agency Admin' })).toBeChecked()
+  fireEvent.click(screen.getByRole('radio', { name: 'Care Coordinator' }))
+  expect(screen.getByRole('radio', { name: 'Care Coordinator' })).toBeChecked()
+  expect(getPersonnelDetailsAction).not.toHaveBeenCalled()
+  expect(screen.getByText('Verified email controls')).toBeVisible()
+  fireEvent.click(screen.getByRole('tab', { name: 'General' }))
+  expect(screen.queryByRole('radio')).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+  await waitFor(() =>
+    expect(saveAgencyPersonAction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        values: expect.objectContaining({ credential: 'care_coordinator' }),
+      })
+    )
+  )
+})
+
+test('self-edit keeps credentials read-only while retaining the own-password flow and draft', async () => {
+  const { onClose } = open(true, true)
+  fireEvent.change(screen.getByLabelText(/First Name/), {
+    target: { value: 'Draft' },
+  })
+  fireEvent.click(screen.getByRole('tab', { name: 'Access & Security' }))
+  expect(screen.getByRole('radio', { name: 'Agency Admin' })).toBeDisabled()
+  expect(screen.getByRole('radio', { name: 'Care Coordinator' })).toBeDisabled()
+  fireEvent.click(screen.getByRole('button', { name: 'Change Password' }))
+  expect(
+    screen.getByRole('dialog', { name: 'Change own password' })
+  ).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+  expect(onClose).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: 'Close password' }))
+  fireEvent.click(screen.getByRole('tab', { name: 'General' }))
+  expect(screen.getByLabelText(/First Name/)).toHaveValue('Draft')
+  fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+  await waitFor(() =>
+    expect(saveAgencyPersonAction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        values: expect.objectContaining({
+          firstName: 'Draft',
+          credential: 'company_owner',
+        }),
+      })
+    )
+  )
+})
+
+test('another-account password operation uses the existing reset flow', () => {
+  open()
+  fireEvent.click(screen.getByRole('tab', { name: 'Access & Security' }))
+  fireEvent.click(screen.getByRole('button', { name: /Change Password/ }))
+  expect(
+    screen.getByRole('dialog', { name: 'Reset account password' })
+  ).toBeVisible()
+  expect(saveAgencyPersonAction).not.toHaveBeenCalled()
+})
+
+test('the email modal pauses the person editor without discarding its draft or closing on Escape', () => {
+  const { onClose } = open()
+  fireEvent.change(screen.getByLabelText(/First Name/), {
+    target: { value: 'Draft' },
+  })
+  fireEvent.click(screen.getByRole('tab', { name: 'Access & Security' }))
+  expect(screen.getByTestId('email-controls')).toHaveAttribute(
+    'data-stacked',
+    'true'
+  )
+  fireEvent.click(screen.getByRole('button', { name: 'Open email editor' }))
+  expect(screen.getByRole('button', { name: 'Save Changes' })).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Cancel' })).toBeDisabled()
+  expect(screen.getByRole('button', { name: /Change Password/ })).toBeDisabled()
+  fireEvent.keyDown(window, { key: 'Escape' })
+  expect(onClose).not.toHaveBeenCalled()
+  expect(saveAgencyPersonAction).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('tab', { name: 'General' }))
+  expect(
+    screen.getByRole('tab', { name: 'Access & Security' })
+  ).toHaveAttribute('aria-selected', 'true')
+  fireEvent.click(screen.getByRole('button', { name: 'Close email editor' }))
+  fireEvent.click(screen.getByRole('tab', { name: 'General' }))
+  expect(screen.getByLabelText(/First Name/)).toHaveValue('Draft')
+  expect(screen.getByRole('button', { name: 'Save Changes' })).toBeEnabled()
+})
+
+test('an unlinked contact keeps its contact-email editor without account or private-data controls', async () => {
+  open(true, false, { ...person, userProfileId: null, credential: null })
+  expect(screen.getByLabelText('Email', { exact: true })).toHaveValue(
+    person.email
+  )
+  expect(
+    screen.queryByRole('tab', { name: 'Access & Security' })
+  ).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('tab', { name: 'Employment & Private Details' })
+  ).not.toBeInTheDocument()
+  fireEvent.change(screen.getByLabelText('Email', { exact: true }), {
+    target: { value: 'contact@example.invalid' },
+  })
+  fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+  await waitFor(() =>
+    expect(saveAgencyPersonAction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        userProfileId: null,
+        values: expect.objectContaining({
+          contactEmail: 'contact@example.invalid',
+        }),
+      })
+    )
+  )
+  expect(getPersonnelDetailsAction).not.toHaveBeenCalled()
+})
+
+test('server field errors select the tab containing the field without dropping the draft', async () => {
+  jest.mocked(saveAgencyPersonAction).mockResolvedValueOnce({
+    success: false,
+    error: 'Check the highlighted fields.',
+    fieldErrors: { 'values.credential': ['Synthetic access validation.'] },
+  })
+  open()
+  fireEvent.change(screen.getByLabelText(/First Name/), {
+    target: { value: 'Draft' },
+  })
+  fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+  await screen.findByText('Synthetic access validation.')
+  expect(
+    screen.getByRole('tab', { name: 'Access & Security' })
+  ).toHaveAttribute('aria-selected', 'true')
+  fireEvent.click(screen.getByRole('tab', { name: 'General' }))
+  expect(screen.getByLabelText(/First Name/)).toHaveValue('Draft')
+  fireEvent.click(screen.getByRole('tab', { name: 'Access & Security' }))
+  fireEvent.change(screen.getByLabelText(/First Name/), {
+    target: { value: '' },
+  })
+  fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+  await screen.findByText('First name is required')
+  expect(screen.getByRole('tab', { name: 'General' })).toHaveAttribute(
+    'aria-selected',
+    'true'
+  )
 })
 
 test('a failed private load never submits blank private fields', async () => {

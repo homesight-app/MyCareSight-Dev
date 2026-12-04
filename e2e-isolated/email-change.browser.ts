@@ -23,6 +23,12 @@ test.beforeAll(async () => {
       ['show', 'HEAD:src/components/ProfileTabs.tsx'],
       { encoding: 'utf8' }
     )
+  if (baseline)
+    prior[path.resolve('src/components/AgencyPersonEditor.tsx')] = execFileSync(
+      'git',
+      ['show', 'HEAD:src/components/AgencyPersonEditor.tsx'],
+      { encoding: 'utf8' }
+    )
   fs.writeFileSync(
     loader,
     `const ts=require(${JSON.stringify(require.resolve('typescript'))});const prior=${JSON.stringify(prior)};module.exports=function(source){return ts.transpileModule(prior[this.resourcePath]??source,{fileName:this.resourcePath,compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2020}}).outputText}`
@@ -124,6 +130,205 @@ async function open(
   await page.addScriptTag({ content: bundle })
 }
 
+test('person editor layout stays compact and keeps its footer available', async ({
+  page,
+}) => {
+  await open(page, 'https://app.example.test/?view=person')
+  await expect(page.getByLabel('First Name', { exact: false })).toBeVisible()
+  const prefix = baseline ? 'before' : 'after'
+  await page.screenshot({
+    path: path.resolve(
+      `node_modules/.cache/person-layout-${prefix}-general.png`
+    ),
+    fullPage: true,
+    animations: 'disabled',
+  })
+  if (!baseline) {
+    await expect(
+      page.getByRole('button', { name: 'Save Changes', exact: true })
+    ).toBeInViewport()
+    await expect(page.getByRole('radio')).toHaveCount(0)
+    await page.getByRole('tab', { name: 'Access & Security' }).click()
+    await expect(
+      page.getByRole('radio', { name: /Agency Admin/ })
+    ).toBeChecked()
+    await page.screenshot({
+      path: path.resolve('node_modules/.cache/person-layout-after-access.png'),
+      fullPage: true,
+      animations: 'disabled',
+    })
+    expect(
+      await page.evaluate(
+        () => (window as any).identityReview.privateReads ?? 0
+      )
+    ).toBe(0)
+  }
+  for (const width of [390, 320]) {
+    await page.setViewportSize({ width, height: 667 })
+    if (!baseline) {
+      await page
+        .getByRole('tab', { name: 'Employment & Private Details' })
+        .click()
+      await expect(page.getByLabel('Job title', { exact: true })).toBeVisible()
+      await expect(
+        page.getByRole('button', { name: 'Save Changes', exact: true })
+      ).toBeInViewport()
+      await page.getByLabel('ZIP', { exact: true }).scrollIntoViewIfNeeded()
+      await expect(
+        page.getByRole('button', { name: 'Save Changes', exact: true })
+      ).toBeInViewport()
+    }
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= innerWidth
+      )
+    ).toBe(true)
+    await page.screenshot({
+      path: path.resolve(
+        `node_modules/.cache/person-layout-${prefix}-${width}.png`
+      ),
+      fullPage: true,
+      animations: 'disabled',
+    })
+  }
+})
+
+test('person access radio keyboard controls and verified email stay separate from its combined save', async ({
+  page,
+}) => {
+  test.skip(baseline)
+  await open(page, 'https://app.example.test/?view=person')
+  await page.getByLabel('First Name', { exact: false }).fill('Draft')
+  await page.getByRole('tab', { name: 'Access & Security' }).click()
+  await page.getByRole('radio', { name: 'Agency Admin', exact: true }).focus()
+  await page.keyboard.press('ArrowDown')
+  await expect(
+    page.getByRole('radio', { name: 'Care Coordinator', exact: true })
+  ).toBeChecked()
+  expect(
+    await page.evaluate(() => (window as any).identityReview.saves.length)
+  ).toBe(0)
+  await page.getByRole('button', { name: /Change login email/i }).click()
+  await page
+    .getByLabel('New email address', { exact: false })
+    .fill('new@example.invalid')
+  await page
+    .getByLabel('Your current password', { exact: false })
+    .fill('synthetic-password')
+  await expect(
+    page.getByRole('heading', { name: 'Change Login Email', exact: true })
+  ).toBeVisible()
+  await expect(
+    page.getByRole('button', { name: 'Save Changes', exact: true })
+  ).toBeDisabled()
+  await page.screenshot({
+    path: path.resolve('node_modules/.cache/person-email-after-modal.png'),
+    fullPage: true,
+    animations: 'disabled',
+  })
+  await page.keyboard.press('Escape')
+  await expect(
+    page.getByRole('heading', { name: 'Edit Person', exact: true })
+  ).toBeVisible()
+  await page.getByRole('tab', { name: 'General', exact: true }).click()
+  await expect(page.getByLabel('First Name', { exact: false })).toHaveValue(
+    'Draft'
+  )
+  await page.getByRole('tab', { name: 'Access & Security' }).click()
+  await page.getByRole('button', { name: /Change login email/i }).click()
+  await expect(
+    page.getByLabel('New email address', { exact: false })
+  ).toHaveValue('new@example.invalid')
+  await expect(
+    page.getByLabel('Your current password', { exact: false })
+  ).toHaveValue('')
+  await page
+    .getByLabel('Your current password', { exact: false })
+    .fill('synthetic-password')
+  await page
+    .getByRole('button', { name: 'Send confirmation', exact: true })
+    .click()
+  await expect
+    .poll(() =>
+      page.evaluate(() => (window as any).identityReview.requests.length)
+    )
+    .toBe(1)
+  expect(
+    await page.evaluate(() => (window as any).identityReview.saves.length)
+  ).toBe(0)
+  await page.getByRole('button', { name: 'Close', exact: true }).click()
+  await page.getByRole('tab', { name: 'General', exact: true }).click()
+  await page.getByRole('button', { name: 'Save Changes', exact: true }).click()
+  await expect
+    .poll(() =>
+      page.evaluate(() => (window as any).identityReview.saves.length)
+    )
+    .toBe(1)
+  expect(
+    await page.evaluate(() => (window as any).identityReview.saves[0])
+  ).toMatchObject({
+    values: { firstName: 'Draft', credential: 'care_coordinator' },
+  })
+  expect(
+    await page.evaluate(() => (window as any).identityReview.privateReads ?? 0)
+  ).toBe(0)
+})
+
+test('person email modal closes independently by Escape or backdrop and fits narrow screens', async ({
+  page,
+}) => {
+  test.skip(baseline)
+  await open(page, 'https://app.example.test/?view=person')
+  await page.getByLabel('First Name', { exact: false }).fill('Draft')
+  await page.getByRole('tab', { name: 'Access & Security' }).click()
+  await page.getByRole('button', { name: /Change login email/i }).click()
+  await expect(
+    page.getByLabel('New email address', { exact: false })
+  ).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(
+    page.getByRole('heading', { name: 'Change Login Email', exact: true })
+  ).toHaveCount(0)
+  await expect(
+    page.getByRole('heading', { name: 'Edit Person', exact: true })
+  ).toBeVisible()
+  await expect(
+    page.getByRole('button', { name: /Change login email/i })
+  ).toBeFocused()
+  expect(await page.evaluate(() => document.body.style.overflow)).toBe('hidden')
+  await page.getByRole('button', { name: /Change login email/i }).click()
+  await page.mouse.click(5, 5)
+  await expect(
+    page.getByRole('heading', { name: 'Change Login Email', exact: true })
+  ).toHaveCount(0)
+  await page.setViewportSize({ width: 320, height: 667 })
+  await page.getByRole('button', { name: /Change login email/i }).click()
+  await expect(
+    page.getByRole('button', { name: 'Send confirmation', exact: true })
+  ).toBeInViewport()
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth
+    )
+  ).toBe(true)
+  await page.screenshot({
+    path: path.resolve('node_modules/.cache/person-email-modal-320.png'),
+    fullPage: true,
+    animations: 'disabled',
+  })
+  await page.getByRole('button', { name: 'Close', exact: true }).click()
+  await page.getByRole('tab', { name: 'General', exact: true }).click()
+  await expect(page.getByLabel('First Name', { exact: false })).toHaveValue(
+    'Draft'
+  )
+  expect(
+    await page.evaluate(() => (window as any).identityReview.saves.length)
+  ).toBe(0)
+  expect(
+    await page.evaluate(() => (window as any).identityReview.requests.length)
+  ).toBe(0)
+})
+
 test('one person editor defers private fields and saves both tabs with keyboard controls', async ({
   page,
 }) => {
@@ -200,7 +405,7 @@ test('profile visual review and keyboard email request preserve current login', 
   expect(
     await page.evaluate(() => (window as any).identityReview.requests)
   ).toEqual([])
-  await page.getByRole('button', { name: 'Change login email' }).click()
+  await page.getByRole('button', { name: /Change login email/i }).click()
   await page
     .getByLabel('New email address', { exact: false })
     .fill('New@example.invalid')
@@ -225,7 +430,7 @@ test('admin reuses confirmation without changing roles or general profile fields
 }) => {
   test.skip(baseline)
   await open(page, 'https://app.example.test/?view=admin')
-  await page.getByRole('button', { name: 'Change login email' }).click()
+  await page.getByRole('button', { name: /Change login email/i }).click()
   await page
     .getByLabel('New email address', { exact: false })
     .fill('company@example.invalid')
@@ -250,7 +455,7 @@ test('incorrect password remains an inline error and never reports delivery', as
   await page.evaluate(() => {
     ;(window as any).identityReview.fail = true
   })
-  await page.getByRole('button', { name: 'Change login email' }).click()
+  await page.getByRole('button', { name: /Change login email/i }).click()
   await page
     .getByLabel('New email address', { exact: false })
     .fill('company@example.invalid')
@@ -314,9 +519,7 @@ test('compact profile fits desktop and remains usable on tablets and phones', as
 }) => {
   test.skip(baseline)
   await open(page)
-  await expect(
-    page.getByRole('heading', { name: 'My Profile' })
-  ).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'My Profile' })).toBeVisible()
   const bounds = await page
     .getByRole('form', { name: 'Personal information' })
     .boundingBox()
@@ -343,7 +546,7 @@ test('compact profile fits desktop and remains usable on tablets and phones', as
       })
     ).toHaveAttribute('href', '/pages/agency/configuration?section=agency')
   }
-  await page.getByRole('button', { name: 'Change login email' }).click()
+  await page.getByRole('button', { name: /Change login email/i }).click()
   await page
     .getByRole('button', { name: 'Send confirmation' })
     .scrollIntoViewIfNeeded()

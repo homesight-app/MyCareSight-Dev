@@ -229,7 +229,10 @@ export default function AddLeadModal({
         branchId: editLead.branch_id ?? undefined,
         stage: editLead.stage ?? "new",
         source: editLead.source ?? "Other",
-        price: context.billingVisible && editLead.price != null ? String(editLead.price) : "",
+        price:
+          context.billingVisible && editLead.price != null
+            ? String(editLead.price)
+            : "",
         retainerAmount:
           editLead.retainer_amount != null
             ? String(editLead.retainer_amount)
@@ -369,7 +372,9 @@ export default function AddLeadModal({
         companyName: data.companyName || undefined,
         serviceType: data.serviceType || undefined,
         branchId: branchesEnabled && canEditBranch ? data.branchId : undefined,
-        ...(context.billingVisible ? { price: numericOrNull(data.price ?? "") } : {}),
+        ...(context.billingVisible
+          ? { price: numericOrNull(data.price ?? "") }
+          : {}),
         retainerAmount: context.billingVisible
           ? numericOrNull(data.retainerAmount ?? "")
           : undefined,
@@ -417,7 +422,9 @@ export default function AddLeadModal({
             : undefined,
         stage: data.stage || "new",
         source: data.source || "Other",
-        ...(context.billingVisible ? { price: numericOrNull(data.price ?? "") } : {}),
+        ...(context.billingVisible
+          ? { price: numericOrNull(data.price ?? "") }
+          : {}),
         retainerAmount: context.billingVisible
           ? numericOrNull(data.retainerAmount ?? "")
           : null,
@@ -485,7 +492,7 @@ export default function AddLeadModal({
         <div>
           <div className="flex items-center justify-between mb-3">
             <p className="text-xs font-semibold text-gray-500 uppercase tracking-wider">
-              Contact
+              Contact (Client Information)
             </p>
             {context.leadType === "agency" && (
               <div className="flex items-center bg-gray-100 rounded-lg p-0.5">

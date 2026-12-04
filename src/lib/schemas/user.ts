@@ -32,3 +32,15 @@ export const addUserSchema = z.object({
 })
 
 export type AddUserFormData = z.infer<typeof addUserSchema>
+
+// Shared by both authenticated password screens and their server boundary.
+export const currentPasswordChangeSchema = z.object({
+  currentPassword: z.string().min(1, 'Current password is required').max(256),
+  newPassword: z.string().min(8, 'Password must be at least 8 characters').max(256),
+}).strict()
+export const changePasswordFormSchema = currentPasswordChangeSchema.extend({
+  confirmPassword: z.string().min(1, 'Please confirm your password').max(256),
+}).refine(data => data.newPassword === data.confirmPassword, {
+  message: "Passwords don't match", path: ['confirmPassword'],
+})
+export type ChangePasswordFormData = z.infer<typeof changePasswordFormSchema>

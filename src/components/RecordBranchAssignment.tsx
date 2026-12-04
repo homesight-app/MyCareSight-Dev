@@ -8,7 +8,7 @@ import { toast } from 'sonner'
 import Button from '@/components/ui/PrimaryButton'
 import { assignRecordBranchesAction, getRecordBranchesAction } from '@/app/actions/agency-branches'
 import { branchAssignmentSchema } from '@/lib/schemas/agency-branches'
-import type { BranchRecordKind } from '@/lib/agency-branches'
+import { branchOptionLabel, type BranchRecordKind } from '@/lib/agency-branches'
 import type { z } from 'zod'
 
 /** On-demand: unopened assignments issue no request and never block record data. */
@@ -49,11 +49,11 @@ export default function RecordBranchAssignment({ kind, recordId }: { kind: Branc
         <fieldset disabled={isSubmitting || !result.data.canEdit}>
           <legend className="font-semibold">{kind === 'application' ? 'Associated branches' : 'Current branch'} <span className="text-danger">*</span></legend>
           {kind === 'application' ? result.data.branches.map(branch => <label key={branch.id} className="block">
-            <input type="checkbox" value={branch.id} {...register('branchIds')} disabled={isSubmitting || !result.data.canEdit || branch.status !== 'active'} /> {branch.name}{branch.status !== 'active' && ' (inactive)'}
+            <input type="checkbox" value={branch.id} {...register('branchIds')} disabled={isSubmitting || !result.data.canEdit || branch.status !== 'active'} /> {branchOptionLabel(branch)}
           </label>) : <Controller name="branchIds" control={control} render={({ field }) => <select aria-label="Current branch"
             ref={field.ref} name={field.name} onBlur={field.onBlur} value={field.value[0] ?? ''} onChange={event => field.onChange([event.target.value])}
             className="rounded-ui-control border border-secondary-border px-3 py-2">
-            {result.data.branches.map(branch => <option key={branch.id} value={branch.id} disabled={branch.status !== 'active'}>{branch.name}{branch.status !== 'active' && ' (inactive)'}</option>)}
+            {result.data.branches.map(branch => <option key={branch.id} value={branch.id} disabled={branch.status !== 'active'}>{branchOptionLabel(branch)}</option>)}
           </select>} />}
         </fieldset>
         {errors.branchIds && <p role="alert" className="text-danger">{errors.branchIds.message}</p>}

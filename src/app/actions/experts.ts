@@ -6,6 +6,7 @@ import * as q from '@/lib/supabase/query'
 import { hashPassword } from '@/lib/auth/password'
 import { randomUUID } from 'crypto'
 import { sendInvitationEmail } from '@/lib/email'
+import { getSession } from '@/lib/auth'
 
 export interface CreateExpertData {
   firstName: string
@@ -19,6 +20,8 @@ export interface CreateExpertData {
 }
 
 export async function createExpert(data: CreateExpertData) {
+  const session = await getSession()
+  if (!session || session.profile?.role !== 'admin') return { error: 'Forbidden', data: null }
   try {
     const normalizedEmail = data.email.toLowerCase().trim()
     const fullName = `${data.firstName.trim()} ${data.lastName.trim()}`.trim()

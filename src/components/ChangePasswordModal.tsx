@@ -1,27 +1,15 @@
 'use client'
 
 import { useState } from 'react'
-import { useRouter } from 'next/navigation'
 import { signOut } from 'next-auth/react'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
-import * as z from 'zod'
+import {changePasswordFormSchema, type ChangePasswordFormData} from '@/lib/schemas/user'
 import { Lock, Eye, EyeOff } from 'lucide-react'
 import Button from '@/components/ui/PrimaryButton'
 import Modal from './Modal'
-import { updateCurrentUserPasswordAction } from '@/app/actions/auth'
+import { changePasswordAction } from '@/app/actions/auth'
 
-const changePasswordSchema = z
-  .object({
-    newPassword: z.string().min(6, 'Password must be at least 6 characters'),
-    confirmPassword: z.string().min(6, 'Please confirm your password'),
-  })
-  .refine((data) => data.newPassword === data.confirmPassword, {
-    message: "Passwords don't match",
-    path: ['confirmPassword'],
-  })
-
-type ChangePasswordFormData = z.infer<typeof changePasswordSchema>
 
 interface ChangePasswordModalProps {
   isOpen: boolean
@@ -32,7 +20,6 @@ export default function ChangePasswordModal({
   isOpen,
   onClose
 }: ChangePasswordModalProps) {
-  const router = useRouter()
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [showNewPassword, setShowNewPassword] = useState(false)
@@ -44,7 +31,8 @@ export default function ChangePasswordModal({
     formState: { errors },
     reset,
   } = useForm<ChangePasswordFormData>({
-    resolver: zodResolver(changePasswordSchema),
+    resolver: zodResolver(changePasswordFormSchema),
+    mode: 'onBlur',
   })
 
   const onSubmit = async (data: ChangePasswordFormData) => {
@@ -52,7 +40,7 @@ export default function ChangePasswordModal({
     setError(null)
 
     try {
-      const result = await updateCurrentUserPasswordAction(data.newPassword)
+      const result = await changePasswordAction(data.currentPassword, data.newPassword)
 
       if (result.error) {
         setError(result.error)
@@ -83,7 +71,7 @@ export default function ChangePasswordModal({
       title="Change Password"
       size="md"
     >
-      <form onSubmit={handleSubmit(onSubmit)} className="space-y-6">
+      <form noValidate onSubmit={handleSubmit(onSubmit)} className="space-y-6">
         {error && (
           <div className="bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-xl text-sm">
             {error}
@@ -91,8 +79,18 @@ export default function ChangePasswordModal({
         )}
 
         <div>
+          <label htmlFor="currentPassword" className="block text-sm font-semibold text-gray-700 mb-2">
+            Current Password <span className="text-red-600">*</span>
+          </label>
+          <input id="currentPassword" type="password" autoComplete="current-password"
+            {...register('currentPassword')} disabled={isLoading} aria-invalid={!!errors.currentPassword}
+            aria-describedby={errors.currentPassword ? 'current-password-error' : undefined}
+            className="text-black block w-full px-4 py-3 border border-gray-300 rounded-xl" />
+          {errors.currentPassword && <p id="current-password-error" className="mt-1 text-sm text-red-600">{errors.currentPassword.message}</p>}
+        </div>
+        <div>
           <label htmlFor="newPassword" className="block text-sm font-semibold text-gray-700 mb-2">
-            New Password
+            New Password <span className="text-red-600">*</span>
           </label>
           <div className="relative">
             <div className="absolute inset-y-0 left-0 pl-4 flex items-center pointer-events-none">
@@ -100,6 +98,8 @@ export default function ChangePasswordModal({
             </div>
             <input
               id="newPassword"
+              autoComplete="new-password"
+              aria-invalid={!!errors.newPassword}
               type={showNewPassword ? 'text' : 'password'}
               {...register('newPassword')}
               placeholder="Enter new password"
@@ -108,6 +108,7 @@ export default function ChangePasswordModal({
             />
             <button
               type="button"
+              aria-label={showNewPassword ? "Hide new password" : "Show new password"}
               onClick={() => setShowNewPassword(!showNewPassword)}
               className="absolute inset-y-0 right-0 pr-4 flex items-center"
               disabled={isLoading}
@@ -124,12 +125,12 @@ export default function ChangePasswordModal({
               {errors.newPassword.message}
             </p>
           )}
-          <p className="mt-1 text-xs text-gray-500">Must be at least 6 characters</p>
+          <p className="mt-1 text-xs text-gray-500">Must be at least 8 characters</p>
         </div>
 
         <div>
           <label htmlFor="confirmPassword" className="block text-sm font-semibold text-gray-700 mb-2">
-            Confirm New Password
+            Confirm New Password <span className="text-red-600">*</span>
           </label>
           <div className="relative">
             <div className="absolute inset-y-0 left-0 pl-4 flex items-center pointer-events-none">
@@ -137,6 +138,8 @@ export default function ChangePasswordModal({
             </div>
             <input
               id="confirmPassword"
+              autoComplete="new-password"
+              aria-invalid={!!errors.confirmPassword}
               type={showConfirmPassword ? 'text' : 'password'}
               {...register('confirmPassword')}
               placeholder="Confirm new password"
@@ -145,6 +148,7 @@ export default function ChangePasswordModal({
             />
             <button
               type="button"
+              aria-label={showConfirmPassword ? "Hide confirmation password" : "Show confirmation password"}
               onClick={() => setShowConfirmPassword(!showConfirmPassword)}
               className="absolute inset-y-0 right-0 pr-4 flex items-center"
               disabled={isLoading}

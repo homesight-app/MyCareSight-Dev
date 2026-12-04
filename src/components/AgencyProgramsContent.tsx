@@ -7,6 +7,7 @@ import ApplyForNewLicenseButton from '@/components/ApplyForNewLicenseButton'
 import DataTable, { type DataTableColumn } from '@/components/ui/DataTable'
 import Button from '@/components/ui/PrimaryButton'
 import { useAgencyBranchOptions } from '@/hooks/useAgencyBranchOptions'
+import { branchOptionLabel } from '@/lib/agency-branches'
 import { cancelProgramRequest } from '@/app/actions/applications'
 import { toast } from 'sonner'
 
@@ -124,7 +125,7 @@ export default function AgencyProgramsContent({ programs, totalCount, page, page
   ]
   const choices = branchOptions.result?.success ? branchOptions.result.data : []
   const filters = branchesEnabled ? [{ key: 'branch', label: 'Filter services by branch', value: query.branch,
-    options: [{ value: '', label: 'All branches' }, ...choices.map(branch => ({ value: branch.id, label: branch.name + (branch.status !== 'active' ? ' (inactive)' : '') })),
+    options: [{ value: '', label: 'All branches' }, ...choices.map(branch => ({ value: branch.id, label: branchOptionLabel(branch) })),
       ...(query.branch && !choices.some(branch => branch.id === query.branch) ? [{ value: query.branch, label: 'Selected branch' }] : [])],
     onChange: (branch: string) => changeQuery({ branch }) }] : []
 

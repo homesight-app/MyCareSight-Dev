@@ -2,7 +2,7 @@ import 'server-only'
 import { randomUUID } from 'node:crypto'
 import sql, { withUserContext } from '@/db'
 import { getSession } from '@/lib/auth'
-import { agencyBranchesEnabled, BRANCH_OPTION_LIMIT, BRANCH_PAGE_SIZE, type AgencyBranch, type BranchRecordKind } from '@/lib/agency-branches'
+import { agencyBranchesEnabled, BRANCH_OPTION_LIMIT, BRANCH_PAGE_SIZE, sortBranchOptions, type AgencyBranch, type AgencyBranchOption, type BranchRecordKind } from '@/lib/agency-branches'
 import type { BranchFormData } from '@/lib/schemas/agency-branches'
 import { assertAgencyCapability } from '@/lib/feature-access'
 
@@ -80,7 +80,7 @@ async function options(actor: Actor) {
     street_address, city, state, zip_code, phone, email FROM public.agency_branches
     WHERE agency_id = ${actor.agencyId}::uuid ORDER BY code, id LIMIT ${BRANCH_OPTION_LIMIT + 1}`
   if (rows.length > BRANCH_OPTION_LIMIT) throw new BranchError('This agency exceeds the branch selector limit. Contact support.')
-  return rows
+  return sortBranchOptions(rows)
 }
 
 export async function branchOptions() {
@@ -176,7 +176,7 @@ export async function getRecordBranchAssignment(kind: BranchRecordKind, recordId
     const branchIds = await recordBranches(actor, kind, recordId, false)
     const branches = await options(actor)
     await audit(actor, 'read_record_branches', recordId, kind === 'client' ? 'patients' : kind === 'lead' ? 'leads' : 'applications')
-    return { branchIds, branches: branches.map(({ id, name, status }) => ({ id, name, status })), canEdit: actor.role === 'company_owner' }
+    return { branchIds, branches: branches.map(({ id, name, status, is_default }): AgencyBranchOption => ({ id, name, status, is_default })), canEdit: actor.role === 'company_owner' }
   })
 }
 

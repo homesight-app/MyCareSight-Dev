@@ -7,9 +7,11 @@ import { zodResolver } from '@hookform/resolvers/zod'
 import { profileSchema, type ProfileFormData } from '@/lib/schemas/profile'
 import { User, Mail, Save, ArrowLeft } from 'lucide-react'
 import Link from 'next/link'
-import * as q from '@/app/actions/query-bridge'
+import {updatePersonalProfile} from '@/app/actions/users'
+import EmailChangeForm from '@/components/EmailChangeForm'
+import EmailInput from '@/components/ui/EmailInput'
 import { UserRole } from '@/types/auth'
-import { updateUserEmailAction } from '@/app/actions/auth'
+
 
 
 interface ProfileFormProps {
@@ -41,10 +43,11 @@ export default function ProfileForm({ user, profile }: ProfileFormProps) {
   const {
     register,
     handleSubmit,
+    setError: setFieldError,
     formState: { errors },
     reset,
   } = useForm<ProfileFormData>({
-    resolver: zodResolver(profileSchema),
+    resolver: zodResolver(profileSchema), mode:'onBlur',
     defaultValues: {
       fullName: profile?.full_name || '',
       email: profile?.email || user.email || '',
@@ -69,26 +72,11 @@ export default function ProfileForm({ user, profile }: ProfileFormProps) {
 
     try {
 
-      const { error: updateError } = await q.updateUserProfile(user.id, {
-        full_name: data.fullName,
-        role: data.role,
-        updated_at: new Date().toISOString(),
-      })
-
-      if (updateError) {
-        setError(updateError.message)
-        setIsLoading(false)
-        return
-      }
-
-      // Update email in user_profiles if changed
-      if (data.email !== user.email) {
-        const { error: emailError } = await updateUserEmailAction(data.email)
-        if (emailError) {
-          setError(emailError)
-          setIsLoading(false)
-          return
-        }
+      const result=await updatePersonalProfile({fullName:data.fullName})
+      if(result.error){
+        setError(result.error)
+        if('fieldErrors' in result && result.fieldErrors?.fullName)setFieldError('fullName',{message:result.fieldErrors.fullName[0]})
+        setIsLoading(false);return
       }
 
       setSuccess(true)
@@ -105,7 +93,7 @@ export default function ProfileForm({ user, profile }: ProfileFormProps) {
   }
 
   return (
-    <form onSubmit={handleSubmit(onSubmit)} className="space-y-6">
+    <><form noValidate onSubmit={handleSubmit(onSubmit)} className="space-y-6">
       {error && (
         <div className="bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-xl text-sm">
           {error}
@@ -149,9 +137,9 @@ export default function ProfileForm({ user, profile }: ProfileFormProps) {
           <div className="absolute inset-y-0 left-0 pl-4 flex items-center pointer-events-none">
             <Mail className="h-5 w-5 text-gray-400" />
           </div>
-          <input
+          <EmailInput
             id="email"
-            type="email"
+            readOnly
             {...register('email')}
             placeholder="you@example.com"
             className="block w-full pl-12 pr-4 py-3 border border-gray-300 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none transition-all"
@@ -161,10 +149,11 @@ export default function ProfileForm({ user, profile }: ProfileFormProps) {
           <p className="mt-1 text-sm text-red-600">{errors.email.message}</p>
         )}
         <p className="mt-1 text-xs text-gray-500">
-          Changing your email will require verification
+          Use Change login email below to update this address after verification.
         </p>
       </div>
 
+      <input type="hidden" {...register('role')}/>
       {/* Role Field */}
       <div>
         <label htmlFor="role" className="block text-sm font-semibold text-gray-700 mb-2">
@@ -172,7 +161,8 @@ export default function ProfileForm({ user, profile }: ProfileFormProps) {
         </label>
         <select
           id="role"
-          {...register('role')}
+          disabled
+          value={profile?.role||'staff_member'}
           className="block w-full px-4 py-3 border border-gray-300 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none transition-all"
         >
           {ROLE_OPTIONS.map((role) => (
@@ -204,7 +194,7 @@ export default function ProfileForm({ user, profile }: ProfileFormProps) {
           {isLoading ? 'Saving...' : 'Save Changes'}
         </button>
       </div>
-    </form>
+    </form><EmailChangeForm userId={user.id} currentEmail={profile?.email||user.email||''}/></>
   )
 }
 

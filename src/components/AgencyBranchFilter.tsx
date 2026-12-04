@@ -4,6 +4,7 @@ import { useState } from 'react'
 import { useRouter } from 'next/navigation'
 import Button from '@/components/ui/PrimaryButton'
 import { branchOptionsAction } from '@/app/actions/agency-branches'
+import { branchOptionLabel } from '@/lib/agency-branches'
 
 export default function AgencyBranchFilter({ value }: { value?: string }) {
   const router = useRouter()
@@ -32,7 +33,7 @@ export default function AgencyBranchFilter({ value }: { value?: string }) {
         router.push(`?${params.toString()}`, { scroll: false })
       }}>
       <option value="">All branches</option>
-      {result.data.map(branch => <option key={branch.id} value={branch.id}>{branch.name}{branch.status === 'inactive' ? ' (inactive)' : ''}</option>)}
+      {result.data.map(branch => <option key={branch.id} value={branch.id}>{branchOptionLabel(branch)}</option>)}
     </select></label>}
   </div>
 }

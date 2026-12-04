@@ -8,6 +8,8 @@ import {
   validateMigrationControl,
   extractVerifierRows,
   validateVerifierRows,
+  assessMigrationState,
+  verifySupersededMigrations,
 } from './migration-control.mjs'
 
 const migrationLockKey = 5065711538674801
@@ -15,7 +17,9 @@ const migrationLoginRole = 'mycaresight_migrator'
 const migrationExecutionRole = 'mycaresight_schema_owner'
 
 function printUsage() {
-  console.error('Usage: node scripts/database-migrations/cli.mjs <validate|status|apply>')
+  console.error(
+    'Usage: node scripts/database-migrations/cli.mjs <validate|status|apply>'
+  )
 }
 
 function connect(databaseUrl) {
@@ -35,19 +39,26 @@ async function verifyTargetIdentity(sql, target) {
            current_setting('neon.branch_id', true) AS branch_id
   `
   if (identity.database_name !== target.expectedDatabase) {
-    throw new Error('Connected database identity does not match MIGRATION_EXPECTED_DATABASE')
+    throw new Error(
+      'Connected database identity does not match MIGRATION_EXPECTED_DATABASE'
+    )
   }
   if (identity.branch_id !== target.expectedBranchId) {
-    throw new Error('Connected Neon branch does not match MIGRATION_EXPECTED_BRANCH_ID')
+    throw new Error(
+      'Connected Neon branch does not match MIGRATION_EXPECTED_BRANCH_ID'
+    )
   }
   if (identity.session_user !== migrationLoginRole) {
-    throw new Error(`Database migration connection must authenticate as ${migrationLoginRole}`)
+    throw new Error(
+      `Database migration connection must authenticate as ${migrationLoginRole}`
+    )
   }
 }
 
 async function assumeExecutionRole(sql) {
   await sql.unsafe(`SET LOCAL ROLE ${migrationExecutionRole}`)
-  const [identity] = await sql`SELECT session_user AS session_user, current_user AS current_user`
+  const [identity] =
+    await sql`SELECT session_user AS session_user, current_user AS current_user`
   if (
     identity.session_user !== migrationLoginRole ||
     identity.current_user !== migrationExecutionRole
@@ -72,24 +83,19 @@ async function readLedger(sql) {
   `
 }
 
-function assessState(manifest, applied, migrationEnvironment) {
-  const byId = new Map(applied.map((row) => [row.migration_id, row]))
-  const applicable = manifest.managedMigrations.filter((migration) =>
-    migration.environments.includes(migrationEnvironment)
+async function verifySuperseded(transaction, state) {
+  await verifySupersededMigrations(state, async (replacement) =>
+    transaction.unsafe(
+      await readFile(join(migrationsDirectory, replacement.verifier), 'utf8')
+    )
   )
-  const pending = []
-  const drifted = []
-  for (const migration of applicable) {
-    const row = byId.get(migration.id)
-    if (!row) pending.push(migration)
-    else if (
-      row.file_name !== migration.file ||
-      row.checksum_sha256 !== migration.checksumSha256
-    ) {
-      drifted.push(migration.id)
-    }
-  }
-  return { byId, pending, drifted }
+}
+
+function printSuperseded(state) {
+  if (state.superseded.length)
+    console.log(
+      `  superseded migrations (replacement receipt and live verifier checked; no historical receipt added): ${state.superseded.map(({ migration, replacement }) => `${migration.id} -> ${replacement.id}`).join(', ')}`
+    )
 }
 
 async function validate() {
@@ -114,20 +120,27 @@ async function status() {
       return
     }
 
-    const applied = await sql.begin(async (transaction) => {
+    const { applied, state } = await sql.begin(async (transaction) => {
+      await transaction.unsafe('SET TRANSACTION READ ONLY')
       await assumeExecutionRole(transaction)
-      return readLedger(transaction)
+      const applied = await readLedger(transaction)
+      const state = assessMigrationState(
+        validation.manifest,
+        applied,
+        target.migrationEnvironment
+      )
+      if (!state.drifted.length) await verifySuperseded(transaction, state)
+      return { applied, state }
     })
-    const { byId, pending, drifted } = assessState(
-      validation.manifest,
-      applied,
-      target.migrationEnvironment
-    )
+    const { byId, pending, drifted } = state
 
     console.log(`Migration status for ${target.migrationEnvironment}:`)
     console.log(`  applied ledger rows: ${applied.length}`)
-    console.log(`  pending managed migrations: ${pending.map(({ id }) => id).join(', ') || 'none'}`)
+    console.log(
+      `  pending managed migrations: ${pending.map(({ id }) => id).join(', ') || 'none'}`
+    )
     console.log(`  checksum mismatches: ${drifted.join(', ') || 'none'}`)
+    if (!drifted.length) printSuperseded(state)
     console.log(
       `  legacy baseline recorded: ${byId.has(validation.manifest.legacyBaseline.recordId) ? 'yes' : 'no'}`
     )
@@ -138,8 +151,14 @@ async function status() {
 }
 
 async function applyMigration(transaction, migration, target) {
-  const migrationSql = await readFile(join(migrationsDirectory, migration.file), 'utf8')
-  const verifierSql = await readFile(join(migrationsDirectory, migration.verifier), 'utf8')
+  const migrationSql = await readFile(
+    join(migrationsDirectory, migration.file),
+    'utf8'
+  )
+  const verifierSql = await readFile(
+    join(migrationsDirectory, migration.verifier),
+    'utf8'
+  )
   const startedAt = performance.now()
 
   await transaction.unsafe(migrationSql)
@@ -170,10 +189,13 @@ async function apply() {
   const validation = await validateMigrationControl()
   const target = readTargetConfiguration()
   if (target.releaseSha === null) {
-    throw new Error('MIGRATION_RELEASE_SHA is required when applying migrations')
+    throw new Error(
+      'MIGRATION_RELEASE_SHA is required when applying migrations'
+    )
   }
   const sql = connect(target.databaseUrl)
   const appliedIds = []
+  let finalState
   let baselineRequired = false
 
   try {
@@ -184,9 +206,13 @@ async function apply() {
 
       const exists = await ledgerExists(transaction)
       if (!exists) {
-        const bootstrap = validation.manifest.managedMigrations.find(({ id }) => id === '038')
+        const bootstrap = validation.manifest.managedMigrations.find(
+          ({ id }) => id === '038'
+        )
         if (!bootstrap?.environments.includes(target.migrationEnvironment)) {
-          throw new Error('Ledger bootstrap migration 038 is not approved for this environment')
+          throw new Error(
+            'Ledger bootstrap migration 038 is not approved for this environment'
+          )
         }
         await applyMigration(transaction, bootstrap, target)
         appliedIds.push(bootstrap.id)
@@ -195,20 +221,33 @@ async function apply() {
       }
 
       const applied = await readLedger(transaction)
-      const { byId, pending, drifted } = assessState(
+      const state = assessMigrationState(
         validation.manifest,
         applied,
         target.migrationEnvironment
       )
+      const { byId, pending, drifted } = state
       if (drifted.length > 0) {
-        throw new Error(`Applied migration checksum or filename mismatch: ${drifted.join(', ')}`)
+        throw new Error(
+          `Applied migration checksum or filename mismatch: ${drifted.join(', ')}`
+        )
       }
       if (!byId.has('038')) {
-        throw new Error('Migration ledger exists without its 038 bootstrap record')
+        throw new Error(
+          'Migration ledger exists without its 038 bootstrap record'
+        )
       }
-      if (pending.length > 0 && !byId.has(validation.manifest.legacyBaseline.recordId)) {
-        throw new Error('Legacy baseline must be reviewed and recorded before post-038 migrations')
+      if (
+        pending.length > 0 &&
+        !byId.has(validation.manifest.legacyBaseline.recordId)
+      ) {
+        throw new Error(
+          'Legacy baseline must be reviewed and recorded before post-038 migrations'
+        )
       }
+
+      await verifySuperseded(transaction, state)
+      finalState = state
 
       for (const migration of pending) {
         await applyMigration(transaction, migration, target)
@@ -217,15 +256,20 @@ async function apply() {
     })
 
     if (appliedIds.length === 0) {
-      console.log(`Migration apply for ${target.migrationEnvironment}: no pending migrations.`)
+      console.log(
+        `Migration apply for ${target.migrationEnvironment}: no pending migrations.`
+      )
     } else {
       console.log(
         `Migration apply for ${target.migrationEnvironment}: applied ${appliedIds.join(', ')} and committed verifier evidence.`
       )
     }
     if (baselineRequired) {
-      console.log('Legacy baseline review and recording are required before any later migration can run.')
+      console.log(
+        'Legacy baseline review and recording are required before any later migration can run.'
+      )
     }
+    if (finalState) printSuperseded(finalState)
   } finally {
     await sql.end({ timeout: 5 })
   }
@@ -241,7 +285,8 @@ try {
     process.exitCode = 1
   }
 } catch (error) {
-  const message = error instanceof Error ? error.message : 'Unknown migration-control error'
+  const message =
+    error instanceof Error ? error.message : 'Unknown migration-control error'
   console.error(`Migration control failed: ${message}`)
   process.exitCode = 1
 }

@@ -14,6 +14,7 @@ jest.mock('@/lib/ssn-crypto', () => ({
 jest.mock('@/db', () => ({
   __esModule: true,
   default: jest.fn(),
+  withActorContext: jest.fn(async (id:string,callback:()=>Promise<unknown>)=>jest.requireMock('@/db').withUserContext(id,'',null,callback)),
   withUserContext: jest.fn(async (
     _userId: string,
     _role: string,
@@ -35,7 +36,7 @@ test('denies an unauthorized actor before invoking SSN encryption', async () => 
     user: { id: ACTOR_ID },
     profile: { role: 'expert', agency_id: null },
   } as Awaited<ReturnType<typeof getSession>>)
-  ;(sql as unknown as jest.Mock).mockResolvedValueOnce([{ user_id: TARGET_ID, agency_id: AGENCY_ID }])
+  ;(sql as unknown as jest.Mock).mockResolvedValueOnce([]).mockResolvedValueOnce([{ user_id: TARGET_ID, agency_id: AGENCY_ID }])
 
   await expect(savePersonnelDetails(
     { agencyId: AGENCY_ID, userProfileId: TARGET_ID },
@@ -61,6 +62,7 @@ test('prevents a care coordinator from changing DOB or SSN before encryption', a
     profile: { role: 'care_coordinator', agency_id: AGENCY_ID },
   } as Awaited<ReturnType<typeof getSession>>)
   ;(sql as unknown as jest.Mock)
+    .mockResolvedValueOnce([])
     .mockResolvedValueOnce([{ user_id: TARGET_ID, agency_id: AGENCY_ID }])
     .mockResolvedValueOnce([{ ok: true }])
     .mockResolvedValueOnce([{

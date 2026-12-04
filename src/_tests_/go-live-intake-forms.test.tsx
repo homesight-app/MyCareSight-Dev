@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import AddNewClientModal from '@/components/AddNewClientModal'
 import AddLeadModal from '@/components/AddLeadModal'
 import { createCareRecipientAction } from '@/app/actions/patients'
@@ -94,7 +94,7 @@ test('new agency lead lazily loads branch choices and submits selected branch pl
   view.rerender(<AddLeadModal isOpen onClose={jest.fn()} onSuccess={jest.fn()} context={AGENCY_LEAD_CONTEXT} branchesEnabled />)
   await waitFor(() => expect(screen.getByLabelText('Branch')).toBeEnabled())
   expect(branchOptionsAction).toHaveBeenCalledTimes(1)
-  expect(screen.getByLabelText('Branch')).toHaveValue('')
+  expect(screen.getByLabelText('Branch')).toHaveValue(main)
   fillNames()
   fireEvent.change(screen.getByLabelText('Branch'), { target: { value: west } })
   expect(screen.queryByLabelText('Price ($)')).not.toBeInTheDocument()
@@ -109,9 +109,37 @@ test('default branch can be restored while Price stays omitted', async () => {
   await waitFor(() => expect(screen.getByLabelText('Branch')).toBeEnabled())
   fillNames()
   fireEvent.change(screen.getByLabelText('Branch'), { target: { value: west } })
-  fireEvent.change(screen.getByLabelText('Branch'), { target: { value: '' } })
+  fireEvent.change(screen.getByLabelText('Branch'), { target: { value: main } })
   fireEvent.click(screen.getByRole('button', { name: 'Add Lead' }))
-  await waitFor(() => expect(createLead).toHaveBeenCalledWith(expect.objectContaining({ branchId: undefined })))
+  await waitFor(() => expect(createLead).toHaveBeenCalledWith(expect.objectContaining({ branchId: main })))
+})
+
+test('a single-branch agency gets one actual option, preselected and submitted by UUID', async () => {
+  jest.mocked(branchOptionsAction).mockResolvedValue({success:true,data:[{id:main,name:'Main',status:'active',is_default:true}]})
+  render(<AddLeadModal isOpen onClose={jest.fn()} onSuccess={jest.fn()} context={AGENCY_LEAD_CONTEXT} branchesEnabled />)
+  const select=screen.getByLabelText('Branch')
+  await waitFor(()=>expect(select).toHaveValue(main))
+  expect(within(select).getAllByRole('option').map(option=>option.textContent)).toEqual(['Main (default)'])
+  expect(screen.queryByRole('option',{name:'Agency default branch'})).not.toBeInTheDocument()
+  fillNames()
+  fireEvent.click(screen.getByRole('button',{name:'Add Lead'}))
+  await waitFor(()=>expect(createLead).toHaveBeenCalledWith(expect.objectContaining({branchId:main})))
+})
+
+test('default branch sorts ahead of alphabetically earlier offices and later rerenders keep a manual selection',async()=>{
+  jest.mocked(branchOptionsAction).mockResolvedValue({success:true,data:[
+    {id:west,name:'Alpha office',status:'active',is_default:false},
+    {id:main,name:'Zeta office',status:'active',is_default:true},
+  ]})
+  render(<AddLeadModal isOpen onClose={jest.fn()} onSuccess={jest.fn()} context={AGENCY_LEAD_CONTEXT} branchesEnabled />)
+  const select=screen.getByLabelText('Branch')
+  await waitFor(()=>expect(select).toHaveValue(main))
+  expect(within(select).getAllByRole('option').map(option=>option.textContent)).toEqual(['Zeta office (default)','Alpha office'])
+  fireEvent.change(select,{target:{value:west}})
+  fillNames()
+  expect(select).toHaveValue(west)
+  fireEvent.click(screen.getByRole('button',{name:'Add Lead'}))
+  await waitFor(()=>expect(createLead).toHaveBeenCalledWith(expect.objectContaining({branchId:west})))
 })
 
 test('agency lead editing hides Price and omits it from updates, preserving the stored value',async()=>{

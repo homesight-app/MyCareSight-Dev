@@ -17,9 +17,9 @@ import {
 } from "lucide-react";
 import RecordActionsMenu from "@/components/ui/RecordActionsMenu";
 import SortableColumnHeader from "@/components/ui/SortableColumnHeader";
-import { useAgencyBranchOptions } from "@/hooks/useAgencyBranchOptions";
+import { AgencyBranchOptionsProvider, useAgencyBranchOptions, type AgencyBranchOptionsResult } from "@/hooks/useAgencyBranchOptions";
 import Button from "@/components/ui/PrimaryButton";
-import { recordBranchLabel } from "@/lib/agency-branches";
+import { recordBranchLabel, branchOptionLabel } from "@/lib/agency-branches";
 import AddLeadModal from "./AddLeadModal";
 import LeadsKanbanBoard from "./LeadsKanbanBoard";
 import LeadSignedModal from "./LeadSignedModal";
@@ -76,6 +76,7 @@ function isConvertedLead(lead: Lead) {
 
 interface LeadsContentProps {
   branchesEnabled?: boolean;
+  initialBranchOptions?: AgencyBranchOptionsResult;
   initialBranchFilter?: string;
   leads: Lead[];
   totalCount?: number;
@@ -98,6 +99,7 @@ interface LeadsContentProps {
 
 export default function LeadsContent({
   branchesEnabled = false,
+  initialBranchOptions,
   initialBranchFilter = "",
   leads,
   totalCount = leads.length,
@@ -119,7 +121,7 @@ export default function LeadsContent({
 }: LeadsContentProps) {
   const router = useRouter();
   const showBranchFilter = branchesEnabled && context.leadType === "patient";
-  const branchOptions = useAgencyBranchOptions(showBranchFilter);
+  const branchOptions = useAgencyBranchOptions(showBranchFilter, initialBranchOptions);
   const [branchFilter, setBranchFilter] = useState(initialBranchFilter);
   useEffect(() => setBranchFilter(initialBranchFilter), [initialBranchFilter]);
   const branchChoices = branchOptions.result?.success ? branchOptions.result.data : [];
@@ -352,7 +354,7 @@ export default function LeadsContent({
   };
 
   return (
-    <>
+    <AgencyBranchOptionsProvider value={branchOptions}>
       <div className="bg-white rounded-xl shadow-md border border-gray-100 overflow-hidden">
         {/* Header */}
         <div className="px-4 py-4 sm:px-6 border-b border-gray-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
@@ -543,7 +545,7 @@ export default function LeadsContent({
               onChange={event => { setBranchFilter(event.target.value); pushParams({ branch: event.target.value, page: 0 }); }}
               className="py-1.5 pl-2 pr-7 text-sm border border-gray-200 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none bg-white text-gray-600">
               <option value="">All branches</option>
-              {branchChoices.map(branch => <option key={branch.id} value={branch.id}>{branch.name}{branch.status !== "active" ? " (inactive)" : ""}</option>)}
+              {branchChoices.map(branch => <option key={branch.id} value={branch.id}>{branchOptionLabel(branch)}</option>)}
               {branchFilter && !branchChoices.some(branch => branch.id === branchFilter) && <option value={branchFilter}>Selected branch</option>}
             </select>
             {branchOptions.loading && <span role="status" className="text-sm text-gray-500">Loading branch choices...</span>}
@@ -1047,6 +1049,6 @@ export default function LeadsContent({
           router.refresh();
         }}
       />
-    </>
+    </AgencyBranchOptionsProvider>
   );
 }

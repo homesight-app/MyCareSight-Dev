@@ -1,5 +1,7 @@
 # Database Migration Control
 
+Managed migration 055 adds agency-managed employment fields and write guards to the existing private personnel boundary. It follows pending 054 (verified account email changes), uses the same transactional runner/verifier/checksum ledger, and performs no automatic employment-date backfill. See [profile and personnel acceptance](user-email-change.md#unified-profile-and-agency-people-editing). Neither migration was applied to a hosted database by this local implementation.
+
 Status: Phase 3 UAT workflow gate prepared locally. Development and UAT operator rehearsals passed; the workflow change is not deployed until its environment configuration is completed and the reviewed branch is merged.
 
 Development ownership-bootstrap acceptance completed on 2026-11-03. The final verifier passed every role, membership, ownership, extension, and runtime-isolation assertion. A direct `psql` login as `mycaresight_migrator` successfully used explicit `SET LOCAL ROLE mycaresight_schema_owner`, and the synthetic application smoke test passed. Migrations 038 through 040 were subsequently applied and verified manually in Development and UAT; GitHub database-writing automation remains disabled.
@@ -19,6 +21,8 @@ If the Development rehearsal reveals a regression after commit, run `001-rollbac
 The migration-control boundary replaces manual guesses about missing SQL with an ordered, checksummed manifest and an append-only database ledger. It is provider-neutral and uses the existing PostgreSQL driver. It must never log connection strings, database contents, PHI, or SQL result data beyond migration metadata.
 
 ## Files and commands
+
+Managed migration **054** adds verified self-service and administrator login-email changes. It creates authentication request metadata, restricted grants, cancellation triggers and durable rate-limit scopes, with an in-transaction verifier. Apply it through this runner before deploying the matching application. See [the email-change operations guide](user-email-change.md) for acceptance and rollback; no separately applied email-change SQL is needed.
 
 - `scripts/database-migrations/manifest.json` records the immutable legacy inventory digest and managed migrations beginning with 038.
 - `scripts/migrations/038-database-migration-ledger.sql` creates the append-only ledger.
@@ -125,6 +129,16 @@ Set these values only in the intended shell or protected GitHub environment:
 The command compares the URL hostname and database before connecting, then verifies `current_database()`, `neon.branch_id`, and `session_user=mycaresight_migrator`. It prints only counts, migration IDs, and checksum state; it does not print credentials, SQL text, verifier row content, or application data.
 
 ## Controlled apply behavior
+
+### Missing 040 receipt after 041 is already recorded
+
+The ledger can legitimately contain 041 without 040, for example when a Development branch originated from an environment where the Dev/UAT-only 040 was excluded. Before the runner correction, it treated the missing 040 receipt as pending and tried to recreate manager policies already installed by 041. The duplicate-policy error rolls back that entire apply transaction, including 040's attempted data conversion; later migrations such as 054/055 do not commit in that run.
+
+The manifest explicitly declares `040.supersededBy = "041"`. Status and apply recognize that relationship only when 038 and the reviewed legacy baseline exist, the applicable 041 ledger receipt matches its immutable filename/checksum and is not a baseline receipt, and the **current 041 verifier passes**. Status performs these reads in a read-only transaction; apply verifies under its existing transaction/advisory lock before later migrations execute. Status/apply report `040 -> 041` separately from pending/applied migrations. No 040 receipt is inserted or changed, and the old synthetic skill auto-approval is not replayed. Existing recorded 040 receipts retain normal checksum checks. Fresh Dev/UAT targets without a 041 receipt retain the original sequence. Production scopes are unchanged and continue to exclude 040.
+
+If receipt or policy verification fails, stop and inspect the safe assertion metadata. Do not drop policies, alter historical SQL/checksums, insert a fake receipt or approve pending caregiver skills to get past this failure. An absent/mismatched 041 receipt cannot be inferred from policy names. A corrective policy migration, if needed, must be reviewed separately.
+
+Operator recovery: commit the runner/manifest correction on the release branch, reload the existing private Development migrator configuration, update `MIGRATION_RELEASE_SHA` to that commit, then run validate, status, apply and status with native exit-code checks. For the reported state, a passing status should show only 054/055 pending plus verified supersession `040 -> 041`. After a successful apply those pending IDs should be gone. An ambiguous connection/commit failure still requires ledger inspection before retrying. No migration SQL or database repair needs to be pasted separately. Reverting the runner correction restores the original pending-040 failure; it does not roll back committed later migrations or change data.
 
 The runner opens one database transaction, takes a transaction-scoped advisory lock, and uses `SET LOCAL ROLE mycaresight_schema_owner`. For each pending migration it executes the immutable SQL, evaluates its declared verifier expectations, and inserts the ledger row in that same transaction. Any SQL error, false verifier assertion, nonzero required count, checksum mismatch, target mismatch, or ledger error rolls back the entire run.
 
@@ -234,6 +248,21 @@ Migration 008 grants internal-note INSERT by an explicit column list. Migration 
 Migration 052 adds only `INSERT(is_status_reason)` for `mycaresight_app`, retaining existing forced RLS and the permanent-note retention trigger. Its verifier checks the marker grant and that table-wide INSERT, marker UPDATE and jobs-marker INSERT access are unchanged. A verifier/transaction failure rolls the grant back. Earlier SQL/checksums stay unchanged; apply 052 through normal Development status/apply/status, then the configured UAT and manual staging/production workflows. No manual ledger row or standalone GRANT is required. A scheduler is not needed for today's/past status changes.
 
 For a UAT status-save failure, confirm that the matching deployment applied 052. The read-only catalog check `SELECT has_column_privilege('mycaresight_app','public.internal_notes','is_status_reason','INSERT') AS status_reason_insert_allowed;` exposes no record data. New server diagnostics use `[database]` with fixed stages `client-status-note`, `client-status-update`, `client-status-audit`, etc., and allowlisted SQL/transport codes. A 42501 note-stage event identifies a permission failure; unknown failures stay unclassified. Never share reason text, SQL parameters, client IDs, request payloads or raw errors. Business mutations are not retried automatically.
+
+## Migration test runner ownership
+
+`scripts/database-migrations/*.test.mjs` uses Node's test runner and must not be transformed or collected as a second Jest suite. `jest.config.ts` excludes only those Node-runner files; `src/_tests_/migration-supersession.test.ts` still launches the suite with `node --test`, asserts successful execution and checks its 17 passing cases. The full CI command includes that wrapper. The synthetic 047 runner harness exposes the actual migration-control module exports, overriding only synthetic target configuration and intentional verifier failure, so new CLI imports do not silently drift from a hand-maintained partial mock.
+
+For a local CI check in PowerShell:
+
+```powershell
+npm.cmd run test:ci -- --runInBand
+npm.cmd run typecheck
+npm.cmd run lint
+npm.cmd run db:migrations:validate
+```
+
+`--runInBand` limits local test concurrency; it does not narrow test selection. These checks use synthetic fixtures/offline migration validation, do not apply migrations to Neon and do not change a ledger. A failed PR check requires committing/pushing the corrected test/configuration files so GitHub tests the new commit; rerunning an unchanged failing commit does not include local fixes. Reverting this test-only correction requires no application or database rollback.
 
 ## GitHub enablement gate
 

@@ -5,7 +5,6 @@ import {
   Users, UserPlus, Loader2, RefreshCw, Search, ChevronDown, KeyRound,
 } from 'lucide-react'
 import Modal from './Modal'
-import ResetPasswordModal from './ResetPasswordModal'
 import RecordActionsMenu from '@/components/ui/RecordActionsMenu'
 import SortableColumnHeader from '@/components/ui/SortableColumnHeader'
 import { useTableState } from '@/hooks/useTableState'
@@ -13,32 +12,19 @@ import TablePagination from '@/components/ui/TablePagination'
 import {
   updateAgencyAdminStatus,
   updateCareCoordinatorStatus,
-  updateAgencyAdminProfile,
-  updateCareCoordinatorProfile,
   createAndLinkAgencyAdmin,
   addCareCoordinatorForAgency,
   promoteKeyStaffToUser,
 } from '@/app/actions/agency-users'
-import { updateKeyStaffById, addKeyStaffWithRoles } from '@/app/actions/agency-onboarding'
+import { addKeyStaffWithRoles } from '@/app/actions/agency-onboarding'
 import { getPeopleForAgency, type RawKeyStaff, type RawAdmin, type RawCoordinator } from '@/app/actions/agency-people'
-import { changePersonCredential } from '@/app/actions/agency-users'
 import PhoneInput from '@/components/ui/PhoneInput'
 import EmailInput from '@/components/ui/EmailInput'
 import { isValidUSPhone, isValidEmail, PHONE_ERROR, EMAIL_ERROR } from '@/lib/validation'
-import PersonnelDetailsModal from './PersonnelDetailsModal'
+import AgencyPersonEditor from '@/components/AgencyPersonEditor'
+import {OFFICER_ROLES} from '@/lib/constants/agency-people'
 
 // ——— Constants ————————————————————————————————————————————
-
-const OFFICER_ROLES = [
-  { key: 'president',               label: 'President' },
-  { key: 'vice_president',          label: 'Vice President' },
-  { key: 'secretary',               label: 'Secretary' },
-  { key: 'treasurer_cfo',           label: 'Treasurer / CFO' },
-  { key: 'administrator',           label: 'Administrator' },
-  { key: 'alternate_administrator', label: 'Alternate Administrator' },
-  { key: 'rn_supervisor',           label: 'RN Supervisor' },
-  { key: 'member_owner',            label: 'Member / Owner' },
-] as const
 
 type OfficerRoleKey = typeof OFFICER_ROLES[number]['key']
 
@@ -152,7 +138,7 @@ function buildPeopleRows(
       officerRole: null,
       officerRoles: [],
       ownershipPercentage: null,
-      phone: null,
+      phone: c.phone??null,
       email: c.email,
       userProfileId: c.user_id,
       credential: 'care_coordinator',
@@ -485,240 +471,6 @@ function AddPersonModal({ isOpen, onClose, agencyId, onSuccess }: AddPersonModal
 
 // ——— Edit Person modal ———————————————————————————————————
 
-interface EditPersonModalProps {
-  isOpen: boolean
-  onClose: () => void
-  agencyId: string
-  person: PersonRow
-  onSuccess: () => void
-}
-
-function EditPersonModal({ isOpen, onClose, agencyId, person, onSuccess }: EditPersonModalProps) {
-  const [firstName, setFirstName]       = useState(person.firstName)
-  const [lastName, setLastName]         = useState(person.lastName)
-  const [phone, setPhone]               = useState(person.phone ?? '')
-  const [email, setEmail]               = useState(person.email ?? '')
-  const [officerRoles, setOfficerRoles] = useState<string[]>(person.officerRoles)
-  const [credential, setCredential]     = useState<'company_owner' | 'care_coordinator' | ''>(person.credential ?? '')
-  const [submitting, setSubmitting]     = useState(false)
-  const [error, setError]               = useState<string | null>(null)
-  const [passwordOpen, setPasswordOpen] = useState(false)
-  const [phoneError, setPhoneError]     = useState<string | null>(null)
-  const [emailError, setEmailError]     = useState<string | null>(null)
-
-  useEffect(() => {
-    if (isOpen) {
-      setFirstName(person.firstName)
-      setLastName(person.lastName)
-      setPhone(person.phone ?? '')
-      setEmail(person.email ?? '')
-      setOfficerRoles(person.officerRoles)
-      setCredential(person.credential ?? '')
-      setError(null)
-      setPhoneError(null)
-      setEmailError(null)
-    }
-  }, [isOpen, person])
-
-  const toggleRole = (key: string) => {
-    setOfficerRoles(prev =>
-      prev.includes(key) ? prev.filter(r => r !== key) : [...prev, key]
-    )
-  }
-
-  const handleSubmit = async () => {
-    if (!firstName.trim() || !lastName.trim()) { setError('First and last name are required.'); return }
-    const newPhoneError = phone.trim() && !isValidUSPhone(phone) ? PHONE_ERROR : null
-    const newEmailError = email.trim() && !isValidEmail(email) ? EMAIL_ERROR : null
-    if (newPhoneError || newEmailError) {
-      setPhoneError(newPhoneError)
-      setEmailError(newEmailError)
-      return
-    }
-    setSubmitting(true)
-    setError(null)
-    const fullName = `${firstName.trim()} ${lastName.trim()}`
-
-    if (person.keyStaffId) {
-      const res = await updateKeyStaffById(agencyId, person.keyStaffId, {
-        full_legal_name: fullName,
-        telephone: phone.trim() || undefined,
-        email: email.trim() || undefined,
-        officer_roles: officerRoles,
-        officer_role: officerRoles[0] ?? null,
-      })
-      if (res.error) { setError(res.error); setSubmitting(false); return }
-    } else if (officerRoles.length > 0) {
-      const res = await addKeyStaffWithRoles(agencyId, {
-        officer_roles: officerRoles,
-        full_legal_name: fullName,
-        telephone: phone.trim() || undefined,
-        email: email.trim() || undefined,
-        user_profile_id: person.userProfileId ?? undefined,
-      })
-      if (res.error) { setError(res.error); setSubmitting(false); return }
-    }
-    if (person.adminRecordId && credential !== 'care_coordinator') {
-      const res = await updateAgencyAdminProfile(agencyId, person.adminRecordId, {
-        contact_name: fullName,
-        contact_phone: phone.trim() || undefined,
-      })
-      if (res.error) { setError(res.error); setSubmitting(false); return }
-    }
-    if (person.coordinatorRecordId && credential !== 'company_owner') {
-      const res = await updateCareCoordinatorProfile(agencyId, person.coordinatorRecordId, {
-        first_name: firstName.trim(),
-        last_name: lastName.trim(),
-      })
-      if (res.error) { setError(res.error); setSubmitting(false); return }
-    }
-
-    // Credential change
-    if (credential && credential !== person.credential && person.userProfileId) {
-      const res = await changePersonCredential(agencyId, {
-        userProfileId: person.userProfileId,
-        adminRecordId: person.adminRecordId,
-        coordinatorRecordId: person.coordinatorRecordId,
-        toCredential: credential,
-        firstName: firstName.trim(),
-        lastName: lastName.trim(),
-        email: email.trim(),
-      })
-      if (res.error) { setError(res.error); setSubmitting(false); return }
-    }
-
-    setSubmitting(false)
-    onSuccess()
-    onClose()
-  }
-
-  return (
-    <>
-      <Modal isOpen={isOpen} onClose={onClose} title="Edit Person" size="md">
-        <div className="space-y-4">
-          <div className="grid grid-cols-2 gap-3">
-            <FieldInput label="First Name" value={firstName} onChange={setFirstName} required />
-            <FieldInput label="Last Name" value={lastName} onChange={setLastName} required />
-          </div>
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-medium text-gray-600 mb-1">Phone</label>
-              <PhoneInput
-                value={phone}
-                onChange={e => { setPhone(e.target.value); if (phoneError) setPhoneError(null) }}
-                error={phoneError ?? undefined}
-                className="w-full px-3 py-1.5 text-sm border border-gray-200 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-gray-600 mb-1">Email</label>
-              <EmailInput
-                value={email}
-                onChange={e => { setEmail(e.target.value); if (emailError) setEmailError(null) }}
-                error={emailError ?? undefined}
-                className="w-full px-3 py-1.5 text-sm border border-gray-200 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none"
-              />
-            </div>
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium text-gray-600 mb-1">Officer Role(s)</label>
-            <div className="grid grid-cols-2 gap-1.5">
-              {OFFICER_ROLES.map(r => (
-                <label key={r.key} className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg border border-gray-200 cursor-pointer hover:bg-gray-50 transition-colors select-none">
-                  <input
-                    type="checkbox"
-                    checked={officerRoles.includes(r.key)}
-                    onChange={() => toggleRole(r.key)}
-                    className="w-3.5 h-3.5 rounded border-gray-300 text-brand focus:ring-brand"
-                  />
-                  <span className="text-xs text-gray-700">{r.label}</span>
-                </label>
-              ))}
-            </div>
-            {officerRoles.length === 0 && (
-              <p className="mt-1 text-xs text-gray-400">No role selected — person is a contact only.</p>
-            )}
-          </div>
-
-          {person.credential && (
-            <div className="border-t border-gray-100 pt-3 space-y-3">
-              <div>
-                <label className="block text-xs font-medium text-gray-600 mb-1">System Credential</label>
-                <div className="grid grid-cols-2 gap-2">
-                  {([
-                    { value: 'company_owner',    label: 'Agency Admin',     desc: 'Full agency access' },
-                    { value: 'care_coordinator', label: 'Care Coordinator', desc: 'Scheduling & coordination' },
-                  ] as const).map(opt => (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      onClick={() => setCredential(opt.value)}
-                      className={`text-left px-3 py-2.5 rounded-lg border-2 transition-colors ${credential === opt.value ? 'border-blue-500 bg-blue-50' : 'border-gray-200 hover:border-gray-300'}`}
-                    >
-                      <p className="text-sm font-medium text-gray-900">{opt.label}</p>
-                      <p className="text-xs text-gray-500 mt-0.5">{opt.desc}</p>
-                    </button>
-                  ))}
-                </div>
-                {credential !== person.credential && (
-                  <p className="mt-1.5 text-xs text-amber-600">
-                    This will change the user&apos;s system access level.
-                  </p>
-                )}
-              </div>
-
-              <div className="flex items-center justify-between">
-                <div>
-                  <p className="text-sm font-medium text-gray-900">Password</p>
-                  <p className="text-xs text-gray-500 mt-0.5">Set a new password for this user.</p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setPasswordOpen(true)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium text-gray-700 border border-gray-200 rounded-lg hover:bg-gray-50 transition-colors"
-                >
-                  Change Password
-                </button>
-              </div>
-            </div>
-          )}
-
-          {error && <p className="text-xs text-red-600">{error}</p>}
-
-          <div className="flex gap-2 pt-1">
-            <button
-              type="button"
-              onClick={handleSubmit}
-              disabled={submitting}
-              className="inline-flex items-center gap-1.5 px-4 py-2 bg-brand text-white text-sm font-semibold rounded-lg hover:bg-brand-hover transition-colors disabled:opacity-50"
-            >
-              {submitting ? <Loader2 className="w-4 h-4 animate-spin" /> : null}
-              {submitting ? 'Saving…' : 'Save Changes'}
-            </button>
-            <button type="button" onClick={onClose} className="px-4 py-2 text-sm text-gray-600 border border-gray-200 rounded-lg hover:bg-gray-50 transition-colors">
-              Cancel
-            </button>
-          </div>
-        </div>
-      </Modal>
-
-      {person.userProfileId && (
-        <ResetPasswordModal
-          isOpen={passwordOpen}
-          onClose={() => setPasswordOpen(false)}
-          userName={person.fullName}
-          userEmail={person.email ?? ''}
-          userId={person.userProfileId}
-          agencyId={agencyId}
-        />
-      )}
-    </>
-  )
-}
-
-// ——— Shared helpers ———————————————————————————————————————
-
 function FieldInput({ label, value, onChange, placeholder, required, type = 'text' }: {
   label: string; value: string; onChange: (v: string) => void
   placeholder?: string; required?: boolean; type?: string
@@ -787,7 +539,7 @@ export default function AgencyPeopleTab({ agencyId }: { agencyId: string }) {
   const [addOpen, setAddOpen]         = useState(false)
   const [editPerson, setEditPerson]   = useState<PersonRow | null>(null)
   const [accessPerson, setAccessPerson] = useState<PersonRow | null>(null)
-  const [personnelPerson, setPersonnelPerson] = useState<PersonRow | null>(null)
+  const [viewer,setViewer]=useState<{id:string;role:string;canReadPersonnel:boolean;canManageAccess:boolean}|undefined>()
 
   const fetchData = useCallback(async () => {
     setLoading(true)
@@ -797,6 +549,7 @@ export default function AgencyPeopleTab({ agencyId }: { agencyId: string }) {
       setFetchError(result.error)
     } else {
       setRows(buildPeopleRows(result.keyStaff, result.admins, result.coordinators))
+      setViewer(result.viewer)
     }
     setLoading(false)
   }, [agencyId])
@@ -1008,11 +761,6 @@ export default function AgencyPeopleTab({ agencyId }: { agencyId: string }) {
                               onClick: () => setEditPerson(row),
                             },
                             {
-                              label: 'Personal & Employment Details',
-                              onClick: () => setPersonnelPerson(row),
-                              hidden: !row.userProfileId,
-                            },
-                            {
                               label: 'Give System Access',
                               icon: KeyRound,
                               onClick: () => setAccessPerson(row),
@@ -1075,11 +823,12 @@ export default function AgencyPeopleTab({ agencyId }: { agencyId: string }) {
       />
 
       {editPerson && (
-        <EditPersonModal
+        <AgencyPersonEditor
           isOpen
           onClose={() => setEditPerson(null)}
           agencyId={agencyId}
           person={editPerson}
+          viewer={viewer}
           onSuccess={() => { setEditPerson(null); fetchData() }}
         />
       )}
@@ -1094,15 +843,6 @@ export default function AgencyPeopleTab({ agencyId }: { agencyId: string }) {
         />
       )}
 
-      {personnelPerson?.userProfileId && (
-        <PersonnelDetailsModal
-          isOpen
-          onClose={() => setPersonnelPerson(null)}
-          target={{ agencyId, userProfileId: personnelPerson.userProfileId }}
-          personName={personnelPerson.fullName}
-          onSuccess={fetchData}
-        />
-      )}
     </div>
   )
 }

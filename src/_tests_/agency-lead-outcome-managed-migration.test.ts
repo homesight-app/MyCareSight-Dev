@@ -119,10 +119,10 @@ async function applyThroughRunner() {
   const modules: Record<string, Record<string, unknown>> = {
     'node:fs/promises': { readFile }, 'node:path': { join: path.join }, postgres: { default: () => tag },
     './migration-control.mjs': {
-      migrationsDirectory: control.migrationsDirectory,
+      // Use the actual module's exports so new runner dependencies remain covered.
+      // Only target configuration and the deliberate verifier failure are replaced.
+      ...control,
       readTargetConfiguration: () => control.readTargetConfiguration(environment),
-      validateMigrationControl: control.validateMigrationControl,
-      extractVerifierRows: control.extractVerifierRows,
       validateVerifierRows: (...args: unknown[]) => {
         control.validateVerifierRows(...args)
         if (forceVerifierFailure) throw new Error('Synthetic verifier failure')

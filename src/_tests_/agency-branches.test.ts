@@ -190,6 +190,17 @@ test('backfills defaults and office metadata without assigning platform sales le
   expect((await db.query(`SELECT branch_id FROM leads WHERE id=$1`, [id(21)])).rows[0]).toMatchObject({ branch_id: null })
 })
 
+test('all authorized branch choice paths return the default first then alphabetical offices',async()=>{
+  await saveBranch(branchFormSchema.parse({...form,name:'Zulu office',timezone:'UTC'}))
+  await saveBranch(branchFormSchema.parse({...form,name:'Alpha office',timezone:'UTC'}))
+  const choices=await branchOptions()
+  expect(choices.map(branch=>branch.name)).toEqual(['Main Branch','Alpha office','Zulu office'])
+  expect(choices[0]).toMatchObject({id:main,is_default:true})
+  const assignment=await getRecordBranchAssignment('client',CLIENT)
+  expect(assignment.branches.map(branch=>branch.name)).toEqual(choices.map(branch=>branch.name))
+  expect(assignment.branches[0]).toMatchObject({id:main,is_default:true})
+})
+
 test('agency active pagination/counts exclude both new closed outcome codes while specific stage filters still find them', async () => {
   await branchOptions()
   await db.query(`INSERT INTO leads(id,agency_id,lead_type,stage) VALUES

@@ -32,6 +32,7 @@ async function send(params: {
   subject: string
   html: string
   text: string
+  privateLink?: boolean
 }) {
   const { client, domain, from } = getMailgunConfig()
 
@@ -41,7 +42,27 @@ async function send(params: {
     subject: params.subject,
     html: params.html,
     text: params.text,
+    ...(params.privateLink ? { 'o:tracking': 'no' as const, 'o:tracking-clicks': 'no' as const, 'o:tracking-opens': 'no' as const } : {}),
   })
+}
+
+/** Authentication-only content. Never log provider errors or the confirmation link. */
+export async function sendEmailChangeConfirmation(to:string,link:string){
+  try{
+    const safeLink=link.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]!))
+    await send({to,subject:'Confirm your MyCareSight login email',privateLink:true,
+      html:`<p>A change to a MyCareSight login email was requested.</p><p><a href="${safeLink}">Review and confirm this email address</a></p><p>This single-use link expires in 30 minutes. Your current login email stays unchanged until confirmation. If you did not expect this request, ignore it and contact your administrator.</p>`,
+      text:`Confirm your MyCareSight login email\n\nReview and confirm this email address (expires in 30 minutes):\n${link}\n\nYour current login email stays unchanged until confirmation. If unexpected, ignore this request and contact your administrator.`})
+    return {success:true}
+  }catch{console.warn('[email] Email-change confirmation delivery unavailable');return {success:false}}
+}
+
+export async function sendEmailChangeNotice(to:string){
+  try{
+    const text='Your MyCareSight login email has changed. Existing sessions have been signed out. If you did not authorize this change, contact your administrator immediately.'
+    await send({to,subject:'Your MyCareSight login email changed',html:`<p>${text}</p>`,text,privateLink:true})
+    return {success:true}
+  }catch{console.warn('[email] Email-change notice delivery unavailable');return {success:false}}
 }
 
 // ——— Auth emails ——————————————————————————————————————————————————————————————

@@ -356,6 +356,25 @@
         "production",
         "environment-base"
       ]
+    },
+    {
+      "id": "056",
+      "name": "high-priority-read-indexes",
+      "file": "056-high-priority-read-indexes.sql",
+      "verifier": "056-verify-high-priority-read-indexes.sql",
+      "checksumSha256": "85c3f519fc869d14037048244df68ff400cb3d965d434b0570ad2062180f360f",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": []
+      },
+      "environments": [
+        "development",
+        "uat",
+        "production-staging",
+        "production",
+        "environment-base"
+      ]
     }
   ]
 }

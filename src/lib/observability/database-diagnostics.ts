@@ -63,7 +63,9 @@ export function classifyDatabaseFailure(error: unknown): DatabaseFailureDiagnost
     ...(operations.size?{transportOperations:[...operations].sort()}:{}),}
 }
 
-type Stage = 'session-validity-read' | 'current-identity-read' | 'session-context'
+type Stage = 'query-bridge' | 'lead-report-read' | 'admin-agency-shell' | 'license-document-upload' | 'license-document-delete' | 'license-document-commit'
+  | 'agency-certification-create' | 'caregiver-document-access' | 'caregiver-document-upload' | 'caregiver-document-commit' | 'caregiver-document-delete'
+  | 'session-validity-read' | 'current-identity-read' | 'session-context'
   | 'client-status-context' | 'client-status-capability' | 'client-status-read' | 'client-status-plan-read'
   | 'client-status-worker-health' | 'client-status-note' | 'client-status-plan-insert'
   | 'client-status-update' | 'client-status-audit' | 'client-status-commit' | 'client-status-cancel'

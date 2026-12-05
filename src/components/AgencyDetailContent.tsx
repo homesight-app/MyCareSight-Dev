@@ -1,6 +1,8 @@
 'use client'
 
 import { useState, useMemo, useTransition } from 'react'
+import { useAdminAgencySurface } from '@/hooks/useAdminAgencySurface'
+import TablePagination from '@/components/ui/TablePagination'
 import { useRouter } from 'next/navigation'
 import { useSearchParams } from 'next/navigation'
 import Link from 'next/link'
@@ -148,7 +150,6 @@ interface License {
   certification_applications?: LinkedApplication[] | null
 }
 
-
 interface Application {
   id: string
   application_name: string
@@ -171,6 +172,7 @@ interface Program {
   agency_id: string | null
   assigned_expert_id: string | null
   created_at: string
+  progress_summary?: { total: number; approved: number; notApplicable: number }
   application_playbook_items: { status: ProgramItemStatus; requirement_type: string }[]
 }
 
@@ -206,6 +208,10 @@ interface AgencyLeadDocument {
   document_type: string | null
   created_at: string
 }
+
+const EMPTY_LICENSES:License[]=[]
+const EMPTY_PROGRAMS:Program[]=[]
+const EMPTY_LEADS:AgencyLead[]=[]
 
 interface FetchedDocument {
   id: string
@@ -248,6 +254,8 @@ interface AgencyDetailContentProps {
   featurePlans?: FeaturePlanSummary[]
   integrationCredentials?: LeadIntegrationCredentialSummary[]
   branchesEnabled?: boolean
+  deferredAdmin?: boolean
+  serverReadRevision?: string
   canManageIntegrations?: boolean
 }
 
@@ -316,7 +324,6 @@ const APP_STATUS_COLORS: Record<string, string> = {
   closed: 'bg-gray-100 text-gray-600',
 }
 
-
 function isExpiringSoon(expiryDate?: string | null) {
   if (!expiryDate) return false
   const diff = new Date(expiryDate).getTime() - Date.now()
@@ -334,7 +341,9 @@ interface FieldProps {
 function Field({ label, value, isEditing, onChange, className }: FieldProps) {
   return (
     <div className={className}>
-      <label className="block text-xs font-medium text-gray-500 uppercase tracking-wide mb-1">{label}</label>
+      <label className="block text-xs font-medium text-gray-500 uppercase tracking-wide mb-1">
+        {label}
+      </label>
       {isEditing ? (
         <input
           type="text"
@@ -349,25 +358,25 @@ function Field({ label, value, isEditing, onChange, className }: FieldProps) {
   )
 }
 
-
-
 export default function AgencyDetailContent({
   agency,
-  licenses,
+  licenses: initialLicenses,
   agencyAdmins,
   availableAdmins,
   backPath,
   canEdit = false,
-  activeToken = null,
+  activeToken: initialToken = null,
   keyStaff = [],
-  agencyLeads = [],
-  agencyLeadDocuments = [],
-  programs = [],
-  featurePlans = [],
-  integrationCredentials = [],
+  agencyLeads: initialLeads = EMPTY_LEADS,
+  agencyLeadDocuments: initialLeadDocuments = [],
+  programs: initialPrograms = EMPTY_PROGRAMS,
+  featurePlans: initialPlans = [],
+  integrationCredentials: initialCredentials = [],
   canManageIntegrations = false,
   branchesEnabled = false,
-  certificationCategoryOptions,
+  deferredAdmin = false,
+  serverReadRevision = '',
+  certificationCategoryOptions: initialCategories,
 }: AgencyDetailContentProps) {
   const router = useRouter()
   const searchParams = useSearchParams()
@@ -421,13 +430,6 @@ export default function AgencyDetailContent({
     downloadStoredFile(STORAGE_BUCKET.LEAD, fileUrl)
   }
 
-  const leadNameMap = useMemo(() => {
-    const map: Record<string, string> = {}
-    for (const l of agencyLeads) {
-      map[l.id] = [l.contact_first_name, l.contact_last_name].filter(Boolean).join(' ') || l.company_name || l.id
-    }
-    return map
-  }, [agencyLeads])
   const [activeSection, setActiveSection] = useState<AgencySection>('business')
   const [editingSection, setEditingSection] = useState<AgencySection | null>(null)
   const [isSaving, setIsSaving] = useState(false)
@@ -450,14 +452,124 @@ export default function AgencyDetailContent({
   const [programSortKey, setProgramSortKey] = useState<'name' | 'state' | 'status' | 'progress' | 'items'>('name')
   const [programSortDir, setProgramSortDir] = useState<'asc' | 'desc'>('asc')
 
+  const [localRevision, setRevision] = useState(0)
+  // Existing child workflows refresh the server route after saves. Its nonce also
+  // invalidates this feature cache when the agency row itself did not change.
+  const revision=serverReadRevision+'/'+localRevision
+  const [licensePage, setLicensePage] = useState(0),
+    [programPage, setProgramPage] = useState(0),
+    [leadPage, setLeadPage] = useState(0)
+  const licenseData = useAdminAgencySurface(
+    deferredAdmin && activeTab === 'licenses',
+    {
+      agencyId: agency.id,
+      surface: 'licenses',
+      page: licensePage,
+      search: licSearch,
+      status: statusFilter,
+      category: certCatFilter,
+      sortKey: licSortKey,
+      sortDir: licSortDir,
+    },
+    revision,
+  )
+  const programData = useAdminAgencySurface(
+    deferredAdmin && activeTab === 'licenses',
+    {
+      agencyId: agency.id,
+      surface: 'programs',
+      page: programPage,
+      search: programSearch,
+      status: programStatusFilter,
+      sortKey: programSortKey,
+      sortDir: programSortDir,
+    },
+    revision,
+  )
+  const leadData = useAdminAgencySurface(
+    deferredAdmin && activeTab === 'leads',
+    { agencyId: agency.id, surface: 'leads', page: leadPage },
+    revision,
+  )
+  const organizationData = useAdminAgencySurface(
+    deferredAdmin &&
+      activeTab === 'organization' &&
+      ['additional', 'plan_access'].includes(activeSection),
+    {
+      agencyId: agency.id,
+      surface: activeSection === 'plan_access' ? 'plan_access' : 'additional',
+    },
+    revision,
+  )
+  const editorData = useAdminAgencySurface(
+    deferredAdmin && (addLicenseOpen || Boolean(selectedCertId)),
+    {
+      agencyId: agency.id,
+      surface: selectedCertId ? 'license-detail' : 'create-license',
+      ...(selectedCertId ? { licenseId: selectedCertId } : {}),
+    },
+    revision,
+  )
+  const leadOptions = useAdminAgencySurface(
+    deferredAdmin && (notesTabActivated || documentsTabActivated),
+    { agencyId: agency.id, surface: 'lead-options' },
+    revision,
+  )
+  const linkedDocuments = useAdminAgencySurface(
+    deferredAdmin && documentsTabActivated,
+    { agencyId: agency.id, surface: 'lead-documents' },
+    revision,
+  )
+  const agencyLeadDocuments = deferredAdmin
+    ? (linkedDocuments.data?.agencyLeadDocuments ?? [])
+    : initialLeadDocuments
+  const licenses = useMemo(
+    () =>
+      deferredAdmin ? (licenseData.data?.licenses ?? EMPTY_LICENSES) : initialLicenses,
+    [deferredAdmin, licenseData.data?.licenses, initialLicenses],
+  )
+  const programs = useMemo(
+    () =>
+      deferredAdmin ? (programData.data?.programs ?? EMPTY_PROGRAMS) : initialPrograms,
+    [deferredAdmin, programData.data?.programs, initialPrograms],
+  )
+  const agencyLeads = useMemo(
+    () => (deferredAdmin ? (leadData.data?.agencyLeads ?? EMPTY_LEADS) : initialLeads),
+    [deferredAdmin, leadData.data?.agencyLeads, initialLeads],
+  )
+  const activeToken = deferredAdmin
+    ? (organizationData.data?.activeToken ?? null)
+    : initialToken
+  const featurePlans = deferredAdmin
+    ? (organizationData.data?.featurePlans ?? [])
+    : initialPlans
+  const integrationCredentials = deferredAdmin
+    ? (organizationData.data?.integrationCredentials ?? [])
+    : initialCredentials
+  const certificationCategoryOptions = deferredAdmin
+    ? (editorData.data?.certificationCategoryOptions ?? [])
+    : initialCategories
+  const surfaceFeedback = (state: typeof licenseData) =>
+    state.loading ? (
+      <p role="status">Loading section...</p>
+    ) : state.error ? (
+      <p role="alert">
+        {state.error}{' '}
+        <Button variant="secondary" onClick={state.retry}>
+          Retry
+        </Button>
+      </p>
+    ) : null
   function makeHandleSort<K extends string>(
     key: K,
     currentKey: K,
     setKey: (k: K) => void,
     currentDir: 'asc' | 'desc',
-    setDir: (d: 'asc' | 'desc') => void
+    setDir: (d: 'asc' | 'desc') => void,
   ) {
     return () => {
+      setLicensePage(0)
+      setProgramPage(0)
       if (currentKey === key) setDir(currentDir === 'asc' ? 'desc' : 'asc')
       else { setKey(key); setDir('asc') }
     }
@@ -465,7 +577,11 @@ export default function AgencyDetailContent({
 
   function SortIcon({ active, dir }: { active: boolean; dir: 'asc' | 'desc' }) {
     if (!active) return <ChevronsUpDown className="w-3 h-3 opacity-40" />
-    return dir === 'asc' ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />
+    return dir === 'asc' ? (
+      <ChevronUp className="w-3 h-3" />
+    ) : (
+      <ChevronDown className="w-3 h-3" />
+    )
   }
 
   const buildInitialForm = (): OrgFormState => ({
@@ -584,12 +700,27 @@ export default function AgencyDetailContent({
     setEditingSection(null)
   }
 
+  const leadNameMap = useMemo(() => {
+    const map: Record<string, string> = {}
+    for (const l of deferredAdmin
+      ? (leadOptions.data?.agencyLeads ?? [])
+      : agencyLeads) {
+      map[l.id] = [l.contact_first_name, l.contact_last_name].filter(Boolean).join(' ') || l.company_name || l.id
+    }
+    return map
+  }, [agencyLeads, deferredAdmin, leadOptions.data?.agencyLeads])
+  const linkedLeadIds=useMemo(()=>Object.keys(leadNameMap),[leadNameMap])
+  const leadCount=deferredAdmin?leadData.data?.leadTotal??0:agencyLeads.length
   const activeLicenses = licenses.filter((l) => l.status === 'active' && !isExpiringSoon(l.expiry_date))
   const expiringSoon = licenses.filter((l) => l.status === 'active' && isExpiringSoon(l.expiry_date))
   const expiredLicenses = licenses.filter((l) => l.status === 'expired')
 
   // Build category tabs dynamically from the actual licenses on this agency
   const certCategories = useMemo(() => {
+    if (deferredAdmin)
+      return (
+        licenseData.data?.categoryFilters ?? [{ value: 'all', label: 'All' }]
+      )
     const seen = new Set<string>()
     const cats: { value: string; label: string }[] = [{ value: 'all', label: 'All' }]
     for (const l of licenses) {
@@ -599,9 +730,10 @@ export default function AgencyDetailContent({
       }
     }
     return cats
-  }, [licenses])
+  }, [licenses, deferredAdmin, licenseData.data?.categoryFilters])
 
   const displayedLicenses = useMemo(() => {
+    if (deferredAdmin) return licenses
     const term = licSearch.trim().toLowerCase()
     const list = licenses.filter((l) => {
       if (statusFilter === 'active' && !(l.status === 'active' && !isExpiringSoon(l.expiry_date))) return false
@@ -621,11 +753,19 @@ export default function AgencyDetailContent({
       if (licSortKey === 'status') cmp = a.status.localeCompare(b.status)
       return licSortDir === 'asc' ? cmp : -cmp
     })
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [licenses, statusFilter, certCatFilter, licSearch, licSortKey, licSortDir])
+  }, [
+    licenses,
+    statusFilter,
+    certCatFilter,
+    licSearch,
+    licSortKey,
+    licSortDir,
+    deferredAdmin,
+  ])
 
   // Programs: filter + sort
   const displayedPrograms = useMemo(() => {
+    if (deferredAdmin) return programs
     const term = programSearch.trim().toLowerCase()
     const list = programs.filter(p => {
       if (programStatusFilter !== 'all' && p.status !== programStatusFilter) return false
@@ -650,17 +790,27 @@ export default function AgencyDetailContent({
       if (programSortKey === 'items') cmp = (a.application_playbook_items?.length ?? 0) - (b.application_playbook_items?.length ?? 0)
       return programSortDir === 'asc' ? cmp : -cmp
     })
-  }, [programs, programSearch, programStatusFilter, programSortKey, programSortDir])
+  }, [
+    programs,
+    programSearch,
+    programStatusFilter,
+    programSortKey,
+    programSortDir,
+    deferredAdmin,
+  ])
 
   // Unique statuses present in programs for filter dropdown
-  const programStatuses = useMemo(() => Array.from(new Set(programs.map(p => p.status))).sort(), [programs])
-
-
-
+  const programStatuses = useMemo(
+    () =>
+      deferredAdmin
+        ? (programData.data?.programStatuses ?? [])
+        : Array.from(new Set(programs.map(p => p.status))).sort(),
+    [programs, deferredAdmin, programData.data?.programStatuses],
+  )
 
   return (
     <div className="space-y-6">
-      {/* Back link */}
+      {/* Modals — always mounted regardless of active tab */}
       <Link
         href={backPath}
         className="inline-flex items-center gap-2 text-sm text-gray-600 hover:text-gray-900 transition-colors"
@@ -671,13 +821,13 @@ export default function AgencyDetailContent({
 
       <AgencySummaryCard agency={agency} agencyAdmins={agencyAdmins} />
 
-      {/* Tab bar */}
+      {/* Modals — always mounted regardless of active tab */}
       <div className="bg-white rounded-xl shadow-md border border-gray-100 overflow-hidden">
         <Tabs
           variant="underline"
           items={[
             { key: 'licenses', label: 'Certifications' },
-            { key: 'leads', label: `Leads${agencyLeads.length > 0 ? ` (${agencyLeads.length})` : ''}` },
+            { key: 'leads', label: `Leads${leadCount > 0 ? ` (${leadCount})` : ''}` },
             { key: 'organization', label: 'Organization' },
             ...(branchesEnabled ? [{ key: 'branches', label: 'Branches' }] : []),
             { key: 'people', label: 'People' },
@@ -698,51 +848,71 @@ export default function AgencyDetailContent({
         />
       </div>
 
-      {/* Licenses tab */}
+      {/* Modals — always mounted regardless of active tab */}
       {activeTab === 'licenses' && (
         <>
-          {/* License stats */}
+          {/* Modals — always mounted regardless of active tab */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div className="bg-white rounded-xl p-5 shadow-md border border-gray-100 flex items-center justify-between">
               <div>
                 <p className="text-sm text-gray-500">Active Certifications</p>
-                <p className="text-2xl font-bold text-gray-900 mt-1">{activeLicenses.length}</p>
+                <p className="text-2xl font-bold text-gray-900 mt-1">
+                  {deferredAdmin
+                    ? (licenseData.data?.licenseStats?.active ?? '-')
+                    : activeLicenses.length}
+                </p>
               </div>
               <CheckCircle2 className="w-9 h-9 text-green-500" />
             </div>
             <div className="bg-white rounded-xl p-5 shadow-md border border-gray-100 flex items-center justify-between">
               <div>
                 <p className="text-sm text-gray-500">Expiring Soon</p>
-                <p className="text-2xl font-bold text-gray-900 mt-1">{expiringSoon.length}</p>
+                <p className="text-2xl font-bold text-gray-900 mt-1">
+                  {deferredAdmin
+                    ? (licenseData.data?.licenseStats?.expiring ?? '-')
+                    : expiringSoon.length}
+                </p>
               </div>
               <Clock className="w-9 h-9 text-orange-400" />
             </div>
             <div className="bg-white rounded-xl p-5 shadow-md border border-gray-100 flex items-center justify-between">
               <div>
                 <p className="text-sm text-gray-500">Expired</p>
-                <p className="text-2xl font-bold text-gray-900 mt-1">{expiredLicenses.length}</p>
+                <p className="text-2xl font-bold text-gray-900 mt-1">
+                  {deferredAdmin
+                    ? (licenseData.data?.licenseStats?.expired ?? '-')
+                    : expiredLicenses.length}
+                </p>
               </div>
               <AlertCircle className="w-9 h-9 text-red-400" />
             </div>
           </div>
 
-          {/* Client Licenses section */}
+          {/* Modals — always mounted regardless of active tab */}
           <div className="bg-white rounded-xl shadow-md border border-gray-100 overflow-hidden">
             <div className="px-6 py-4 border-b border-gray-200 flex items-center justify-between gap-4">
               <div className="flex items-center gap-2 shrink-0">
                 <FileText className="w-5 h-5 text-blue-600" />
-                <h2 className="text-base font-semibold text-gray-900">Certifications</h2>
+                <h2 className="text-base font-semibold text-gray-900">
+                  Certifications
+                </h2>
               </div>
               <div className="flex items-center gap-2">
                 <SearchInput
                   value={licSearch}
-                  onChange={setLicSearch}
+                  onChange={(value) => {
+                    setLicSearch(value)
+                    setLicensePage(0)
+                  }}
                   placeholder="Search…"
                 />
                 <div className="relative">
                   <select
                     value={statusFilter}
-                    onChange={(e) => setStatusFilter(e.target.value as typeof statusFilter)}
+                    onChange={(e) => (
+                      setStatusFilter(e.target.value as typeof statusFilter),
+                      setLicensePage(0)
+                    )}
                     className="appearance-none pl-3 pr-7 py-1.5 text-sm bg-white border border-gray-200 rounded-lg text-gray-700 focus:ring-2 focus-visible:ring-brand outline-none cursor-pointer"
                   >
                     <option value="all">All Statuses</option>
@@ -764,19 +934,26 @@ export default function AgencyDetailContent({
               </div>
             </div>
 
-            {/* Category filter pills */}
+            {/* Modals — always mounted regardless of active tab */}
             <div className="px-6 py-3 border-b border-gray-100">
               <Tabs
                 variant="pill"
                 items={certCategories.map(cat => ({ key: cat.value, label: cat.label }))}
                 active={certCatFilter}
-                onChange={(key) => setCertCatFilter(key)}
+                onChange={(key) => {
+                  setCertCatFilter(key)
+                  setLicensePage(0)
+                }}
               />
             </div>
 
-            {licenses.length === 0 ? (
+            {deferredAdmin && surfaceFeedback(licenseData)}
+            {deferredAdmin &&
+            (licenseData.loading ||
+              licenseData.error) ? null : licenses.length === 0 ? (
               <div className="px-6 py-10 text-center text-sm text-gray-500">
-                No certifications yet. Click &quot;Add Certification&quot; to create one.
+                No certifications yet. Click &quot;Add Certification&quot; to
+                create one.
               </div>
             ) : displayedLicenses.length === 0 ? (
               <div className="px-6 py-10 text-center text-sm text-gray-500">
@@ -801,7 +978,8 @@ export default function AgencyDetailContent({
                           className="px-4 py-2.5 text-left text-xs font-semibold text-gray-500 uppercase tracking-wide cursor-pointer select-none hover:text-gray-700"
                         >
                           <span className="inline-flex items-center gap-1">
-                            {label} <SortIcon active={licSortKey === key} dir={licSortDir} />
+                            {label}{' '}
+                            <SortIcon active={licSortKey === key} dir={licSortDir} />
                           </span>
                         </th>
                       ))}
@@ -823,7 +1001,9 @@ export default function AgencyDetailContent({
                               {license.state}
                             </span>
                           ) : (
-                            <span className="text-xs text-gray-400">Federal</span>
+                            <span className="text-xs text-gray-400">
+                              Federal
+                            </span>
                           )}
                         </td>
                         <td className="px-4 py-3 text-sm text-gray-600 whitespace-nowrap">
@@ -848,28 +1028,47 @@ export default function AgencyDetailContent({
             )}
           </div>
 
-          {/* Programs section */}
+          {deferredAdmin && (
+            <TablePagination
+              page={licensePage}
+              pageSize={50}
+              totalCount={licenseData.data?.licenseTotal ?? 0}
+              entityLabel="certifications"
+              onPageChange={setLicensePage}
+              disabled={licenseData.loading}
+            />
+          )}
+          {/* Modals — always mounted regardless of active tab */}
           <div className="bg-white rounded-xl shadow-md border border-gray-100 overflow-hidden">
             <div className="px-6 py-4 border-b border-gray-200 flex items-center justify-between gap-4">
               <div className="flex items-center gap-2 shrink-0">
                 <TrendingUp className="w-5 h-5 text-blue-600" />
-                <h2 className="text-base font-semibold text-gray-900">Programs</h2>
+                <h2 className="text-base font-semibold text-gray-900">
+                  Programs
+                </h2>
               </div>
               <div className="flex items-center gap-2">
                 <SearchInput
                   value={programSearch}
-                  onChange={setProgramSearch}
+                  onChange={(value) => {
+                    setProgramSearch(value)
+                    setProgramPage(0)
+                  }}
                   placeholder="Search…"
                 />
                 <div className="relative">
                   <select
                     value={programStatusFilter}
-                    onChange={e => setProgramStatusFilter(e.target.value)}
+                    onChange={(e) => (
+                      setProgramStatusFilter(e.target.value), setProgramPage(0)
+                    )}
                     className="appearance-none pl-3 pr-7 py-1.5 text-sm bg-white border border-gray-200 rounded-lg text-gray-700 focus:ring-2 focus-visible:ring-brand outline-none cursor-pointer"
                   >
                     <option value="all">All Statuses</option>
-                    {programStatuses.map(s => (
-                      <option key={s} value={s}>{s.replace(/_/g, ' ')}</option>
+                    {programStatuses.map((s) => (
+                      <option key={s} value={s}>
+                        {s.replace(/_/g, ' ')}
+                      </option>
                     ))}
                   </select>
                   <ChevronDown className="absolute right-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-gray-400 pointer-events-none" />
@@ -884,12 +1083,17 @@ export default function AgencyDetailContent({
               </div>
             </div>
 
-            {programs.length === 0 ? (
+            {deferredAdmin && surfaceFeedback(programData)}
+            {deferredAdmin &&
+            (programData.loading ||
+              programData.error) ? null : programs.length === 0 ? (
               <div className="px-6 py-10 text-center text-sm text-gray-500">
                 No programs found for this agency.
               </div>
             ) : displayedPrograms.length === 0 ? (
-              <div className="px-6 py-10 text-center text-sm text-gray-500">No programs match the selected filters.</div>
+              <div className="px-6 py-10 text-center text-sm text-gray-500">
+                No programs match the selected filters.
+              </div>
             ) : (
               <div className="overflow-x-auto">
                 <table className="min-w-full">
@@ -901,7 +1105,8 @@ export default function AgencyDetailContent({
                         className="px-4 py-2.5 text-left text-xs font-semibold text-gray-500 uppercase tracking-wide cursor-pointer select-none hover:text-gray-700"
                       >
                         <span className="inline-flex items-center gap-1">
-                          Program Name <SortIcon active={programSortKey === 'name'} dir={programSortDir} />
+                          Program Name{' '}
+                          <SortIcon active={programSortKey === 'name'} dir={programSortDir} />
                         </span>
                       </th>
                       {([
@@ -916,7 +1121,8 @@ export default function AgencyDetailContent({
                           className="px-4 py-2.5 text-left text-xs font-semibold text-gray-500 uppercase tracking-wide cursor-pointer select-none hover:text-gray-700"
                         >
                           <span className="inline-flex items-center gap-1">
-                            {label} <SortIcon active={programSortKey === key} dir={programSortDir} />
+                            {label}{' '}
+                            <SortIcon active={programSortKey === key} dir={programSortDir} />
                           </span>
                         </th>
                       ))}
@@ -926,8 +1132,12 @@ export default function AgencyDetailContent({
                     {displayedPrograms.map((program) => {
                       const items = program.application_playbook_items ?? []
                       const na = items.filter(i => i.status === 'not_applicable').length
-                      const countable = items.length - na
-                      const approved = items.filter(i => i.status === 'approved').length
+                      const countable =
+                        (program.progress_summary?.total ?? items.length) -
+                        (program.progress_summary?.notApplicable ?? na)
+                      const approved =
+                        program.progress_summary?.approved ??
+                        items.filter(i => i.status === 'approved').length
                       const pct = countable > 0 ? Math.round((approved / countable) * 100) : 0
                       const programDetailPath = `${backPath.startsWith('/pages/admin') ? '/pages/admin/programs' : '/pages/expert/programs'}/${program.id}`
                       return (
@@ -943,7 +1153,9 @@ export default function AgencyDetailContent({
                           <td className="px-4 py-3 whitespace-nowrap">
                             <div className="flex items-center gap-2">
                               <TrendingUp className="w-4 h-4 text-blue-500 flex-shrink-0" />
-                              <span className="text-sm font-medium text-gray-900">{program.application_name}</span>
+                              <span className="text-sm font-medium text-gray-900">
+                                {program.application_name}
+                              </span>
                             </div>
                           </td>
                           <td className="px-4 py-3 whitespace-nowrap">
@@ -965,11 +1177,14 @@ export default function AgencyDetailContent({
                                   style={{ width: `${pct}%` }}
                                 />
                               </div>
-                              <span className="text-xs text-gray-500 w-8 text-right">{pct}%</span>
+                              <span className="text-xs text-gray-500 w-8 text-right">
+                                {pct}%
+                              </span>
                             </div>
                           </td>
                           <td className="px-4 py-3 whitespace-nowrap text-sm text-gray-500">
-                            {items.length} items
+                            {program.progress_summary?.total ?? items.length}{' '}
+                            items
                           </td>
                         </tr>
                       )
@@ -982,20 +1197,32 @@ export default function AgencyDetailContent({
         </>
       )}
 
-      {/* Organization tab */}
+      {deferredAdmin && activeTab === 'licenses' && (
+        <TablePagination
+          page={programPage}
+          pageSize={50}
+          totalCount={programData.data?.programTotal ?? 0}
+          entityLabel="programs"
+          onPageChange={setProgramPage}
+          disabled={programData.loading}
+        />
+      )}
+      {/* Modals — always mounted regardless of active tab */}
       {activeTab === 'organization' && (
         <div className="bg-white rounded-xl shadow-md border border-gray-100">
           <div className="flex min-h-[500px]">
-            {/* Left sidebar */}
+            {/* Modals — always mounted regardless of active tab */}
             <div className="w-48 flex-shrink-0 border-r border-gray-200 py-4 pr-2 space-y-1">
-              {(([
+              {(
+                [
                 { id: 'business',    label: 'Business Info' },
                 { id: 'addresses',   label: 'Addresses' },
                 { id: 'tax',         label: 'Tax Info' },
                 { id: 'contacts',    label: 'Contacts' },
                 { id: 'additional',  label: 'Additional' },
                 { id: 'plan_access', label: 'Plan & Access' },
-              ]) as { id: AgencySection; label: string }[]).map(s => (
+              ] as { id: AgencySection; label: string }[]
+              ).map(s => (
                 <button
                   key={s.id}
                   type="button"
@@ -1015,24 +1242,34 @@ export default function AgencyDetailContent({
               ))}
             </div>
 
-            {/* Right content panel */}
+            {/* Modals — always mounted regardless of active tab */}
             <div className="flex-1 p-6 min-w-0">
               {saveError && (
-                <div className="mb-4 bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-lg text-sm">{saveError}</div>
+                <div className="mb-4 bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-lg text-sm">
+                  {saveError}
+                </div>
               )}
 
-              {/* ── Business Information ── */}
+              {/* Modals — always mounted regardless of active tab */}
               {activeSection === 'business' && (
                 <div>
                   <div className="flex items-center justify-between mb-6">
-                    <h3 className="text-base font-semibold text-gray-900">Business Information</h3>
+                    <h3 className="text-base font-semibold text-gray-900">
+                      Business Information
+                    </h3>
                     {canEdit && editingSection !== 'business' && (
-                      <Button variant="secondary" size="sm" type="button" icon={Pencil} onClick={() => setEditingSection('business')}>Edit</Button>
+                      <Button variant="secondary" size="sm" type="button" icon={Pencil} onClick={() => setEditingSection('business')}>
+                        Edit
+                      </Button>
                     )}
                     {canEdit && editingSection === 'business' && (
                       <div className="flex items-center gap-3">
-                        <Button variant="secondary" type="button" size="sm" onClick={handleCancel}>Cancel</Button>
-                        <Button variant="primary" type="button" size="sm" onClick={handleSave} loading={isSaving}>Save</Button>
+                        <Button variant="secondary" type="button" size="sm" onClick={handleCancel}>
+                          Cancel
+                        </Button>
+                        <Button variant="primary" type="button" size="sm" onClick={handleSave} loading={isSaving}>
+                          Save
+                        </Button>
                       </div>
                     )}
                   </div>
@@ -1042,16 +1279,26 @@ export default function AgencyDetailContent({
                     <Field label="Agency Name" value={orgForm.companyName} isEditing={editingSection === 'business'} onChange={val => setOrgForm(f => ({ ...f, companyName: val }))} />
                     {editingSection === 'business' ? (
                       <div>
-                        <label className="block text-xs font-medium text-gray-500 uppercase tracking-wide mb-1">Entity Type</label>
+                        <label className="block text-xs font-medium text-gray-500 uppercase tracking-wide mb-1">
+                          Entity Type
+                        </label>
                         <select value={orgForm.entityType} onChange={e => setOrgForm(f => ({ ...f, entityType: e.target.value }))} className="block w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus-visible:ring-brand focus:border-transparent outline-none">
                           <option value="">— Select —</option>
-                          {ENTITY_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
+                          {ENTITY_TYPES.map((t) => (
+                            <option key={t} value={t}>
+                              {t}
+                            </option>
+                          ))}
                         </select>
                       </div>
                     ) : (
                       <div>
-                        <label className="block text-xs font-medium text-gray-500 uppercase tracking-wide mb-1">Entity Type</label>
-                        <p className="text-sm text-gray-900">{orgForm.entityType || '—'}</p>
+                        <label className="block text-xs font-medium text-gray-500 uppercase tracking-wide mb-1">
+                          Entity Type
+                        </label>
+                        <p className="text-sm text-gray-900">
+                          {orgForm.entityType || '—'}
+                        </p>
                       </div>
                     )}
                     <Field label="Tax ID / FEIN" value={orgForm.taxId} isEditing={editingSection === 'business'} onChange={val => setOrgForm(f => ({ ...f, taxId: val }))} />
@@ -1059,41 +1306,61 @@ export default function AgencyDetailContent({
                     <Field label="Date of Formation" value={orgForm.dateOfFormation} isEditing={editingSection === 'business'} onChange={val => setOrgForm(f => ({ ...f, dateOfFormation: val }))} />
                     {editingSection === 'business' ? (
                       <div>
-                        <label className="block text-xs font-medium text-gray-500 uppercase tracking-wide mb-1">State of Incorporation</label>
+                        <label className="block text-xs font-medium text-gray-500 uppercase tracking-wide mb-1">
+                          State of Incorporation
+                        </label>
                         <select value={orgForm.stateOfIncorporation} onChange={e => setOrgForm(f => ({ ...f, stateOfIncorporation: e.target.value }))} className="block w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus-visible:ring-brand focus:border-transparent outline-none">
                           <option value="">— Select State —</option>
-                          {US_STATES.map(s => <option key={s} value={s}>{s}</option>)}
+                          {US_STATES.map((s) => (
+                            <option key={s} value={s}>
+                              {s}
+                            </option>
+                          ))}
                         </select>
                       </div>
                     ) : (
                       <div>
-                        <label className="block text-xs font-medium text-gray-500 uppercase tracking-wide mb-1">State of Incorporation</label>
-                        <p className="text-sm text-gray-900">{orgForm.stateOfIncorporation || '—'}</p>
+                        <label className="block text-xs font-medium text-gray-500 uppercase tracking-wide mb-1">
+                          State of Incorporation
+                        </label>
+                        <p className="text-sm text-gray-900">
+                          {orgForm.stateOfIncorporation || '—'}
+                        </p>
                       </div>
                     )}
                   </div>
                 </div>
               )}
 
-              {/* ── Addresses ── */}
+              {/* Modals — always mounted regardless of active tab */}
               {activeSection === 'addresses' && (
                 <div>
                   <div className="flex items-center justify-between mb-6">
-                    <h3 className="text-base font-semibold text-gray-900">Addresses</h3>
+                    <h3 className="text-base font-semibold text-gray-900">
+                      Addresses
+                    </h3>
                     {canEdit && editingSection !== 'addresses' && (
-                      <Button variant="secondary" size="sm" type="button" icon={Pencil} onClick={() => setEditingSection('addresses')}>Edit</Button>
+                      <Button variant="secondary" size="sm" type="button" icon={Pencil} onClick={() => setEditingSection('addresses')}>
+                        Edit
+                      </Button>
                     )}
                     {canEdit && editingSection === 'addresses' && (
                       <div className="flex items-center gap-3">
-                        <Button variant="secondary" type="button" size="sm" onClick={handleCancel}>Cancel</Button>
-                        <Button variant="primary" type="button" size="sm" onClick={handleSave} loading={isSaving}>Save</Button>
+                        <Button variant="secondary" type="button" size="sm" onClick={handleCancel}>
+                          Cancel
+                        </Button>
+                        <Button variant="primary" type="button" size="sm" onClick={handleSave} loading={isSaving}>
+                          Save
+                        </Button>
                       </div>
                     )}
                   </div>
                   <div className="space-y-6">
-                    {/* Corporate */}
+                    {/* Modals — always mounted regardless of active tab */}
                     <div>
-                      <p className="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-3">Corporate Address</p>
+                      <p className="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-3">
+                        Corporate Address
+                      </p>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                         <Field label="Street" value={orgForm.physicalStreetAddress} isEditing={editingSection === 'addresses'} onChange={val => setOrgForm(f => ({ ...f, physicalStreetAddress: val }))} className="sm:col-span-2" />
                         <Field label="City" value={orgForm.physicalCity} isEditing={editingSection === 'addresses'} onChange={val => setOrgForm(f => ({ ...f, physicalCity: val }))} />
@@ -1101,9 +1368,11 @@ export default function AgencyDetailContent({
                         <Field label="ZIP Code" value={orgForm.physicalZipCode} isEditing={editingSection === 'addresses'} onChange={val => setOrgForm(f => ({ ...f, physicalZipCode: val }))} />
                       </div>
                     </div>
-                    {/* Licensed Office */}
+                    {/* Modals — always mounted regardless of active tab */}
                     <div>
-                      <p className="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-3">Office Address (Licensed)</p>
+                      <p className="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-3">
+                        Office Address (Licensed)
+                      </p>
                       {editingSection === 'addresses' && (
                         <label className="flex items-center gap-2 mb-3 text-sm text-gray-700 cursor-pointer select-none">
                           <input type="checkbox" checked={orgForm.licensedSameAsPhysical} onChange={e => setOrgForm(f => ({ ...f, licensedSameAsPhysical: e.target.checked }))} className="rounded border-gray-300 text-brand focus:ring-brand" />
@@ -1111,7 +1380,9 @@ export default function AgencyDetailContent({
                         </label>
                       )}
                       {orgForm.licensedSameAsPhysical && editingSection !== 'addresses' ? (
-                        <p className="text-sm text-gray-500 italic">Same as corporate address</p>
+                        <p className="text-sm text-gray-500 italic">
+                          Same as corporate address
+                        </p>
                       ) : !orgForm.licensedSameAsPhysical ? (
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                           <Field label="Street" value={orgForm.licensedOfficeStreet} isEditing={editingSection === 'addresses'} onChange={val => setOrgForm(f => ({ ...f, licensedOfficeStreet: val }))} className="sm:col-span-2" />
@@ -1121,9 +1392,11 @@ export default function AgencyDetailContent({
                         </div>
                       ) : null}
                     </div>
-                    {/* Mailing */}
+                    {/* Modals — always mounted regardless of active tab */}
                     <div>
-                      <p className="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-3">Mailing Address</p>
+                      <p className="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-3">
+                        Mailing Address
+                      </p>
                       {editingSection === 'addresses' && (
                         <label className="flex items-center gap-2 mb-3 text-sm text-gray-700 cursor-pointer select-none">
                           <input type="checkbox" checked={orgForm.sameAsPhysical} onChange={e => setOrgForm(f => ({ ...f, sameAsPhysical: e.target.checked }))} className="rounded border-gray-300 text-brand focus:ring-brand" />
@@ -1131,7 +1404,9 @@ export default function AgencyDetailContent({
                         </label>
                       )}
                       {orgForm.sameAsPhysical && editingSection !== 'addresses' ? (
-                        <p className="text-sm text-gray-500 italic">Same as corporate address</p>
+                        <p className="text-sm text-gray-500 italic">
+                          Same as corporate address
+                        </p>
                       ) : !orgForm.sameAsPhysical ? (
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                           <Field label="Street" value={orgForm.mailingStreetAddress} isEditing={editingSection === 'addresses'} onChange={val => setOrgForm(f => ({ ...f, mailingStreetAddress: val }))} className="sm:col-span-2" />
@@ -1145,36 +1420,62 @@ export default function AgencyDetailContent({
                 </div>
               )}
 
-              {/* ── Tax Information ── */}
+              {/* Modals — always mounted regardless of active tab */}
               {activeSection === 'tax' && (
                 <div>
                   <div className="flex items-center justify-between mb-6">
-                    <h3 className="text-base font-semibold text-gray-900">Tax Information</h3>
+                    <h3 className="text-base font-semibold text-gray-900">
+                      Tax Information
+                    </h3>
                     {canEdit && editingSection !== 'tax' && (
-                      <Button variant="secondary" size="sm" type="button" icon={Pencil} onClick={() => setEditingSection('tax')}>Edit</Button>
+                      <Button variant="secondary" size="sm" type="button" icon={Pencil} onClick={() => setEditingSection('tax')}>
+                        Edit
+                      </Button>
                     )}
                     {canEdit && editingSection === 'tax' && (
                       <div className="flex items-center gap-3">
-                        <Button variant="secondary" type="button" size="sm" onClick={handleCancel}>Cancel</Button>
-                        <Button variant="primary" type="button" size="sm" onClick={handleSave} loading={isSaving}>Save</Button>
+                        <Button variant="secondary" type="button" size="sm" onClick={handleCancel}>
+                          Cancel
+                        </Button>
+                        <Button variant="primary" type="button" size="sm" onClick={handleSave} loading={isSaving}>
+                          Save
+                        </Button>
                       </div>
                     )}
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-4">
                     <div>
-                      <label className="block text-xs font-medium text-gray-500 uppercase tracking-wide mb-1">Tax ID / FEIN</label>
-                      <p className="text-sm text-gray-900">{agency.tax_id || '—'}</p>
-                      <p className="text-xs text-gray-400 mt-0.5">Edit in Business Info</p>
+                      <label className="block text-xs font-medium text-gray-500 uppercase tracking-wide mb-1">
+                        Tax ID / FEIN
+                      </label>
+                      <p className="text-sm text-gray-900">
+                        {agency.tax_id || '—'}
+                      </p>
+                      <p className="text-xs text-gray-400 mt-0.5">
+                        Edit in Business Info
+                      </p>
                     </div>
                     <div>
-                      <label className="block text-xs font-medium text-gray-500 uppercase tracking-wide mb-1">Entity Type</label>
-                      <p className="text-sm text-gray-900">{agency.entity_type || '—'}</p>
-                      <p className="text-xs text-gray-400 mt-0.5">Edit in Business Info</p>
+                      <label className="block text-xs font-medium text-gray-500 uppercase tracking-wide mb-1">
+                        Entity Type
+                      </label>
+                      <p className="text-sm text-gray-900">
+                        {agency.entity_type || '—'}
+                      </p>
+                      <p className="text-xs text-gray-400 mt-0.5">
+                        Edit in Business Info
+                      </p>
                     </div>
                     <div>
-                      <label className="block text-xs font-medium text-gray-500 uppercase tracking-wide mb-1">State of Incorporation</label>
-                      <p className="text-sm text-gray-900">{agency.state_of_incorporation || '—'}</p>
-                      <p className="text-xs text-gray-400 mt-0.5">Edit in Business Info</p>
+                      <label className="block text-xs font-medium text-gray-500 uppercase tracking-wide mb-1">
+                        State of Incorporation
+                      </label>
+                      <p className="text-sm text-gray-900">
+                        {agency.state_of_incorporation || '—'}
+                      </p>
+                      <p className="text-xs text-gray-400 mt-0.5">
+                        Edit in Business Info
+                      </p>
                     </div>
                   </div>
                   <div className="border-t border-gray-100 pt-4 space-y-3">
@@ -1190,7 +1491,9 @@ export default function AgencyDetailContent({
                       </>
                     ) : (
                       <div>
-                        <label className="block text-xs font-medium text-gray-500 uppercase tracking-wide mb-1">Previously Licensed</label>
+                        <label className="block text-xs font-medium text-gray-500 uppercase tracking-wide mb-1">
+                          Previously Licensed
+                        </label>
                         <p className="text-sm text-gray-900">
                           {agency.previously_licensed === true
                             ? `Yes${agency.prev_license_closed_date ? ` (closed ${formatDateShort(agency.prev_license_closed_date)})` : ''}`
@@ -1202,18 +1505,26 @@ export default function AgencyDetailContent({
                 </div>
               )}
 
-              {/* ── Contacts ── */}
+              {/* Modals — always mounted regardless of active tab */}
               {activeSection === 'contacts' && (
                 <div>
                   <div className="flex items-center justify-between mb-6">
-                    <h3 className="text-base font-semibold text-gray-900">Contacts</h3>
+                    <h3 className="text-base font-semibold text-gray-900">
+                      Contacts
+                    </h3>
                     {canEdit && editingSection !== 'contacts' && (
-                      <Button variant="secondary" size="sm" type="button" icon={Pencil} onClick={() => setEditingSection('contacts')}>Edit</Button>
+                      <Button variant="secondary" size="sm" type="button" icon={Pencil} onClick={() => setEditingSection('contacts')}>
+                        Edit
+                      </Button>
                     )}
                     {canEdit && editingSection === 'contacts' && (
                       <div className="flex items-center gap-3">
-                        <Button variant="secondary" type="button" size="sm" onClick={handleCancel}>Cancel</Button>
-                        <Button variant="primary" type="button" size="sm" onClick={handleSave} loading={isSaving}>Save</Button>
+                        <Button variant="secondary" type="button" size="sm" onClick={handleCancel}>
+                          Cancel
+                        </Button>
+                        <Button variant="primary" type="button" size="sm" onClick={handleSave} loading={isSaving}>
+                          Save
+                        </Button>
                       </div>
                     )}
                   </div>
@@ -1234,51 +1545,72 @@ export default function AgencyDetailContent({
                       </label>
                     ) : (
                       <div>
-                        <label className="block text-xs font-medium text-gray-500 uppercase tracking-wide mb-1">On-Call Services</label>
-                        <p className="text-sm text-gray-900">{agency.is_on_call === true ? 'Yes' : agency.is_on_call === false ? 'No' : '—'}</p>
+                        <label className="block text-xs font-medium text-gray-500 uppercase tracking-wide mb-1">
+                          On-Call Services
+                        </label>
+                        <p className="text-sm text-gray-900">
+                          {agency.is_on_call === true ? 'Yes' : agency.is_on_call === false ? 'No' : '—'}
+                        </p>
                       </div>
                     )}
                   </div>
                 </div>
               )}
 
-              {/* ── Additional Details ── */}
+              {/* Modals — always mounted regardless of active tab */}
               {activeSection === 'additional' && (
                 <div className="space-y-6">
                   <div className="flex items-center justify-between">
-                    <h3 className="text-base font-semibold text-gray-900">Additional Details</h3>
+                    <h3 className="text-base font-semibold text-gray-900">
+                      Additional Details
+                    </h3>
                     {canEdit && editingSection !== 'additional' && (
-                      <Button variant="secondary" size="sm" type="button" icon={Pencil} onClick={() => setEditingSection('additional')}>Edit</Button>
+                      <Button variant="secondary" size="sm" type="button" icon={Pencil} onClick={() => setEditingSection('additional')}>
+                        Edit
+                      </Button>
                     )}
                     {canEdit && editingSection === 'additional' && (
                       <div className="flex items-center gap-3">
-                        <Button variant="secondary" type="button" size="sm" onClick={handleCancel}>Cancel</Button>
-                        <Button variant="primary" type="button" size="sm" onClick={handleSave} loading={isSaving}>Save</Button>
+                        <Button variant="secondary" type="button" size="sm" onClick={handleCancel}>
+                          Cancel
+                        </Button>
+                        <Button variant="primary" type="button" size="sm" onClick={handleSave} loading={isSaving}>
+                          Save
+                        </Button>
                       </div>
                     )}
                   </div>
                   <Field label="Hours of Operation" value={orgForm.hoursOfOperation} isEditing={editingSection === 'additional'} onChange={val => setOrgForm(f => ({ ...f, hoursOfOperation: val }))} />
-                  {canEdit && (
+                  {deferredAdmin && surfaceFeedback(organizationData)}
+                  {canEdit &&
+                    (!deferredAdmin || Boolean(organizationData.data)) && (
                     <AgencyOnboardingLinkPanel agencyId={agency.id} agencyName={agency.name} activeToken={activeToken} />
                   )}
-                  
                 </div>
               )}
 
-              {/* ── Plan & Access ── */}
+              {/* Modals — always mounted regardless of active tab */}
               {activeSection === 'plan_access' && (
                 <div>
                   <div className="flex items-center gap-2 mb-6">
                     <Layers className="w-5 h-5 text-slate-600" />
-                    <h3 className="text-base font-semibold text-gray-900">Plan & Access</h3>
+                    <h3 className="text-base font-semibold text-gray-900">
+                      Plan & Access
+                    </h3>
                   </div>
 
+                  {deferredAdmin && surfaceFeedback(organizationData)}
                   {featurePlans.length === 0 ? (
-                    <p className="text-sm text-slate-500">No feature plans have been created yet. Go to Admin → Feature Plans to create one.</p>
+                    <p className="text-sm text-slate-500">
+                      No feature plans have been created yet. Go to Admin →
+                      Feature Plans to create one.
+                    </p>
                   ) : (
                     <div className="space-y-6 max-w-md">
                       <div>
-                        <label className="block text-xs font-medium text-gray-500 uppercase tracking-wide mb-2">Current Plan</label>
+                        <label className="block text-xs font-medium text-gray-500 uppercase tracking-wide mb-2">
+                          Current Plan
+                        </label>
                         <div className="flex items-center gap-3">
                           <select
                             value={selectedPlanId}
@@ -1286,9 +1618,13 @@ export default function AgencyDetailContent({
                             disabled={!canEdit}
                             className="flex-1 border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-slate-600 disabled:bg-gray-50 disabled:text-gray-500"
                           >
-                            <option value="">No plan (baseline access only)</option>
-                            {featurePlans.map(p => (
-                              <option key={p.id} value={p.id}>{p.name}</option>
+                            <option value="">
+                              No plan (baseline access only)
+                            </option>
+                            {featurePlans.map((p) => (
+                              <option key={p.id} value={p.id}>
+                                {p.name}
+                              </option>
                             ))}
                           </select>
                           {canEdit && (
@@ -1310,24 +1646,34 @@ export default function AgencyDetailContent({
                             </Button>
                           )}
                         </div>
-                        {planSaveError && <p className="text-sm text-red-600 mt-2">{planSaveError}</p>}
+                        {planSaveError && (
+                          <p className="text-sm text-red-600 mt-2">
+                            {planSaveError}
+                          </p>
+                        )}
                       </div>
 
-                      {/* Feature list for the selected plan */}
+                      {/* Modals — always mounted regardless of active tab */}
                       {(() => {
                         const plan = featurePlans.find(p => p.id === selectedPlanId)
                         if (!plan) {
                           return (
                             <div className="bg-green-50 border border-green-200 rounded-lg p-4">
-                              <p className="text-sm font-medium text-slate-800 mb-1">Baseline access only</p>
-                              <p className="text-xs text-slate-600">Assign a plan to enable business capabilities.</p>
+                              <p className="text-sm font-medium text-slate-800 mb-1">
+                                Baseline access only
+                              </p>
+                              <p className="text-xs text-slate-600">
+                                Assign a plan to enable business capabilities.
+                              </p>
                             </div>
                           )
                         }
                         const enabledKeys = new Set(plan.plan_capabilities.map(item => item.capability_key))
                         return (
                           <div>
-                            <label className="block text-xs font-medium text-gray-500 uppercase tracking-wide mb-3">Features in this plan</label>
+                            <label className="block text-xs font-medium text-gray-500 uppercase tracking-wide mb-3">
+                              Features in this plan
+                            </label>
                             <div className="space-y-1.5">
                               {AGENCY_CAPABILITIES.map(f => {
                                 const enabled = enabledKeys.has(f.key)
@@ -1362,68 +1708,89 @@ export default function AgencyDetailContent({
         </div>
       )}
 
-      {/* Leads tab */}
-      {activeTab === 'leads' && (() => {
-        const stageColorMap = Object.fromEntries(LEAD_STAGES.map(s => [s.key, s.color]))
-        const { totalDeals, totalValue, signedValue, retainerCollected } = calculateLeadFinancialSummary(agencyLeads)
+      {/* Modals — always mounted regardless of active tab */}
+      {activeTab === 'leads' &&
+        (() => {
+          if(deferredAdmin && !leadData.data)return <div>{surfaceFeedback(leadData)}</div>
+          const stageColorMap = Object.fromEntries(LEAD_STAGES.map(s => [s.key, s.color]))
+          const { totalDeals, totalValue, signedValue, retainerCollected } =
+            (deferredAdmin ? leadData.data?.leadFinancials : null) ??
+            calculateLeadFinancialSummary(agencyLeads)
 
-        const fmtCurrency = (n: number) =>
+          const fmtCurrency = (n: number) =>
           new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 }).format(n)
 
-        const leadNameMap = Object.fromEntries(
+          const leadNameMap = Object.fromEntries(
           agencyLeads.map(l => [l.id, `${l.contact_first_name ?? ''} ${l.contact_last_name ?? ''}`.trim() || l.company_name || '(No name)'])
         )
 
-        return (
-          <div className="space-y-6">
-            {/* Revenue summary cards */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-              {[
+          return (
+            <div className="space-y-6">
+              {deferredAdmin && surfaceFeedback(leadData)}
+              {/* Modals — always mounted regardless of active tab */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+                {[
                 { label: 'Total Deals', value: String(totalDeals), icon: <Briefcase className="w-8 h-8 text-blue-400" /> },
                 { label: 'Total Value', value: fmtCurrency(totalValue), icon: <TrendingUp className="w-8 h-8 text-indigo-400" /> },
                 { label: 'Signed Value', value: fmtCurrency(signedValue), icon: <CheckCircle2 className="w-8 h-8 text-green-500" /> },
                 { label: 'Retainer Collected', value: fmtCurrency(retainerCollected), icon: <Hash className="w-8 h-8 text-orange-400" /> },
-              ].map(card => (
-                <div key={card.label} className="bg-white rounded-xl p-5 shadow-md border border-gray-100 flex items-center justify-between">
-                  <div>
-                    <p className="text-sm text-gray-500">{card.label}</p>
-                    <p className="text-xl font-bold text-gray-900 mt-1">{card.value}</p>
+              ].map((card) => (
+                  <div key={card.label} className="bg-white rounded-xl p-5 shadow-md border border-gray-100 flex items-center justify-between">
+                    <div>
+                      <p className="text-sm text-gray-500">{card.label}</p>
+                      <p className="text-xl font-bold text-gray-900 mt-1">
+                        {card.value}
+                      </p>
+                    </div>
+                    {card.icon}
                   </div>
-                  {card.icon}
-                </div>
-              ))}
-            </div>
-
-            {/* Deals table */}
-            <div className="bg-white rounded-xl shadow-md border border-gray-100 overflow-hidden">
-              <div className="px-6 py-4 border-b border-gray-200 flex items-center gap-2">
-                <Briefcase className="w-5 h-5 text-blue-600" />
-                <h2 className="text-base font-semibold text-gray-900">Deals</h2>
+                ))}
               </div>
-              {agencyLeads.length === 0 ? (
-                <div className="py-12 text-center text-gray-400">
-                  <Briefcase className="w-8 h-8 mx-auto mb-2 text-gray-300" />
-                  <p className="text-sm">No associated leads yet.</p>
+
+              {/* Modals — always mounted regardless of active tab */}
+              <div className="bg-white rounded-xl shadow-md border border-gray-100 overflow-hidden">
+                <div className="px-6 py-4 border-b border-gray-200 flex items-center gap-2">
+                  <Briefcase className="w-5 h-5 text-blue-600" />
+                  <h2 className="text-base font-semibold text-gray-900">
+                    Deals
+                  </h2>
                 </div>
-              ) : (
-                <table className="w-full">
-                  <thead>
-                    <tr className="border-b border-gray-100 bg-gray-50/60">
-                      <th className="w-10 px-2" />
-                      <th className="px-4 py-2.5 text-left text-xs font-semibold text-gray-500 uppercase tracking-wide">Lead</th>
-                      <th className="px-4 py-2.5 text-left text-xs font-semibold text-gray-500 uppercase tracking-wide w-36">Stage</th>
-                      <th className="px-4 py-2.5 text-left text-xs font-semibold text-gray-500 uppercase tracking-wide w-40">Service Type</th>
-                      <th className="px-4 py-2.5 text-left text-xs font-semibold text-gray-500 uppercase tracking-wide w-28">Price</th>
-                      <th className="px-4 py-2.5 text-left text-xs font-semibold text-gray-500 uppercase tracking-wide w-28">Signed Date</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-gray-100">
-                    {agencyLeads.map(lead => {
-                      const name = leadNameMap[lead.id]
-                      return (
-                        <tr key={lead.id} className="hover:bg-gray-50/50 transition-colors">
-                          <td className="w-10 px-2 py-3">
-                            <RecordActionsMenu
+                {deferredAdmin &&
+                (leadData.loading ||
+                  leadData.error) ? null : agencyLeads.length === 0 ? (
+                  <div className="py-12 text-center text-gray-400">
+                    <Briefcase className="w-8 h-8 mx-auto mb-2 text-gray-300" />
+                    <p className="text-sm">No associated leads yet.</p>
+                  </div>
+                ) : (
+                  <table className="w-full">
+                    <thead>
+                      <tr className="border-b border-gray-100 bg-gray-50/60">
+                        <th className="w-10 px-2" />
+                        <th className="px-4 py-2.5 text-left text-xs font-semibold text-gray-500 uppercase tracking-wide">
+                          Lead
+                        </th>
+                        <th className="px-4 py-2.5 text-left text-xs font-semibold text-gray-500 uppercase tracking-wide w-36">
+                          Stage
+                        </th>
+                        <th className="px-4 py-2.5 text-left text-xs font-semibold text-gray-500 uppercase tracking-wide w-40">
+                          Service Type
+                        </th>
+                        <th className="px-4 py-2.5 text-left text-xs font-semibold text-gray-500 uppercase tracking-wide w-28">
+                          Price
+                        </th>
+                        <th className="px-4 py-2.5 text-left text-xs font-semibold text-gray-500 uppercase tracking-wide w-28">
+                          Signed Date
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-100">
+                      {agencyLeads.map((lead) => {
+                        const name = leadNameMap[lead.id]
+                        return (
+                          <tr key={lead.id} className="hover:bg-gray-50/50 transition-colors">
+                            <td className="w-10 px-2 py-3">
+                              <RecordActionsMenu
                               label={`Actions for ${name}`}
                               actions={[
                                 { label: 'View Documents', icon: FileText, onClick: () => openDocsPanel(lead.id, name) },
@@ -1431,60 +1798,87 @@ export default function AgencyDetailContent({
                                 { label: 'Open Lead', icon: ExternalLink, href: `/pages/admin/leads/${lead.id}` },
                               ]}
                             />
-                          </td>
-                          <td className="px-4 py-3">
-                            <p className="text-sm font-medium text-gray-900">{name}</p>
-                            {lead.company_name && (
-                              <p className="text-xs text-gray-400 mt-0.5">{lead.company_name}</p>
-                            )}
-                          </td>
-                          <td className="px-4 py-3">
-                            <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium ${stageColorMap[lead.stage] ?? 'bg-gray-100 text-gray-600'}`}>
-                              {LEAD_STAGES.find(s => s.key === lead.stage)?.label ?? lead.stage}
-                            </span>
-                          </td>
-                          <td className="px-4 py-3 text-sm text-gray-600">{lead.service_type ?? '—'}</td>
-                          <td className="px-4 py-3 text-sm text-gray-600">{lead.price != null ? fmtCurrency(lead.price) : '—'}</td>
-                          <td className="px-4 py-3 text-sm text-gray-600">
-                            {lead.signed_date ? new Date(lead.signed_date).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : '—'}
-                          </td>
-                        </tr>
-                      )
-                    })}
-                  </tbody>
-                </table>
-              )}
+                            </td>
+                            <td className="px-4 py-3">
+                              <p className="text-sm font-medium text-gray-900">
+                                {name}
+                              </p>
+                              {lead.company_name && (
+                                <p className="text-xs text-gray-400 mt-0.5">
+                                  {lead.company_name}
+                                </p>
+                              )}
+                            </td>
+                            <td className="px-4 py-3">
+                              <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium ${stageColorMap[lead.stage] ?? 'bg-gray-100 text-gray-600'}`}>
+                                {LEAD_STAGES.find(s => s.key === lead.stage)?.label ?? lead.stage}
+                              </span>
+                            </td>
+                            <td className="px-4 py-3 text-sm text-gray-600">
+                              {lead.service_type ?? '—'}
+                            </td>
+                            <td className="px-4 py-3 text-sm text-gray-600">
+                              {lead.price != null ? fmtCurrency(lead.price) : '—'}
+                            </td>
+                            <td className="px-4 py-3 text-sm text-gray-600">
+                              {lead.signed_date ? new Date(lead.signed_date).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : '—'}
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                )}
+              </div>
             </div>
-          </div>
-        )
-      })()}
+          )
+        })()}
 
-      <div hidden={activeTab !== 'branches'}>{branchesOpened && branchesEnabled && <AgencyBranchSettings key={agency.id} agencyId={agency.id} canManage={canEdit} />}</div>
+      {deferredAdmin && activeTab === 'leads' && (
+        <TablePagination
+          page={leadPage}
+          pageSize={50}
+          totalCount={leadData.data?.leadTotal ?? 0}
+          entityLabel="deals"
+          onPageChange={setLeadPage}
+          disabled={leadData.loading}
+        />
+      )}
+      <div hidden={activeTab !== 'branches'}>
+        {branchesOpened && branchesEnabled && (
+          <AgencyBranchSettings key={agency.id} agencyId={agency.id} canManage={canEdit} />
+        )}
+      </div>
 
-      {/* People tab — lazy-mounted on first activation, kept in DOM after that */}
+      {/* Modals — always mounted regardless of active tab */}
       <div className={activeTab === 'people' ? '' : 'hidden'}>
         {peopleTabActivated && <AgencyPeopleTab agencyId={agency.id} />}
       </div>
 
-      {/* Caregivers tab — lazy-mounted on first activation, kept in DOM after that */}
+      {/* Modals — always mounted regardless of active tab */}
       <div className={activeTab === 'caregivers' ? '' : 'hidden'}>
         {caregiversTabActivated && <AgencyCaregiversTab agencyId={agency.id} />}
       </div>
 
-      {/* Notes tab */}
+      {/* Modals — always mounted regardless of active tab */}
       <div className={activeTab === 'notes' ? '' : 'hidden'}>
-        {notesTabActivated && (
+        {deferredAdmin && surfaceFeedback(leadOptions)}
+        {notesTabActivated && (!deferredAdmin || Boolean(leadOptions.data)) && (
           <AgencyNotesTab
             agencyId={agency.id}
-            leadIds={Object.keys(leadNameMap)}
+            leadIds={linkedLeadIds}
             leadNameMap={leadNameMap}
           />
         )}
       </div>
 
-      {/* Documents tab */}
+      {/* Modals — always mounted regardless of active tab */}
       <div className={activeTab === 'documents' ? '' : 'hidden'}>
-        {documentsTabActivated && (
+        {deferredAdmin && surfaceFeedback(leadOptions)}
+        {deferredAdmin && surfaceFeedback(linkedDocuments)}
+        {documentsTabActivated &&
+          (!deferredAdmin ||
+            Boolean(leadOptions.data && linkedDocuments.data)) && (
           <AgencyDocumentsTab
             agencyId={agency.id}
             leadDocuments={agencyLeadDocuments}
@@ -1493,7 +1887,7 @@ export default function AgencyDetailContent({
         )}
       </div>
 
-      {/* Lead Documents panel */}
+      {/* Modals — always mounted regardless of active tab */}
       {docsPanel && (
         <Modal
           isOpen={true}
@@ -1516,23 +1910,39 @@ export default function AgencyDetailContent({
               <table className="w-full">
                 <thead>
                   <tr className="border-b border-gray-200">
-                    <th className="pb-2 text-left text-xs font-medium text-gray-400 uppercase tracking-wider">Document</th>
-                    <th className="pb-2 px-4 text-left text-xs font-medium text-gray-400 uppercase tracking-wider w-32">Type</th>
-                    <th className="pb-2 px-4 text-left text-xs font-medium text-gray-400 uppercase tracking-wider w-32">Date</th>
-                    <th className="pb-2 w-20 text-center text-xs font-medium text-gray-400 uppercase tracking-wider">Actions</th>
+                    <th className="pb-2 text-left text-xs font-medium text-gray-400 uppercase tracking-wider">
+                      Document
+                    </th>
+                    <th className="pb-2 px-4 text-left text-xs font-medium text-gray-400 uppercase tracking-wider w-32">
+                      Type
+                    </th>
+                    <th className="pb-2 px-4 text-left text-xs font-medium text-gray-400 uppercase tracking-wider w-32">
+                      Date
+                    </th>
+                    <th className="pb-2 w-20 text-center text-xs font-medium text-gray-400 uppercase tracking-wider">
+                      Actions
+                    </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-50">
-                  {(docsCache[docsPanel.leadId] ?? []).map(doc => (
+                  {(docsCache[docsPanel.leadId] ?? []).map((doc) => (
                     <tr key={doc.id} className="hover:bg-gray-50 transition-colors">
                       <td className="py-3">
                         <div className="flex items-center gap-2">
                           <FileText className="w-4 h-4 text-gray-400 flex-shrink-0" />
-                          <span className="text-sm font-medium text-gray-900">{doc.document_name}</span>
+                          <span className="text-sm font-medium text-gray-900">
+                            {doc.document_name}
+                          </span>
                         </div>
-                        {doc.file_name && <p className="text-xs text-gray-400 ml-6 mt-0.5">{doc.file_name}</p>}
+                        {doc.file_name && (
+                          <p className="text-xs text-gray-400 ml-6 mt-0.5">
+                            {doc.file_name}
+                          </p>
+                        )}
                       </td>
-                      <td className="py-3 px-4 text-sm text-gray-500">{doc.document_type ?? '—'}</td>
+                      <td className="py-3 px-4 text-sm text-gray-500">
+                        {doc.document_type ?? '—'}
+                      </td>
                       <td className="py-3 px-4 text-sm text-gray-500 whitespace-nowrap">
                         {new Date(doc.created_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}
                       </td>
@@ -1565,7 +1975,7 @@ export default function AgencyDetailContent({
         </Modal>
       )}
 
-      {/* Lead Notes panel */}
+      {/* Modals — always mounted regardless of active tab */}
       {notesPanel && (
         <Modal
           isOpen={true}
@@ -1586,13 +1996,15 @@ export default function AgencyDetailContent({
               </div>
             ) : (
               <div className="space-y-4">
-                {(notesCache[notesPanel.leadId] ?? []).map(note => {
+                {(notesCache[notesPanel.leadId] ?? []).map((note) => {
                   const author = Array.isArray(note.author) ? note.author[0] : note.author
                   return (
                     <div key={note.id} className="border border-gray-100 rounded-xl p-4 bg-gray-50">
                       <div className="flex items-center justify-between mb-2">
                         <div className="flex items-center gap-2">
-                          <span className="text-xs font-medium text-gray-700">{author?.full_name ?? 'Unknown'}</span>
+                          <span className="text-xs font-medium text-gray-700">
+                            {author?.full_name ?? 'Unknown'}
+                          </span>
                           <span className="inline-flex items-center px-1.5 py-0.5 rounded text-xs font-medium bg-gray-200 text-gray-600 capitalize">
                             {note.note_type.replace(/_/g, ' ')}
                           </span>
@@ -1601,7 +2013,9 @@ export default function AgencyDetailContent({
                           {new Date(note.created_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}
                         </span>
                       </div>
-                      <p className="text-sm text-gray-800 whitespace-pre-wrap">{note.content}</p>
+                      <p className="text-sm text-gray-800 whitespace-pre-wrap">
+                        {note.content}
+                      </p>
                     </div>
                   )
                 })}
@@ -1612,28 +2026,43 @@ export default function AgencyDetailContent({
       )}
 
       {/* Modals — always mounted regardless of active tab */}
-      {selectedCertId && (() => {
-        const cert = licenses.find(l => l.id === selectedCertId)
-        return cert ? (
-          <CertificationDetailModal
-            license={cert}
-            agencyId={agency.id}
-            backPath={backPath}
-            categoryOptions={certificationCategoryOptions}
-            canEdit={canEdit}
-            onClose={() => setSelectedCertId(null)}
-          />
-        ) : null
-      })()}
+      {deferredAdmin &&
+        (addLicenseOpen || selectedCertId) &&
+        surfaceFeedback(editorData)}
+      {selectedCertId &&
+        (() => {
+          const cert = deferredAdmin
+            ? editorData.data?.licenseDetail
+            : licenses.find(l => l.id === selectedCertId)
+          return cert ? (
+            <CertificationDetailModal
+              license={cert}
+              agencyId={agency.id}
+              backPath={backPath}
+              categoryOptions={certificationCategoryOptions}
+              canEdit={canEdit}
+              onClose={() => {
+                setSelectedCertId(null)
+                setRevision((value) => value + 1)
+              }}
+            />
+          ) : null
+        })()}
 
       <CreateLicenseModal
-        isOpen={addLicenseOpen}
+        isOpen={addLicenseOpen && (!deferredAdmin || Boolean(editorData.data))}
         onClose={() => setAddLicenseOpen(false)}
-        onSuccess={() => setAddLicenseOpen(false)}
+        onSuccess={() => {
+          setAddLicenseOpen(false)
+          setRevision((value) => value + 1)
+        }}
         agencyId={agency.id}
         agencyName={agency.name}
         categoryOptions={certificationCategoryOptions}
-        availablePrograms={programs.map(p => ({ id: p.id, application_name: p.application_name, status: p.status }))}
+        availablePrograms={(deferredAdmin
+          ? (editorData.data?.programs ?? [])
+          : programs
+        ).map(p => ({ id: p.id, application_name: p.application_name, status: p.status }))}
       />
     </div>
   )

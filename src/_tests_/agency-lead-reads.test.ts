@@ -7,6 +7,7 @@ import {
   withAuthorizedAgencyLeadListRead,
 } from '@/lib/repositories/agency-lead-reads'
 import sql from '@/db'
+import { withAuthorizedAgencyClientListRead } from '@/lib/repositories/agency-client-reads'
 
 jest.mock('server-only', () => ({}), { virtual: true })
 jest.mock('@/lib/auth', () => ({ getSession: jest.fn() }))
@@ -139,4 +140,27 @@ test('list metadata rejects foreign/inactive actors and audit failure never retu
   read.mockClear()
   await expect(withAuthorizedAgencyLeadListRead(AGENCY, read)).rejects.toThrow('Forbidden')
   expect(read).not.toHaveBeenCalled()
+})
+
+test('client list requires a current matching membership and a committed content-free audit', async () => {
+  const read = jest.fn(async () => ['synthetic authorized page'])
+  await expect(
+    withAuthorizedAgencyClientListRead(FOREIGN_AGENCY, read),
+  ).rejects.toThrow()
+  expect(read).not.toHaveBeenCalled()
+  expect(await withAuthorizedAgencyClientListRead(AGENCY, read)).toEqual([
+    'synthetic authorized page',
+  ])
+  const rows = (await db.query('SELECT table_name,details FROM audit_log')).rows
+  expect(rows).toEqual([
+    { table_name: 'patients', details: { operation: 'read_client_list' } },
+  ])
+  failAudit = true
+  await expect(
+    withAuthorizedAgencyClientListRead(AGENCY, read),
+  ).rejects.toThrow()
+  await db.exec("UPDATE user_agency_roles SET status='pending'")
+  await expect(
+    withAuthorizedAgencyClientListRead(AGENCY, read),
+  ).rejects.toThrow()
 })

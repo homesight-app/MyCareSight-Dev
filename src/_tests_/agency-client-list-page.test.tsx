@@ -1,6 +1,6 @@
 import ClientsPage from '@/app/pages/agency/clients/page'
 import * as q from '@/lib/supabase/query/patients'
-import { withUserContext } from '@/db'
+import { withAuthorizedAgencyClientListRead } from '@/lib/repositories/agency-client-reads'
 
 const agency = '76000000-0000-4000-8000-000000000010'
 const state = { inContext: false, branchesEnabled: true }
@@ -11,11 +11,15 @@ jest.mock('@/components/ClientsContent', () => () => null)
 jest.mock('@/components/FeatureGate', () => () => null)
 jest.mock('@/components/FeatureLockedPage', () => () => null)
 jest.mock('next/navigation', () => ({ redirect: jest.fn(() => { throw new Error('unexpected redirect') }) }))
-jest.mock('@/db', () => ({ withUserContext: jest.fn(async (_user: string, _role: string, _agency: string, read: () => Promise<unknown>) => {
+jest.mock('@/lib/repositories/agency-client-reads', () => ({
+  withAuthorizedAgencyClientListRead: jest.fn(
+    async (_agency: string, read: () => Promise<unknown>) => {
   expect(state.inContext).toBe(false)
   state.inContext = true
   try { return await read() } finally { state.inContext = false }
-}) }))
+},
+  ),
+}))
 jest.mock('@/lib/supabase/query/patients', () => ({
   getPatientsByAgencyId: jest.fn(async () => { expect(state.inContext).toBe(true); return { data: [], count: 0, error: null } }),
   getPatientCountsByAgencyId: jest.fn(async () => { expect(state.inContext).toBe(true); return { active: 0, total: 0 } }),
@@ -36,7 +40,10 @@ test('old Intake bookmarks use In-Progress and invalid status input falls back s
 
 test('the client page keeps authorized context and bounded server sort/filter/page inputs', async () => {
   const result = await ClientsPage({ searchParams: Promise.resolve({ branch: agency, status: 'all', q: 'synthetic', sortKey: 'branch_name', sortDir: 'asc', page: '2' }) })
-  expect(withUserContext).toHaveBeenCalledWith('synthetic-owner', 'company_owner', agency, expect.any(Function))
+  expect(withAuthorizedAgencyClientListRead).toHaveBeenCalledWith(
+    agency,
+    expect.any(Function),
+  )
   expect(q.getPatientsByAgencyId).toHaveBeenCalledWith(agency, { page: 2, pageSize: 50, search: 'synthetic', status: 'all', branchId: agency, sortKey: 'branch_name', sortDir: 'asc' })
   expect(result.props.children.props).toMatchObject({ branchesEnabled: true, branchFilter: agency, sortKey: 'branch_name', sortDir: 'asc' })
   expect(state.inContext).toBe(false)
@@ -51,7 +58,6 @@ test('invalid branch filter returns local feedback before any patient reads', as
   expect(result.props.role).toBe('alert')
   expect(q.getPatientsByAgencyId).not.toHaveBeenCalled()
 })
-
 
 test('loads the visible page and filtered count without unused agency summary queries',async()=>{
   await ClientsPage({searchParams:Promise.resolve({})})

@@ -4,6 +4,7 @@ import { revalidatePath } from 'next/cache'
 import { getSession } from '@/lib/auth'
 import { withUserContext } from '@/db'
 import { randomUUID } from 'node:crypto'
+import { reportDatabaseDiagnostic } from '@/lib/observability/database-diagnostics'
 import * as q from '@/lib/supabase/query'
 import { STORAGE_BUCKET } from '@/lib/storage'
 import { uploadFile, removeFiles } from '@/lib/storage/client'
@@ -42,38 +43,75 @@ export async function uploadLicenseDocumentAction(
 
   if (!file) return { error: 'File is required' }
 
-  const fileExt = file.name.split('.').pop()
-  const filePath = `license-${licenseId}/${Date.now()}-${Math.random().toString(36).slice(2)}.${fileExt}`
-
-  const { error: uploadErr } = await uploadFile(STORAGE_BUCKET.APPLICATION, filePath, file, {
-    upsert: false,
-    contentType: file.type || `application/${fileExt}`,
-  })
-  if (uploadErr) return { error: uploadErr.message }
-
-  const { error: docErr } = await q.insertLicenseDocument({
-    license_id: licenseId,
-    document_name: (documentName?.trim() || file.name),
-    document_url: filePath,
-    document_type: documentType || null,
-  })
-  if (docErr) {
-    await removeFiles(STORAGE_BUCKET.APPLICATION, [filePath])
-    return { error: docErr.message }
+  if (
+    !(file instanceof File) ||
+    file.size < 1 ||
+    file.size > STORAGE_UPLOAD_MAX_BYTES ||
+    !Object.prototype.hasOwnProperty.call(
+      STORAGE_UPLOAD_FILE_EXTENSIONS,
+      file.type.toLowerCase()
+    )
+  ) {
+    return { error: 'Select a supported file, 10 MB or smaller.' }
   }
-
-  const { error: auditErr } = await q.insertAuditLog({
-    agency_id: agencyId,
-    table_name: 'license_documents',
-    record_id: licenseId,
-    action: 'CREATE',
-    performed_by_user_id: session.user.id,
-    details: { license_id: licenseId, document_name: documentName?.trim() || file.name, document_url: filePath },
-  })
-  if (auditErr) console.error('[license-documents/upload] Audit log failed. licenseId=%s err=%s', licenseId, auditErr.message)
-
-  revalidateLicensePages(agencyId)
-  return { error: null }
+  try {
+    const authorized = await withUserContext(
+      session.user.id,
+      session.profile?.role ?? '',
+      session.profile?.agency_id ?? null,
+      () => authorizeStorageUpload('license-document', licenseId)
+    )
+    if (!authorized || (agencyId && authorized.agencyId !== agencyId))
+      return { error: 'Document not authorized.' }
+    const filePath =
+      authorized.pathPrefix +
+      randomUUID() +
+      '.' +
+      STORAGE_UPLOAD_FILE_EXTENSIONS[file.type.toLowerCase()]
+    const { error: uploadErr } = await uploadFile(
+      STORAGE_BUCKET.APPLICATION,
+      filePath,
+      file,
+      {
+        upsert: false,
+        contentType: file.type,
+      }
+    )
+    if (uploadErr)
+      return { error: 'Unable to upload document. Refresh before retrying.' }
+    // Metadata and the required audit commit together. Guard compensation against an ambiguous commit.
+    const { error: docErr } = await q.insertLicenseDocument({
+      license_id: licenseId,
+      document_name: documentName?.trim() || file.name,
+      document_url: filePath,
+      document_type: documentType || null,
+    })
+    if (docErr) {
+      reportDatabaseDiagnostic('license-document-commit', 'failed', docErr)
+      try {
+        await cleanupLicenseUpload({
+          path: filePath,
+          cleanupToken: createStorageCleanupToken({
+            ...authorized,
+            actorId: session.user.id,
+            path: filePath,
+          }),
+        })
+      } catch {
+        /* Keep possibly committed bytes; no unguarded compensation or retry. */
+      }
+      return {
+        error: 'Unable to confirm document save. Refresh before retrying.',
+      }
+    }
+    revalidateLicensePages(authorized.agencyId)
+    return { error: null }
+  } catch (error) {
+    reportDatabaseDiagnostic('license-document-upload', 'failed', error)
+    return {
+      error: 'Unable to confirm document save. Refresh before retrying.',
+    }
+  }
 }
 
 /**

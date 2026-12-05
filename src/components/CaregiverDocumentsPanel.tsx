@@ -8,28 +8,6 @@ import { uploadCaregiverDocumentsAction, deleteCaregiverDocumentAction } from '@
 import { FileText, Upload, Download, Trash2, Loader2 } from 'lucide-react'
 
 const BUCKET = 'staff-member-documents'
-const LOG = '[CaregiverDocs]'
-
-function caregiverDocsDebugEnabled(): boolean {
-  return (
-    process.env.NODE_ENV === 'development' ||
-    process.env.NEXT_PUBLIC_DEBUG_CAREGIVER_DOCS === 'true'
-  )
-}
-
-function logCaregiverDocs(_phase: string, _data?: Record<string, unknown>): void {
-  if (!caregiverDocsDebugEnabled()) return
-}
-
-function logCaregiverDocsError(
-  phase: string,
-  err: unknown,
-  extra?: Record<string, unknown>
-): void {
-  if (!caregiverDocsDebugEnabled()) return
-  console.error(LOG, phase, extra ?? {}, err)
-}
-
 function getErrorMessage(err: unknown): string {
   if (err instanceof Error) return err.message
   if (err && typeof err === 'object' && 'message' in err && (err as { message: unknown }).message != null) {

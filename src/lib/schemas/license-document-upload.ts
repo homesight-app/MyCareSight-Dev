@@ -10,6 +10,18 @@ export const licenseUploadCleanupBatchSchema = z
   .array(licenseUploadCleanupSchema)
   .max(10)
 
+export const licenseCreationDocumentsSchema = z
+  .array(
+    z
+      .object({
+        url: z.string().min(1).max(2048),
+        name: z.string().trim().min(1).max(512),
+        type: z.string().max(120).nullable(),
+      })
+      .strict()
+  )
+  .max(10)
+
 export const licenseDocumentCommitSchema = z
   .object({
     license_id: z.uuid(),

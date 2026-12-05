@@ -8,12 +8,14 @@ import AgencyInfoServer from '@/components/AgencyInfoServer'
 import { readAgencyInfo } from '@/lib/repositories/agency-branches'
 import { getAgencyInfoAction, listBranchesAction, saveBranchAction } from '@/app/actions/agency-branches'
 import type { AgencyInfoRecord, AgencyBranch } from '@/lib/agency-branches'
+import { getAdminAgencyDetail } from '@/app/actions/admin-agency-detail'
 
 jest.mock('next/navigation', () => ({ useRouter: () => ({ refresh: jest.fn(), push: jest.fn() }), useSearchParams: () => new URLSearchParams() }))
 jest.mock('@/lib/repositories/agency-branches', () => ({ readAgencyInfo: jest.fn() }))
 jest.mock('@/app/actions/agency-branches', () => ({ getAgencyInfoAction: jest.fn(), listBranchesAction: jest.fn(), saveBranchAction: jest.fn(), changeBranchStateAction: jest.fn(), saveAgencyInfoAction: jest.fn() }))
 jest.mock('@/app/actions/agency-configuration', () => ({ saveAgencyConfiguration: jest.fn(), loadAgencyConfigurationAction: jest.fn().mockResolvedValue({ success: true, data: null }), loadAgencyPipelineAction: jest.fn() }))
 jest.mock('@/app/actions/agencies', () => ({ updateAgency: jest.fn() }))
+jest.mock('@/app/actions/admin-agency-detail', () => ({ getAdminAgencyDetail: jest.fn() }))
 jest.mock('@/app/actions/feature-plans', () => ({ assignPlanToAgency: jest.fn() }))
 jest.mock('@/app/actions/leads', () => ({ fetchLeadDocumentsAction: jest.fn(), fetchLeadNotesAction: jest.fn() }))
 jest.mock('@/lib/storage', () => ({ createSignedStorageUrl: jest.fn(), STORAGE_BUCKET: {} }))
@@ -40,7 +42,32 @@ const branch: AgencyBranch = { id: '40000000-0000-4000-8000-000000000002', agenc
 
 beforeEach(() => {
   jest.clearAllMocks()
+  jest.mocked(getAdminAgencyDetail).mockResolvedValue({data:{licenses:[],programs:[],agencyLeads:[]},error:null})
   jest.mocked(listBranchesAction).mockResolvedValue({ success: true, data: { rows: [branch], totalCount: 1, hasMore: false } })
+})
+
+test('admin agency fetches only selected sections and caches returning tabs',async()=>{
+  render(<AgencyDetailContent agency={agency} licenses={[]} certificationCategoryOptions={[]} agencyAdmins={[]} availableAdmins={[]}
+    backPath="/pages/admin/agencies" canEdit deferredAdmin />)
+  await waitFor(()=>expect(getAdminAgencyDetail).toHaveBeenCalledTimes(2))
+  expect(jest.mocked(getAdminAgencyDetail).mock.calls.map(([input])=>input.surface)).toEqual(['licenses','programs'])
+  fireEvent.click(screen.getByRole('tab',{name:'Leads'}))
+  await waitFor(()=>expect(getAdminAgencyDetail).toHaveBeenCalledWith(expect.objectContaining({agencyId:agency.id,surface:'leads',page:0})))
+  fireEvent.click(screen.getByRole('tab',{name:'Certifications'}))
+  await waitFor(()=>expect(screen.queryByText('Loading section...')).not.toBeInTheDocument())
+  expect(getAdminAgencyDetail).toHaveBeenCalledTimes(3)
+  fireEvent.click(screen.getByRole('tab',{name:'Organization'}))
+  expect(getAdminAgencyDetail).toHaveBeenCalledTimes(3)
+})
+
+test('a server route refresh invalidates selected table caches without prefetching other tabs',async()=>{
+  const view=(revision:string)=><AgencyDetailContent agency={agency} licenses={[]} certificationCategoryOptions={[]} agencyAdmins={[]} availableAdmins={[]}
+    backPath="/pages/admin/agencies" canEdit deferredAdmin serverReadRevision={revision}/>
+  const rendered=render(view('initial-server-render'))
+  await waitFor(()=>expect(getAdminAgencyDetail).toHaveBeenCalledTimes(2))
+  rendered.rerender(view('after-existing-program-modal-save'))
+  await waitFor(()=>expect(getAdminAgencyDetail).toHaveBeenCalledTimes(4))
+  expect(jest.mocked(getAdminAgencyDetail).mock.calls.map(([input])=>input.surface)).toEqual(['licenses','programs','licenses','programs'])
 })
 
 test('server summary projects one authorized agency without client or unopened-tab reads', async () => {

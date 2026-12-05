@@ -11,6 +11,7 @@ import { CACHE_TAG_AGENCY_CLIENT_DETAIL } from '@/lib/cache-tags'
 import { withClientCarePlanAccess } from '@/lib/repositories/client-care-plan-access'
 import { requireAgencyCapability } from '@/lib/feature-access'
 import {updatePersonalProfile} from '@/app/actions/users'
+import { reportDatabaseDiagnostic } from '@/lib/observability/database-diagnostics'
 
 export type {
   PatientAdlDayScheduleUpsert,
@@ -42,7 +43,7 @@ async function ctx<T>(fn: () => Promise<T>, opts?: { allowedRoles?: ReadonlySet<
       fn
     )
   } catch (err) {
-    console.error('[query-bridge]', err)
+    reportDatabaseDiagnostic('query-bridge', 'failed', err)
     return { data: null, error: 'Internal error' } as any
   }
 }

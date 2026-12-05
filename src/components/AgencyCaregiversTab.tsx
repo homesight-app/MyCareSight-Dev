@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useCallback, useMemo } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { UserPlus, RefreshCw, Loader2 } from 'lucide-react'
 import Modal from './Modal'
 import ResetPasswordModal from './ResetPasswordModal'
@@ -46,7 +46,8 @@ function FieldInput({ label, value, onChange, placeholder, required, type = 'tex
   return (
     <div>
       <label className="block text-xs font-medium text-gray-600 mb-1">
-        {label}{required && <span className="text-red-500 ml-0.5">*</span>}
+        {label}
+        {required && <span className="text-red-500 ml-0.5">*</span>}
       </label>
       <input
         type={type}
@@ -69,7 +70,9 @@ function AddPanel({ children, onSave, onCancel, submitting, error }: {
 }) {
   return (
     <div className="mb-4 p-4 border border-dashed border-blue-200 rounded-lg bg-blue-50/40">
-      <h4 className="text-xs font-semibold text-gray-700 mb-3 uppercase tracking-wide">Add New Caregiver</h4>
+      <h4 className="text-xs font-semibold text-gray-700 mb-3 uppercase tracking-wide">
+        Add New Caregiver
+      </h4>
       <div className="space-y-3">{children}</div>
       {error && <p className="mt-2 text-xs text-red-600">{error}</p>}
       <div className="flex gap-2 mt-3">
@@ -116,9 +119,13 @@ function UserSettingsModal({
       <Modal isOpen={isOpen} onClose={handleClose} title="Caregiver Settings" size="md">
         <div className="space-y-5">
           <div>
-            <h3 className="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-3">Edit Profile</h3>
+            <h3 className="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-3">
+              Edit Profile
+            </h3>
             <div className="space-y-3">{children}</div>
-            {saveError && <p className="mt-2 text-xs text-red-600">{saveError}</p>}
+            {saveError && (
+              <p className="mt-2 text-xs text-red-600">{saveError}</p>
+            )}
             <div className="flex gap-2 mt-3">
               <Button
                 variant="primary"
@@ -166,14 +173,16 @@ function UserSettingsModal({
 
 type TabKey = 'active' | 'inactive'
 
-export default function AgencyCaregiversTab({ agencyId }: { agencyId: string }) {
+export default function AgencyCaregiversTab({
+  agencyId,
+}: {
+  agencyId: string
+}) {
   const [tab, setTab] = useState<TabKey>('active')
-  const [activeData, setActiveData] = useState<CaregiverRecord[]>([])
-  const [inactiveData, setInactiveData] = useState<CaregiverRecord[] | null>(null)
+  const [rows, setRows] = useState<CaregiverRecord[]>([])
+  const [totalCount, setTotalCount] = useState(0)
   const [inactiveCount, setInactiveCount] = useState(0)
-  const [inactiveLoaded, setInactiveLoaded] = useState(false)
   const [loading, setLoading] = useState(true)
-  const [loadingInactive, setLoadingInactive] = useState(false)
   const [fetchError, setFetchError] = useState<string | null>(null)
   const [togglingId, setTogglingId] = useState<string | null>(null)
 
@@ -191,88 +200,90 @@ export default function AgencyCaregiversTab({ agencyId }: { agencyId: string }) 
   const [savingEdit, setSavingEdit] = useState(false)
   const [editError, setEditError] = useState<string | null>(null)
 
-  const { search, setSearch, sort, setSort, page, setPage, pageSize, resetPage, applySortedData, applyPageSlice } = useTableState({
+  const {
+    search,
+    setSearch,
+    sort,
+    setSort,
+    page,
+    setPage,
+    pageSize,
+    resetPage,
+  } = useTableState({
     defaultSort: { key: 'name', dir: 'asc' },
   })
 
+  const [debouncedSearch, setDebouncedSearch] = useState(search)
+  const generation = useRef(0)
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSearch(search), 400)
+    return () => clearTimeout(timer)
+  }, [search])
   const fetchActive = useCallback(async () => {
+    if (search !== debouncedSearch) return
+    const request = ++generation.current
     setLoading(true)
     setFetchError(null)
-    const result = await getAgencyCaregiverDirectory(agencyId)
-    if (result.error || !result.data) {
-      setFetchError(result.error ?? 'Unable to load caregivers.')
-    } else {
-      setActiveData(result.data.active as unknown as CaregiverRecord[])
-      setInactiveData(result.data.inactive as unknown as CaregiverRecord[])
-      setInactiveCount(result.data.inactive.length)
-      setInactiveLoaded(true)
+    try {
+      const result = await getAgencyCaregiverDirectory(agencyId, {
+        status: tab,
+        page,
+        search: debouncedSearch,
+        sortKey: sort?.key === 'role' ? 'role' : 'name',
+        sortDir: sort?.dir ?? 'asc',
+      })
+      if (request !== generation.current) return
+      if (result.error || !result.data) {
+        setRows([])
+        setFetchError(result.error ?? 'Unable to load caregivers.')
+        return
+      }
+      setRows(result.data.rows)
+      setTotalCount(result.data.totalCount)
+      setInactiveCount(result.data.inactiveCount)
+      if (result.data.page !== page) setPage(result.data.page)
+    } catch {
+      if (request === generation.current) {
+        setRows([])
+        setFetchError('Unable to load caregivers.')
+      }
+    } finally {
+      if (request === generation.current) setLoading(false)
     }
-    setLoading(false)
-  }, [agencyId])
-
-  const fetchInactive = useCallback(async () => {
-    setLoadingInactive(true)
-    const result = await getAgencyCaregiverDirectory(agencyId)
-    setInactiveData((result.data?.inactive ?? []) as unknown as CaregiverRecord[])
-    setInactiveLoaded(true)
-    setLoadingInactive(false)
-  }, [agencyId])
-
-  useEffect(() => { fetchActive() }, [fetchActive])
-
+  }, [
+    agencyId,
+    tab,
+    page,
+    debouncedSearch,
+    search,
+    sort?.key,
+    sort?.dir,
+    setPage,
+  ])
+  useEffect(() => {
+    const requests = generation
+    void fetchActive()
+    return () => {
+      requests.current++
+    }
+  }, [fetchActive])
   const handleTabChange = (newTab: TabKey) => {
-    if (newTab === tab) return
-    setTab(newTab)
-    setSearch('')
-    resetPage()
-    if (newTab === 'inactive' && !inactiveLoaded) {
-      fetchInactive()
+    if (newTab !== tab) {
+      setTab(newTab)
+      setSearch('')
+      resetPage()
     }
   }
 
-  const currentData = tab === 'active' ? activeData : (inactiveData ?? [])
-
-  const sortFn = useCallback((key: string, dir: 'asc' | 'desc') => (a: CaregiverRecord, b: CaregiverRecord): number => {
-    let aVal: string, bVal: string
-    if (key === 'name') {
-      aVal = `${a.first_name} ${a.last_name}`
-      bVal = `${b.first_name} ${b.last_name}`
-    } else if (key === 'role') {
-      aVal = a.job_title || a.role
-      bVal = b.job_title || b.role
-    } else {
-      return 0
-    }
-    return dir === 'asc' ? aVal.localeCompare(bVal) : bVal.localeCompare(aVal)
-  }, [])
-
-  const filtered = useMemo(() => {
-    const term = search.toLowerCase()
-    if (!term) return currentData
-    return currentData.filter(cg =>
-      `${cg.first_name} ${cg.last_name}`.toLowerCase().includes(term) ||
-      cg.email.toLowerCase().includes(term) ||
-      (cg.job_title || cg.role).toLowerCase().includes(term)
-    )
-  }, [currentData, search])
-
-  const sorted = useMemo(() => applySortedData(filtered, sortFn), [filtered, applySortedData, sortFn])
-  const { slice: rows, totalCount } = useMemo(() => applyPageSlice(sorted), [sorted, applyPageSlice])
-
   const handleToggle = async (cg: CaregiverRecord) => {
-    if (tab === 'active') {
-      setActiveData((prev) => prev.filter((c) => c.id !== cg.id))
-    } else {
-      setInactiveData((prev) => (prev ?? []).filter((c) => c.id !== cg.id))
-    }
     setTogglingId(cg.id)
-    await updateCaregiverStatus(agencyId, cg.id, cg.status === 'active' ? 'inactive' : 'active')
-    setTogglingId(null)
-    setInactiveData(null)
-    setInactiveLoaded(false)
-    if (tab === 'inactive') setLoadingInactive(true)
-    fetchActive()
-    if (tab === 'inactive') fetchInactive()
+    try {
+      const result = await updateCaregiverStatus(agencyId, cg.id, cg.status === 'active' ? 'inactive' : 'active')
+      if (result.error) setFetchError(result.error)
+      else await fetchActive()
+    } finally {
+      setTogglingId(null)
+    }
   }
 
   const handleAdd = async () => {
@@ -317,30 +328,10 @@ export default function AgencyCaregiversTab({ agencyId }: { agencyId: string }) 
     setSavingEdit(false)
     if (result.error) { setEditError(result.error); return }
     setSettingsCg(null)
-    setInactiveData(null)
-    setInactiveLoaded(false)
     fetchActive()
   }
 
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center py-16">
-        <Loader2 className="w-6 h-6 text-blue-500 animate-spin" />
-      </div>
-    )
-  }
-
-  if (fetchError) {
-    return (
-      <div className="bg-red-50 border border-red-200 text-red-700 rounded-xl px-5 py-4 text-sm flex items-center justify-between gap-3">
-        <span>Failed to load caregivers: {fetchError}</span>
-        <button type="button" onClick={fetchActive} className="text-red-600 hover:text-red-800 underline text-xs">Retry</button>
-      </div>
-    )
-  }
-
-  const isLoadingTabData = tab === 'inactive' && loadingInactive
-
+  const isLoadingTabData = loading
   return (
     <>
       <div className="flex flex-col sm:flex-row sm:items-center gap-3 mb-4">
@@ -406,6 +397,14 @@ export default function AgencyCaregiversTab({ agencyId }: { agencyId: string }) 
         </AddPanel>
       )}
 
+      {fetchError && (
+        <p role="alert">
+          {fetchError}{' '}
+          <button type="button" onClick={() => void fetchActive()}>
+            Retry
+          </button>
+        </p>
+      )}
       <div className="bg-white rounded-xl shadow-sm border border-gray-100 overflow-hidden">
         {isLoadingTabData ? (
           <div className="flex items-center justify-center py-16">
@@ -422,13 +421,19 @@ export default function AgencyCaregiversTab({ agencyId }: { agencyId: string }) 
                 <th className="w-10 px-2 py-2.5" />
                 <SortableColumnHeader label="Name" sortKey="name" currentSort={sort} onSort={setSort} />
                 <SortableColumnHeader label="Role" sortKey="role" currentSort={sort} onSort={setSort} />
-                <th className="px-4 py-2.5 text-left text-xs font-semibold text-gray-500 uppercase tracking-wide">Phone</th>
-                <th className="px-4 py-2.5 text-left text-xs font-semibold text-gray-500 uppercase tracking-wide">Email</th>
-                <th className="px-4 py-2.5 text-left text-xs font-semibold text-gray-500 uppercase tracking-wide">Status</th>
+                <th className="px-4 py-2.5 text-left text-xs font-semibold text-gray-500 uppercase tracking-wide">
+                  Phone
+                </th>
+                <th className="px-4 py-2.5 text-left text-xs font-semibold text-gray-500 uppercase tracking-wide">
+                  Email
+                </th>
+                <th className="px-4 py-2.5 text-left text-xs font-semibold text-gray-500 uppercase tracking-wide">
+                  Status
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-50">
-              {rows.map(cg => (
+              {rows.map((cg) => (
                 <tr key={cg.id} className="hover:bg-gray-50/50 transition-colors">
                   <td className="w-10 px-2 py-3">
                     <RecordActionsMenu
@@ -453,12 +458,20 @@ export default function AgencyCaregiversTab({ agencyId }: { agencyId: string }) 
                   <td className={`px-4 py-3 ${cg.status !== 'active' ? 'opacity-60' : ''}`}>
                     <div className="flex items-center gap-2.5">
                       <Avatar name={`${cg.first_name} ${cg.last_name}`} email={cg.email} />
-                      <span className="text-sm font-medium text-gray-900">{cg.first_name} {cg.last_name}</span>
+                      <span className="text-sm font-medium text-gray-900">
+                        {cg.first_name} {cg.last_name}
+                      </span>
                     </div>
                   </td>
-                  <td className={`px-4 py-3 text-sm text-gray-700 ${cg.status !== 'active' ? 'opacity-60' : ''}`}>{cg.job_title || cg.role}</td>
-                  <td className={`px-4 py-3 text-sm text-gray-700 ${cg.status !== 'active' ? 'opacity-60' : ''}`}>{cg.phone || '—'}</td>
-                  <td className={`px-4 py-3 text-sm text-gray-700 ${cg.status !== 'active' ? 'opacity-60' : ''}`}>{cg.email}</td>
+                  <td className={`px-4 py-3 text-sm text-gray-700 ${cg.status !== 'active' ? 'opacity-60' : ''}`}>
+                    {cg.job_title || cg.role}
+                  </td>
+                  <td className={`px-4 py-3 text-sm text-gray-700 ${cg.status !== 'active' ? 'opacity-60' : ''}`}>
+                    {cg.phone || '—'}
+                  </td>
+                  <td className={`px-4 py-3 text-sm text-gray-700 ${cg.status !== 'active' ? 'opacity-60' : ''}`}>
+                    {cg.email}
+                  </td>
                   <td className="px-4 py-3">
                     <StatusBadge status={cg.status === 'active' ? 'active' : 'inactive'} />
                   </td>

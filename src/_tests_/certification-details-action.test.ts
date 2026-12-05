@@ -8,6 +8,7 @@ import { createLicenseForAgency, updateCertificationDetails } from '@/app/action
 jest.mock('server-only', () => ({}), { virtual: true })
 jest.mock('next/cache', () => ({ revalidatePath: jest.fn() }))
 jest.mock('@/lib/auth', () => ({ getSession: jest.fn() }))
+jest.mock('@/lib/repositories/platform-application-dashboard',()=>({withPlatformActor:async(_roles:unknown,run:(actor:unknown)=>Promise<unknown>)=>run({id:USER_ID,role:'admin'})}))
 jest.mock('@/lib/supabase/query', () => ({}))
 jest.mock('@/lib/storage/client', () => ({ removeFiles: jest.fn() }))
 jest.mock('@/lib/permissions', () => ({ requirePlatformStaffOrAgencyRole: jest.fn() }))

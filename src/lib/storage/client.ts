@@ -20,7 +20,7 @@ function containerClient(bucket: string) {
   return blobServiceClient.getContainerClient(bucket)
 }
 
-function normalizeBlobPath(bucket: string, path: string) {
+export function normalizeBlobPath(bucket: string, path: string) {
   if (!path.includes('/storage/v1/object/')) return path
   const marker = `/object/public/${bucket}/`
   const idx = path.indexOf(marker)

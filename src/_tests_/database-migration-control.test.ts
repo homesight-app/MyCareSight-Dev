@@ -17,7 +17,8 @@ describe('database migration control', () => {
       { cwd: root, encoding: 'utf8' }
     )
 
-    expect(output).toMatch(/Migration control valid: 43 legacy files, 18 managed migration/)
+    const manifest = JSON.parse(read('scripts/database-migrations/manifest.json'))
+    expect(output).toContain(`Migration control valid: 43 legacy files, ${manifest.managedMigrations.length} managed migration(s).`)
   })
 
   test('keeps the ledger append-only and unavailable to runtime roles', () => {

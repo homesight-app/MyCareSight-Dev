@@ -8,7 +8,7 @@ type PlatformRole = 'admin' | 'expert'
 type PlatformActor = { id: string; role: PlatformRole }
 class AccessError extends Error {}
 
-async function withPlatformActor<T>(roles: PlatformRole[], run: (actor: PlatformActor) => Promise<T>): Promise<T> {
+export async function withPlatformActor<T>(roles: PlatformRole[], run: (actor: PlatformActor) => Promise<T>): Promise<T> {
   const session = await getSession()
   if (!session || !z.uuid().safeParse(session.user.id).success) throw new AccessError('Not authenticated')
 

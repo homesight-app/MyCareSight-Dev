@@ -4,7 +4,7 @@ import { agencyBranchesEnabled } from '@/lib/agency-branches'
 import { CLIENT_LIST_PAGE_SIZE, CLIENT_LIST_SORT_KEYS } from '@/lib/client-list'
 import { redirect } from 'next/navigation'
 import { getSession } from '@/lib/auth'
-import { withUserContext } from '@/db'
+import { withAuthorizedAgencyClientListRead } from '@/lib/repositories/agency-client-reads'
 import { getPatientsByAgencyId } from '@/lib/supabase/query/patients'
 import ClientsContent from '@/components/ClientsContent'
 import FeatureGate from '@/components/FeatureGate'
@@ -32,19 +32,22 @@ export default async function ClientsPage({
   const branchId = branchesEnabled ? params.branch : undefined
 
   const page         = Math.max(0, parseInt(params.page ?? '0') || 0)
-  const search       = params.q ?? ''
+  const search = params.q ?? ''
   const statusFilter = z.enum([...CLIENT_STATUSES, 'all']).catch('active').parse(params.status === 'pending' ? 'in_progress' : params.status)
   const requestedSort = z.enum(CLIENT_LIST_SORT_KEYS).catch('created_at').parse(params.sortKey)
   const sortKey = requestedSort === 'branch_name' && !branchesEnabled ? 'created_at' : requestedSort
   const sortDir = params.sortDir === 'asc' ? 'asc' : 'desc'
 
   const agencyId = (session!.profile as { agency_id?: string | null } | null)?.agency_id ?? null
-  const role = session!.profile?.role ?? ''
 
   const clientsResult = agencyId
-    ? await withUserContext(session!.user.id, role, agencyId, () =>
-        getPatientsByAgencyId(agencyId, { page, pageSize: PAGE_SIZE, search, status: statusFilter, branchId, sortKey, sortDir })
-      )
+    ? await withAuthorizedAgencyClientListRead(agencyId, () =>
+        getPatientsByAgencyId(agencyId, { page, pageSize: PAGE_SIZE, search, status: statusFilter, branchId, sortKey, sortDir }),
+      ).catch(() => ({
+        data: [],
+        count: 0,
+        error: { message: 'Unable to load clients.' },
+      }))
     : { data: [], count: 0, error: null }
 
   const clients = clientsResult.data ?? []

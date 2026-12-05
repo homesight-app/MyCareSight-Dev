@@ -252,7 +252,7 @@ export async function getLicenseDocumentsByLicenseId(licenseId: string) {
 }
 
 /** Get all certifications for an agency with linked programs (for the Certifications tab). */
-export async function getAgencyCertificationsWithHistory(agencyId: string) {
+export async function getAgencyCertificationsWithHistory(agencyId: string, licenseId?: string) {
   try {
     const rows = await sql`
       SELECT
@@ -285,6 +285,7 @@ export async function getAgencyCertificationsWithHistory(agencyId: string) {
       LEFT JOIN applications app ON app.id = ca.application_id
       LEFT JOIN license_documents ld ON ld.license_id = l.id
       WHERE l.agency_id = ${agencyId}
+        AND (${licenseId ?? null}::uuid IS NULL OR l.id = ${licenseId ?? null}::uuid)
       GROUP BY l.id, cat.id, sub.id
       ORDER BY l.created_at DESC
     `

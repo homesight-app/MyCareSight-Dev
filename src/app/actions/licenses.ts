@@ -4,15 +4,23 @@ import { revalidatePath } from 'next/cache'
 import { getSession } from '@/lib/auth'
 import sql, { withUserContext } from '@/db'
 import * as q from '@/lib/supabase/query'
-import { removeFiles } from '@/lib/storage/client'
+import { removeLicenseDocumentMetadata,cleanupDetachedLicenseDocument } from '@/lib/repositories/license-document-writes'
 import { requirePlatformStaffOrAgencyRole } from '@/lib/permissions'
 import { certificationDetailsSchema, type CertificationDetailsInput } from '@/lib/schemas/certification-details'
 import { licenseSchema } from '@/lib/schemas/license'
+import { z } from 'zod'
+import { withPlatformActor } from '@/lib/repositories/platform-application-dashboard'
+import { reportDatabaseDiagnostic } from '@/lib/observability/database-diagnostics'
+import { licenseCreationDocumentsSchema } from '@/lib/schemas/license-document-upload'
 import { zodErrorToFieldErrors } from '@/lib/validation'
 
 function assertCanManageCert(role: string | null | undefined): string | null {
   const allowed = ['admin', 'expert', 'company_owner', 'care_coordinator']
   return allowed.includes(role ?? '') ? null : 'Forbidden'
+}
+
+class CertificationCreationError extends Error {
+  constructor(message:string,public fieldErrors?:Record<string,string[]>){super(message)}
 }
 
 async function isActiveCertificationCategory(categoryId: string): Promise<boolean> {
@@ -59,7 +67,9 @@ export type CreateLicenseForAgencyInput = {
  * Sets agency_id and leaves company_owner_id null (agency-owned, not user-owned).
  * Optionally attaches a license document record (file must be uploaded to storage by the caller first).
  */
-export async function createLicenseForAgency(input: CreateLicenseForAgencyInput): Promise<{
+export async function createLicenseForAgency(
+  input: CreateLicenseForAgencyInput
+): Promise<{
   error: string | null
   data: { id: string | undefined } | null
   fieldErrors?: Record<string, string[]>
@@ -67,7 +77,8 @@ export async function createLicenseForAgency(input: CreateLicenseForAgencyInput)
   const session = await getSession()
   if (!session) return { error: 'Not authenticated', data: null }
   const role = session.profile?.role
-  if (role !== 'admin' && role !== 'expert') return { error: 'Forbidden', data: null }
+  if (role !== 'admin' && role !== 'expert')
+    return { error: 'Forbidden', data: null }
 
   const parsed = licenseSchema.safeParse(input)
   if (!parsed.success) {
@@ -78,63 +89,71 @@ export async function createLicenseForAgency(input: CreateLicenseForAgencyInput)
     }
   }
 
-  if (parsed.data.category_id && !await isActiveCertificationCategory(parsed.data.category_id)) {
+  if (
+    !z.uuid().safeParse(input.agencyId).success ||
+    !licenseCreationDocumentsSchema.safeParse(input.documents ?? []).success ||
+    (input.subcategory_id && !z.uuid().safeParse(input.subcategory_id).success)
+  )
+    return { error: 'Invalid certification request.', data: null }
+  try {
+    const result = await withPlatformActor(
+      ['admin', 'expert'],
+      async (actor) => {
+        if (
+          parsed.data.category_id &&
+          !(await isActiveCertificationCategory(parsed.data.category_id))
+        ) {
+          return {
+            error: 'Select a valid category.',
+            fieldErrors: { category_id: ['Select a valid category'] },
+            data: null,
+          }
+        }
+        const { data: newLicense, error } = await q.insertLicenseReturning({
+          agency_id: input.agencyId,
+          company_owner_id: null,
+          license_name: parsed.data.license_name,
+          license_number: parsed.data.license_number || null,
+          state: parsed.data.state || null,
+          status: 'active',
+          activated_date: parsed.data.activated_date,
+          expiry_date: parsed.data.expiry_date,
+          renewal_due_date: parsed.data.renewal_due_date || null,
+          category_id: parsed.data.category_id || null,
+          subcategory_id: input.subcategory_id || null,
+          issuing_body: parsed.data.issuing_body || null,
+        })
+
+        if (error || !newLicense?.id)
+          throw new Error('Certification insert unavailable')
+        for (const doc of input.documents ?? []) {
+          const { error: documentError } = await q.insertLicenseDocument({
+            license_id: newLicense.id,
+            document_name: doc.name,
+            document_url: doc.url,
+            document_type: doc.type,
+          })
+          if (documentError)
+            throw new Error('Certification document insert unavailable')
+        }
+        await sql`INSERT INTO public.audit_log(agency_id,table_name,record_id,action,performed_by_user_id,details)
+        VALUES(${input.agencyId}::uuid,'licenses',${newLicense.id}::uuid,'INSERT',${actor.id}::uuid,
+          ${JSON.stringify({ operation: 'create_agency_certification', document_count: input.documents?.length ?? 0 })}::jsonb)`
+        return { error: null, data: { id: newLicense.id } }
+      }
+    )
+    if (!result.error) {
+      revalidatePath('/pages/admin/agencies/[id]', 'page')
+      revalidatePath('/pages/expert/agencies/[id]', 'page')
+    }
+    return result
+  } catch (error) {
+    reportDatabaseDiagnostic('agency-certification-create', 'failed', error)
     return {
-      error: 'Select a valid category.',
-      fieldErrors: { category_id: ['Select a valid category'] },
+      error: 'Unable to confirm certification save. Refresh before retrying.',
       data: null,
     }
   }
-
-  const { data: newLicense, error } = await q.insertLicenseReturning({
-    agency_id: input.agencyId,
-    company_owner_id: null,
-    license_name: parsed.data.license_name,
-    license_number: parsed.data.license_number || null,
-    state: parsed.data.state || null,
-    status: 'active',
-    activated_date: parsed.data.activated_date,
-    expiry_date: parsed.data.expiry_date,
-    renewal_due_date: parsed.data.renewal_due_date || null,
-    category_id: parsed.data.category_id || null,
-    subcategory_id: input.subcategory_id || null,
-    issuing_body: parsed.data.issuing_body || null,
-  })
-
-  if (error) return { error: error.message, data: null }
-
-  if (newLicense?.id && input.documents?.length) {
-    for (const doc of input.documents) {
-      const { error: docError } = await q.insertLicenseDocument({
-        license_id: newLicense.id,
-        document_name: doc.name,
-        document_url: doc.url,
-        document_type: doc.type,
-      })
-      if (docError) console.error('[licenses/createLicenseForAgency] Failed to insert license_document. licenseId=%s err=%s', newLicense.id, docError.message)
-    }
-  }
-
-  const { error: auditErr } = await q.insertAuditLog({
-    agency_id: input.agencyId,
-    table_name: 'licenses',
-    record_id: newLicense?.id ?? null,
-    action: 'INSERT',
-    performed_by_user_id: session.user.id,
-    details: {
-      license_name:     input.license_name,
-      state:            input.state,
-      license_number:   input.license_number ?? null,
-      activated_date:   input.activated_date,
-      expiry_date:      input.expiry_date,
-      document_count:   input.documents?.length ?? 0,
-    },
-  })
-  if (auditErr) console.error('[licenses/createLicenseForAgency] Audit log failed. agencyId=%s err=%s', input.agencyId, auditErr.message)
-
-  revalidatePath('/pages/admin/agencies/[id]', 'page')
-  revalidatePath('/pages/expert/agencies/[id]', 'page')
-  return { error: null, data: { id: newLicense?.id } }
 }
 
 function revalidateCertificationPages(agencyId: string) {
@@ -156,34 +175,65 @@ export async function createCertificationAndLink(
   const role = session.profile?.role
   if (role !== 'admin' && role !== 'expert') return { error: 'Forbidden' }
 
-  // Auto-copy category from the source application if not explicitly provided
-  let enrichedCertData = { ...certData }
-  if (!enrichedCertData.category_id) {
-    const [app] = await sql<{ category_id: string; subcategory_id: string | null }[]>`
+  if (
+    !z.uuid().safeParse(agencyId).success ||
+    !z.uuid().safeParse(applicationId).success
+  )
+    return { error: 'Invalid certification request.' }
+  try {
+    return await withPlatformActor(['admin', 'expert'], async (actor) => {
+      const [scope] =
+        await sql`SELECT id FROM public.applications WHERE id=${applicationId}::uuid AND agency_id=${agencyId}::uuid`
+      if (!scope) throw new Error('Program unavailable')
+      // Auto-copy category from the source application if not explicitly provided
+      let enrichedCertData = { ...certData }
+      if (!enrichedCertData.category_id) {
+        const [app] = await sql<
+          { category_id: string; subcategory_id: string | null }[]
+        >`
       SELECT category_id, subcategory_id FROM applications WHERE id = ${applicationId} LIMIT 1
     `
-    if (app?.category_id) {
-      enrichedCertData = {
-        ...enrichedCertData,
-        category_id: app.category_id,
-        subcategory_id: app.subcategory_id ?? null,
+        if (app?.category_id) {
+          enrichedCertData = {
+            ...enrichedCertData,
+            category_id: app.category_id,
+            subcategory_id: app.subcategory_id ?? null,
+          }
+        }
       }
+
+      const {
+        error: createErr,
+        data: newCert,
+        fieldErrors,
+      } = await createLicenseForAgency({ ...enrichedCertData, agencyId })
+      if (createErr || !newCert?.id)
+        throw new CertificationCreationError(
+          createErr ?? 'Certification could not be saved.',
+          fieldErrors
+        )
+
+      const { error: linkErr } = await q.insertCertificationApplication({
+        certification_id: newCert.id,
+        application_id: applicationId,
+        link_type: 'created_from',
+        linked_by: session.user.id,
+      })
+      if (linkErr) throw new Error('Certification link unavailable')
+      await sql`INSERT INTO public.audit_log(agency_id,table_name,record_id,action,performed_by_user_id,details)
+    VALUES(${agencyId}::uuid,'certification_applications',${newCert.id}::uuid,'INSERT',${actor.id}::uuid,'{"operation":"link_created_certification"}'::jsonb)`
+
+      revalidateCertificationPages(agencyId)
+      return { error: null }
+    })
+  } catch (error) {
+    if (error instanceof CertificationCreationError && error.fieldErrors)
+      return { error: error.message, fieldErrors: error.fieldErrors }
+    reportDatabaseDiagnostic('agency-certification-create', 'failed', error)
+    return {
+      error: 'Unable to confirm certification save. Refresh before retrying.',
     }
   }
-
-  const { error: createErr, data: newCert, fieldErrors } = await createLicenseForAgency({ ...enrichedCertData, agencyId })
-  if (createErr || !newCert?.id) return { error: createErr ?? 'Failed to create certification', fieldErrors }
-
-  const { error: linkErr } = await q.insertCertificationApplication({
-    certification_id: newCert.id,
-    application_id: applicationId,
-    link_type: 'created_from',
-    linked_by: session.user.id,
-  })
-  if (linkErr) return { error: linkErr.message }
-
-  revalidateCertificationPages(agencyId)
-  return { error: null }
 }
 
 /** Link an existing application to a certification (from the cert view). */
@@ -347,17 +397,26 @@ export async function deleteLicenseDocument(
   const roleErr = assertCanManageCert(session.profile?.role)
   if (roleErr) return { error: roleErr }
 
-  const { data: doc, error: fetchErr } = await q.getLicenseDocumentUrlById(documentId)
-  if (fetchErr || !doc) return { error: fetchErr?.message ?? 'Document not found' }
-
-  const { error: storageErr } = await removeFiles('application-documents', [doc.document_url])
-  if (storageErr) console.error('[licenses/deleteLicenseDocument] Storage delete failed. docId=%s err=%s', documentId, storageErr.message)
-  const { error } = await q.deleteLicenseDocumentById(documentId)
-  if (error) return { error: error.message }
-
-  revalidateCertificationPages(agencyId)
-  revalidatePath('/pages/agency/certifications')
-  return { error: null }
+  try {
+    const removed = await removeLicenseDocumentMetadata(documentId, agencyId)
+    revalidateCertificationPages(agencyId)
+    revalidatePath('/pages/agency/certifications')
+    try {
+      await cleanupDetachedLicenseDocument(agencyId, removed)
+    } catch (error) {
+      reportDatabaseDiagnostic('license-document-delete', 'failed', error)
+      return {
+        error:
+          'Document access was removed, but file cleanup could not be confirmed. Refresh before retrying.',
+      }
+    }
+    return { error: null }
+  } catch (error) {
+    reportDatabaseDiagnostic('license-document-delete', 'failed', error)
+    return {
+      error: 'Unable to confirm document removal. Refresh before retrying.',
+    }
+  }
 }
 
 /** Fetch programs available to link to a certification (not yet linked, agency-scoped). */

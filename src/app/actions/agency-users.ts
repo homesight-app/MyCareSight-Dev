@@ -96,32 +96,15 @@ async function updateAgencyAccountStatus(input: {
   }
 }
 
-export async function getAgencyCaregiverDirectory(agencyId: string) {
-  const { error: authErr, session } = await requirePlatformStaffOrAgencyRole(agencyId)
-  if (authErr || !session) return { data: null, error: authErr ?? 'Forbidden' }
-  const capabilityError = await caregiverManagementError(agencyId, session)
-  if (capabilityError) return { data: null, error: capabilityError }
+export async function getAgencyCaregiverDirectory(
+  agencyId: string,
+  input: import('@/lib/schemas/caregiver-directory').CaregiverDirectoryInput = {},
+) {
   try {
-    const [active, inactive] = await Promise.all([
-      sql`
-        SELECT id, user_id, first_name, last_name, email, phone, role, job_title, status
-        FROM public.caregiver_members
-        WHERE agency_id = ${agencyId}::uuid AND status = 'active'
-        ORDER BY first_name, last_name, id
-      `,
-      sql`
-        SELECT id, user_id, first_name, last_name, email, phone, role, job_title, status
-        FROM public.caregiver_members
-        WHERE agency_id = ${agencyId}::uuid AND status <> 'active'
-        ORDER BY first_name, last_name, id
-      `,
-    ])
-    await sql`
-      INSERT INTO public.audit_log (agency_id, table_name, record_id, action, performed_by_user_id, details)
-      VALUES (${agencyId}::uuid, 'caregiver_members', NULL, 'READ', ${session.user.id}::uuid,
-        ${JSON.stringify({ operation: 'read_agency_caregiver_directory' })}::jsonb)
-    `
-    return { data: { active, inactive }, error: null }
+    const { readCaregiverDirectory } = await import(
+      '@/lib/repositories/caregiver-directory'
+    )
+    return { data: await readCaregiverDirectory(agencyId, input), error: null }
   } catch {
     return { data: null, error: 'Unable to load caregivers.' }
   }

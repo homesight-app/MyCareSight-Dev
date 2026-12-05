@@ -108,28 +108,25 @@ export async function insertStaffMemberReturning(data: Record<string, unknown>) 
   }
 }
 
-/** Update user profile (full_name, role, updated_at). */
+/** Retired generic mutation. Use the audited personal/admin identity workflows. */
 export async function updateUserProfile(
-  userId: string,
-  data: { full_name?: string; role?: string; updated_at?: string }
+  _userId: string,
+  _data: { full_name?: string; role?: string; updated_at?: string },
 ) {
-  try {
-    const keys = Object.keys(data) as unknown as any[]
-    await sql`UPDATE user_profiles SET ${sql(data, ...keys)} WHERE id = ${userId}`
-    return { data: null, error: null }
-  } catch (err) {
-    return { data: null, error: { message: err instanceof Error ? err.message : String(err), code: '', details: '', hint: '', name: 'Error' } }
+  return {
+    data: null,
+    error: { message: 'Use the approved account update workflow.' },
   }
 }
 
-/** Update user profile by id with arbitrary fields. */
-export async function updateUserProfileById(userId: string, data: Record<string, unknown>) {
-  try {
-    const keys = Object.keys(data) as unknown as any[]
-    await sql`UPDATE user_profiles SET ${sql(data, ...keys)} WHERE id = ${userId}`
-    return { data: null, error: null }
-  } catch (err) {
-    return { data: null, error: { message: err instanceof Error ? err.message : String(err), code: '', details: '', hint: '', name: 'Error' } }
+/** Retained fail-closed for old imports; arbitrary identity updates are not supported. */
+export async function updateUserProfileById(
+  _userId: string,
+  _data: Record<string, unknown>,
+) {
+  return {
+    data: null,
+    error: { message: 'Use the approved account update workflow.' },
   }
 }
 
@@ -497,17 +494,12 @@ export async function getFirstAdminUserId() {
 /**
  * Update caregiver_members.documents JSONB.
  */
-export async function updateStaffMemberDocuments(staffMemberId: string, documents: PatientDocument[]) {
-  try {
-    const rows = await sql`
-      UPDATE caregiver_members
-      SET documents = ${JSON.stringify(documents)}::jsonb
-      WHERE id = ${staffMemberId}
-      RETURNING id, documents
-    `
-    if (!rows[0]) throw new Error('Not found')
-    return { data: rows[0] as any, error: null }
-  } catch (err) {
-    return { data: null, error: { message: err instanceof Error ? err.message : String(err), code: '', details: '', hint: '', name: 'Error' } }
+export async function updateStaffMemberDocuments(
+  _staffMemberId: string,
+  _documents: PatientDocument[],
+) {
+  return {
+    data: null,
+    error: { message: 'Use the authorized caregiver document workflow.' },
   }
 }

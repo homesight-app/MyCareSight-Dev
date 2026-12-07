@@ -28,7 +28,7 @@ import ConvertToAgencyPromptModal from "./ConvertToAgencyPromptModal";
 import {
   type LeadContext,
   LEAD_STAGES,
-  leadTerminalStageKeys,
+  leadInactiveStageKeys,
   type AgencyLeadStage,
 } from "@/lib/constants/lead-configs";
 import {
@@ -295,7 +295,7 @@ export default function LeadsContent({
     );
     const counts: Record<string, number> = { all: nonArchived.length };
     counts.active = nonArchived.filter(
-      (l) => !leadTerminalStageKeys(context.leadType).includes(l.stage),
+      (l) => !leadInactiveStageKeys(context.leadType).includes(l.stage),
     ).length;
     counts.archived = leads.filter(
       (l) => l.status === "archived" || isConvertedLead(l),
@@ -580,6 +580,9 @@ export default function LeadsContent({
         </div>
 
         {/* Table — list mode only */}
+        {context.leadType === 'patient' && (stageCounts.closed_signed ?? 0) > 0 && ['active', 'all', 'closed_signed'].includes(stageFilter) && (
+          <p className="px-4 sm:px-6 py-2 text-sm text-gray-600">Signed leads stay in Active until converted to a client or explicitly archived. Open a Signed lead to choose its next step.</p>
+        )}
         {/* Pagination footer — list mode only */}
         {viewMode === "list" && totalCount > 0 && (
           <div className="px-6 py-3 border-b border-gray-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 bg-gray-50">

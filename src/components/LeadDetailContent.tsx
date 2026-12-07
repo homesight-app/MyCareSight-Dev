@@ -8,7 +8,7 @@ import Tabs from '@/components/ui/Tabs'
 import Badge, { type BadgeColor } from '@/components/ui/Badge'
 import AddLeadModal from './AddLeadModal'
 import { recordBranchLabel } from '@/lib/agency-branches'
-import EditPatientLeadDetailsModal from './EditPatientLeadDetailsModal'
+import { showValidationToast } from '@/lib/form-validation-toast'
 import LeadSignedModal from './LeadSignedModal'
 import LeadCollectRetainerModal from './LeadCollectRetainerModal'
 import ConvertToAgencyPromptModal from './ConvertToAgencyPromptModal'
@@ -187,8 +187,8 @@ export default function LeadDetailContent({ lead, notes, tasks, documents, conte
   const [showAgencyNamePrompt, setShowAgencyNamePrompt] = useState(false)
   const [agencyNameInput, setAgencyNameInput] = useState('')
 
-  // Patient details modal state
-  const [editPatientDetailsOpen, setEditPatientDetailsOpen] = useState(false)
+  const [archiving, setArchiving] = useState(false)
+  const [archiveError, setArchiveError] = useState<string | null>(null)
   const [duplicateClientWarning, setDuplicateClientWarning] = useState(false)
   async function convertToClient(confirmPossibleDuplicate = false) {
     if (converting) return
@@ -232,6 +232,19 @@ export default function LeadDetailContent({ lead, notes, tasks, documents, conte
   const isConverted = Boolean(
     lead.converted_at && (lead.converted_agency_id || lead.converted_client_id),
   )
+  const isSignedAwaitingDecision = context.leadType === 'patient' && !isConverted && lead.status === 'active'
+    && (lead.stage === 'closed_signed' || stages?.some(stage => stage.is_won && stage.key === lead.stage))
+
+  async function handleArchive() {
+    if (archiving || converting) return
+    setArchiving(true); setArchiveError(null)
+    try {
+      const result = await archiveLead(lead.id)
+      if (result.error) { setArchiveError(result.error); return }
+      router.push(context.listPath)
+    } catch { setArchiveError('Unable to confirm archival. Refresh before retrying.') }
+    finally { setArchiving(false) }
+  }
 
   // ─── Stage change ──────────────────────────────────────────────
 
@@ -245,7 +258,8 @@ export default function LeadDetailContent({ lead, notes, tasks, documents, conte
       return
     }
     startTransition(async () => {
-      await updateLeadStage(lead.id, stage)
+      const result = await updateLeadStage(lead.id, stage)
+      if (result.error) { showValidationToast({ error: result.error }); return }
       router.refresh()
     })
   }
@@ -449,17 +463,7 @@ export default function LeadDetailContent({ lead, notes, tasks, documents, conte
               {context.leadType === 'patient' && (
                 <div className="bg-white rounded-xl border border-gray-200 p-5">
                   <div className="flex items-center justify-between mb-3">
-                    <h3 className="text-sm font-semibold text-gray-900">Lead Contact Details</h3>
-                    {!isConverted && (
-                      <button
-                        type="button"
-                        onClick={() => setEditPatientDetailsOpen(true)}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs border border-gray-200 rounded-lg text-gray-600 hover:bg-gray-50 transition-colors"
-                      >
-                        <Pencil className="w-3 h-3" />
-                        Edit
-                      </button>
-                    )}
+                    <h3 className="text-sm font-semibold text-gray-900">Point of Contact &amp; Desired Start Date</h3>
                   </div>
 
                   {/* Point of Contact */}
@@ -506,7 +510,7 @@ export default function LeadDetailContent({ lead, notes, tasks, documents, conte
                     </div>
                   )}
 
-                  {!patientDetails && (
+                  {!patientDetails?.poc_name && !patientDetails?.poc_phone && !patientDetails?.poc_relationship && !patientDetails?.poc_email && !patientDetails?.start_date && (
                     <p className="text-sm text-gray-400 italic">No lead contact details recorded yet.</p>
                   )}
                 </div>
@@ -720,7 +724,7 @@ export default function LeadDetailContent({ lead, notes, tasks, documents, conte
                             <button
                               type="button"
                               onClick={handleConvertToAgency}
-                              disabled={converting}
+                      disabled={converting || archiving}
                               className="w-full px-3 py-2 text-sm font-medium text-white bg-green-600 rounded-lg hover:bg-green-700 transition-colors disabled:opacity-50"
                             >
                               {converting ? 'Converting…' : context.conversionLabel}
@@ -746,6 +750,13 @@ export default function LeadDetailContent({ lead, notes, tasks, documents, conte
                           </div>
                         )
                       })()}
+                      {isSignedAwaitingDecision && <div className="mt-3 space-y-2">
+                        <p className="text-sm text-gray-600">This Signed lead stays in Active until you decide: convert it to a client, or archive it if no client will be created. Archiving preserves the Signed outcome.</p>
+                        <Button type="button" variant="secondary" disabled={archiving || converting} onClick={() => void handleArchive()}>
+                          {archiving ? 'Archiving...' : 'Archive Lead'}
+                        </Button>
+                        {archiveError && <p role="alert" className="text-sm text-red-600">{archiveError}</p>}
+                      </div>}
                       {context.conversionAction === 'patient' && convertError && <p role="alert" className="mt-2 text-sm text-red-600">{convertError}</p>}
                       {context.conversionAction === 'patient' && duplicateClientWarning && <Button type="button" variant="secondary" disabled={converting}
                         onClick={() => void convertToClient(true)}>Create separate client anyway</Button>}
@@ -784,15 +795,17 @@ export default function LeadDetailContent({ lead, notes, tasks, documents, conte
                     </div>
                   )}
                 </dl>
-                {lead.status === 'active' && !isConverted && (
+                {lead.status === 'active' && !isConverted && !isSignedAwaitingDecision && (
                   <button
                     type="button"
-                    onClick={async () => { await archiveLead(lead.id); router.push(context.listPath) }}
+                    onClick={() => void handleArchive()}
+                    disabled={archiving || converting}
                     className="mt-3 w-full px-3 py-1.5 text-xs text-gray-500 border border-gray-200 rounded-lg hover:bg-gray-50 transition-colors"
                   >
                     Archive Lead
                   </button>
                 )}
+                {!isSignedAwaitingDecision && archiveError && <p role="alert" className="mt-2 text-sm text-red-600">{archiveError}</p>}
               </div>
             </div>
           </div>
@@ -1111,19 +1124,11 @@ export default function LeadDetailContent({ lead, notes, tasks, documents, conte
         onSuccess={() => { setEditOpen(false); router.refresh() }}
         context={context}
         editLead={lead}
+        editDetails={patientDetails ?? undefined}
         branchesEnabled={branchesEnabled}
         canEditBranch={canEditBranch}
       />
 
-      {context.leadType === 'patient' && (
-        <EditPatientLeadDetailsModal
-          isOpen={editPatientDetailsOpen}
-          onClose={() => setEditPatientDetailsOpen(false)}
-          onSuccess={() => router.refresh()}
-          leadId={lead.id}
-          details={patientDetails}
-        />
-      )}
 
 
       <LeadSignedModal

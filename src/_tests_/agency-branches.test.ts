@@ -201,16 +201,17 @@ test('all authorized branch choice paths return the default first then alphabeti
   expect(assignment.branches[0]).toMatchObject({id:main,is_default:true})
 })
 
-test('agency active pagination/counts exclude both new closed outcome codes while specific stage filters still find them', async () => {
+test('agency Active rows/counts retain Signed and exclude Not Signed while stage filters still find both', async () => {
   await branchOptions()
   await db.query(`INSERT INTO leads(id,agency_id,lead_type,stage) VALUES
     ($1,$3,'patient','closed_signed'),($2,$3,'patient','closed_not_signed')`, [id(801), id(802), AGENCY])
   expect(await getLeadStageCounts({ leadType: 'patient', agencyId: AGENCY })).toEqual({
-    all: 3, active: 1, archived: 0, new: 1, closed_signed: 1, closed_not_signed: 1,
+    all: 3, active: 2, archived: 0, new: 1, closed_signed: 1, closed_not_signed: 1,
   })
   const active = await getLeadsPaginated({ leadType: 'patient', agencyId: AGENCY, stageFilter: 'active', page: 0, pageSize: 50 })
-  expect(active.data).toMatchObject([{ id: LEAD }])
-  expect(active.count).toBe(1)
+  expect(active.data).toHaveLength(2)
+  expect(active.data).toEqual(expect.arrayContaining([expect.objectContaining({ id: LEAD }), expect.objectContaining({ id: id(801) })]))
+  expect(active.count).toBe(2)
   const notSigned = await getLeadsPaginated({ leadType: 'patient', agencyId: AGENCY, stageFilter: 'closed_not_signed', page: 0, pageSize: 50 })
   expect(notSigned.data).toMatchObject([{ id: id(802) }])
 })
@@ -860,7 +861,13 @@ test('the actual Edit Lead action commits attributes and branch and returns safe
 
 
 describe('go-live minimal client and lead creation', () => {
-  beforeEach(async () => { await branchOptions() })
+  beforeEach(async () => {
+    await branchOptions()
+    await db.exec(`RESET ROLE;
+      INSERT INTO agency_lead_stages(agency_id,key,is_won) VALUES
+        ('${AGENCY}','new',false),('${AGENCY}','closed_signed',true),('${AGENCY}','closed_not_signed',false);
+      SET LOCAL ROLE mycaresight_app;`)
+  })
   const minimumClient = { first_name: 'Synthetic', last_name: 'Intake' }
   const minimumLead = { leadType: 'patient' as const, contactFirstName: 'Synthetic', contactLastName: 'Prospect', leadOwnerId: null }
 

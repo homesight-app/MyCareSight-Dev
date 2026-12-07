@@ -7,7 +7,7 @@ export const patientLeadDetailsSchema = z.object({
   pocPhone: phoneZodField,
   pocRelationship: z.string().optional(),
   pocEmail: optionalEmailZodField,
-  startDate: z.string().optional(),
+  startDate: z.union([z.iso.date(), z.literal('')]).optional(),
 })
 
 export type PatientLeadDetailsFormData = z.infer<typeof patientLeadDetailsSchema>

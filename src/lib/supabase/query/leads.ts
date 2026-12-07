@@ -1,7 +1,7 @@
 import { agencyBranchesEnabled } from '@/lib/agency-branches'
 import sql from '@/db'
 import { normalizeDatabaseRow, normalizeDatabaseRows } from '@/lib/database-date-contract'
-import { agencyLeadStageLabel, AGENCY_LEAD_OUTCOME_KEYS, AGENCY_LEAD_OUTCOME_LABELS, leadTerminalStageKeys, type AgencyLeadStage } from '@/lib/constants/lead-configs'
+import { agencyLeadStageLabel, AGENCY_LEAD_OUTCOME_KEYS, AGENCY_LEAD_OUTCOME_LABELS, leadInactiveStageKeys, type AgencyLeadStage } from '@/lib/constants/lead-configs'
 
 const LEAD_TEMPORAL_CONTRACT = {
   dates: ['retainer_paid_date', 'signed_date', 'proposal_sent_date'] as const,
@@ -102,7 +102,7 @@ function buildLeadFilterFragments(opts: GetLeadsPaginatedOpts) {
   } else if (opts.stageFilter === 'active') {
     frags.push(sql`l.status = 'active'`)
     frags.push(sql`l.converted_at IS NULL`)
-    frags.push(sql`l.stage <> ALL(${leadTerminalStageKeys(opts.leadType)}::text[])`)
+    frags.push(sql`l.stage <> ALL(${leadInactiveStageKeys(opts.leadType)}::text[])`)
   } else if (opts.stageFilter && opts.stageFilter !== 'all') {
     frags.push(sql`l.status = 'active'`)
     frags.push(sql`l.converted_at IS NULL`)
@@ -216,7 +216,7 @@ export async function getLeadStageCounts(
     `
 
     const allRows = rows as unknown as { stage: string; status: string; is_converted: boolean; row_count: number }[]
-    const terminalStages = leadTerminalStageKeys(opts.leadType)
+    const terminalStages = leadInactiveStageKeys(opts.leadType)
     const counts: Record<string, number> = { all: 0, active: 0, archived: 0 }
     for (const row of allRows) {
       const count = Number(row.row_count)

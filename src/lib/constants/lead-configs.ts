@@ -34,6 +34,13 @@ export function leadTerminalStageKeys(leadType: 'agency' | 'patient'): readonly 
     : ['on_hold', 'unresponsive', 'lost', 'signed']
 }
 
+/** Signed agency prospects remain actionable until converted or explicitly archived. */
+export function leadInactiveStageKeys(leadType: 'agency' | 'patient'): readonly string[] {
+  return leadType === 'patient'
+    ? [AGENCY_LEAD_OUTCOME_KEYS.notSigned]
+    : leadTerminalStageKeys(leadType)
+}
+
 /** Conversion uses outcome flags; the shared labels apply to every agency lead surface. */
 export function agencyLeadStageLabel(stage: Pick<AgencyLeadStage, 'label' | 'is_won' | 'is_lost'>): string {
   if (stage.is_won && !stage.is_lost) return AGENCY_LEAD_OUTCOME_LABELS.signed

@@ -1124,7 +1124,9 @@ export default function LeadDetailContent({ lead, notes, tasks, documents, conte
         onSuccess={() => { setEditOpen(false); router.refresh() }}
         context={context}
         editLead={lead}
-        editDetails={patientDetails ?? undefined}
+        editDetails={patientDetails}
+        initialStages={stages}
+        initialOwners={platformStaff.length ? platformStaff : undefined}
         branchesEnabled={branchesEnabled}
         canEditBranch={canEditBranch}
       />

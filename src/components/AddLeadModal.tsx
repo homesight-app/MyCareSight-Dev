@@ -8,6 +8,7 @@ import { leadFormSchema, type LeadFormData } from "@/lib/schemas/lead";
 import {
   type LeadContext,
   LEAD_STAGES,
+  AGENCY_LEAD_OUTCOME_LABELS,
   type AgencyLeadStage,
 } from "@/lib/constants/lead-configs";
 import {
@@ -106,6 +107,7 @@ interface Lead {
   notes: string | null;
   converted_agency_id?: string | null;
   lead_owner_id?: string | null;
+  lead_owner?: { id: string; full_name: string | null } | { id: string; full_name: string | null }[] | null;
 }
 
 interface AddLeadModalProps {
@@ -115,6 +117,8 @@ interface AddLeadModalProps {
   context: LeadContext;
   editLead?: Lead | null;
   editDetails?: PatientLeadDetails | null;
+  initialStages?: AgencyLeadStage[];
+  initialOwners?: { id: string; full_name: string | null }[];
   branchesEnabled?: boolean;
   canEditBranch?: boolean;
 }
@@ -174,6 +178,8 @@ export default function AddLeadModal({
   context,
   editLead,
   editDetails,
+  initialStages,
+  initialOwners,
   branchesEnabled = false,
   canEditBranch = false,
 }: AddLeadModalProps) {
@@ -195,12 +201,14 @@ export default function AddLeadModal({
   const [loadingKeyStaff, setLoadingKeyStaff] = useState(false);
   const [owners, setOwners] = useState<
     { id: string; full_name: string | null }[]
-  >([]);
-  const [patientStages, setPatientStages] = useState<AgencyLeadStage[]>([]);
+  >(initialOwners ?? []);
+  const [patientStages, setPatientStages] = useState<AgencyLeadStage[]>(initialStages ?? []);
   const [detailsLoading, setDetailsLoading] = useState(false);
   const [detailsError, setDetailsError] = useState<string | null>(null);
   const [stagesLoading, setStagesLoading] = useState(false);
   const [stagesError, setStagesError] = useState<string | null>(null);
+  const [ownersLoading, setOwnersLoading] = useState(false);
+  const [ownersError, setOwnersError] = useState<string | null>(null);
 
   const isEdit = !!editLead;
 
@@ -216,8 +224,14 @@ export default function AddLeadModal({
   } = useForm<LeadFormData>({
     resolver: zodResolver(leadFormSchema),
     mode: "onBlur",
-    defaultValues,
+    defaultValues: { ...defaultValues, stage: editLead?.stage ?? 'new', leadOwnerId: editLead?.lead_owner_id ?? '' },
   });
+  const selectedStage = watch('stage');
+  const selectedOwner = watch('leadOwnerId') ?? '';
+  const storedOwner = Array.isArray(editLead?.lead_owner) ? editLead.lead_owner[0] : editLead?.lead_owner;
+  const selectedStageLabel = selectedStage === 'closed_signed' ? AGENCY_LEAD_OUTCOME_LABELS.signed
+    : selectedStage === 'closed_not_signed' ? AGENCY_LEAD_OUTCOME_LABELS.notSigned
+    : LEAD_STAGES.find(stage => stage.key === selectedStage)?.label ?? 'Current stage (loading choices...)';
 
   useEffect(() => {
     if (!isOpen) return;
@@ -298,14 +312,32 @@ export default function AddLeadModal({
 
   useEffect(() => {
     if (!isOpen || !context.canAssign) return;
-    getLeadCollaboratorOptionsAction().then(({ data, currentUserId }) => {
+    setOwnersError(null);
+    if (initialOwners) {
+      setOwners(initialOwners);
+      setOwnersLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setOwnersLoading(true);
+    getLeadCollaboratorOptionsAction().then(({ data, currentUserId, error }) => {
+      if (cancelled) return;
+      if (error) { setOwnersError('Unable to load lead owners. Close and reopen the editor to retry.'); return; }
       setOwners(data ?? []);
       if (!editLead && currentUserId) setValue("leadOwnerId", currentUserId);
-    });
-  }, [isOpen, context.canAssign, editLead, setValue]);
+    }).catch(() => {
+      if (!cancelled) setOwnersError('Unable to load lead owners. Close and reopen the editor to retry.');
+    }).finally(() => { if (!cancelled) setOwnersLoading(false); });
+    return () => { cancelled = true; };
+  }, [isOpen, context.canAssign, editLead, initialOwners, setValue]);
 
   useEffect(() => {
     if (!isOpen || context.leadType !== "patient" || !context.agencyId) return;
+    if (initialStages?.length) {
+      setPatientStages(initialStages);
+      setStagesLoading(false); setStagesError(null);
+      return;
+    }
     let cancelled = false;
     setStagesLoading(true); setStagesError(null);
     getAgencyLeadStagesAction(context.agencyId).then(({ data }) => {
@@ -317,7 +349,7 @@ export default function AddLeadModal({
       if (!cancelled) setStagesError('Unable to load stages. Close and reopen the editor to retry.');
     }).finally(() => { if (!cancelled) setStagesLoading(false); });
     return () => { cancelled = true; };
-  }, [isOpen, context.leadType, context.agencyId, getValues, setValue]);
+  }, [isOpen, context.leadType, context.agencyId, initialStages, getValues, setValue]);
 
   useEffect(() => {
     if (contactMode !== "existing" || agencies.length > 0) return;
@@ -392,7 +424,7 @@ export default function AddLeadModal({
   };
 
   const onSubmit = async (data: LeadFormData) => {
-    if (detailsLoading || detailsError || stagesLoading || stagesError) return;
+    if (detailsLoading || detailsError || stagesLoading || stagesError || ownersLoading || ownersError) return;
     try {
       const numericOrNull = (val: string) => {
         const n = parseFloat(val);
@@ -531,7 +563,9 @@ export default function AddLeadModal({
         {detailsError && <p role="alert" className="text-sm text-red-600">{detailsError}</p>}
         {stagesLoading && <p role="status">Loading stages...</p>}
         {stagesError && <p role="alert" className="text-sm text-red-600">{stagesError}</p>}
-        <fieldset disabled={isSubmitting || detailsLoading || !!detailsError || stagesLoading || !!stagesError} className="space-y-5 min-w-0">
+        {ownersLoading && <p role="status">Loading lead owners...</p>}
+        {ownersError && <p role="alert" className="text-sm text-red-600">{ownersError}</p>}
+        <fieldset disabled={isSubmitting || detailsLoading || !!detailsError || stagesLoading || !!stagesError || ownersLoading || !!ownersError} className="space-y-5 min-w-0">
         {/* Contact */}
         <div>
           <div className="flex items-center justify-between mb-3">
@@ -712,7 +746,10 @@ export default function AddLeadModal({
         <div className="grid grid-cols-2 gap-3">
           <div>
             <label htmlFor="lead-stage" className={labelCls}>Stage</label>
-            <select id="lead-stage" className={inputCls} {...register("stage")} aria-invalid={!!errors.stage} aria-describedby={errors.stage ? 'lead-stage-error' : undefined}>
+            <select id="lead-stage" className={inputCls} {...register("stage")} value={selectedStage} aria-invalid={!!errors.stage} aria-describedby={errors.stage ? 'lead-stage-error' : undefined}>
+              {context.leadType === 'patient' && !patientStages.some(stage => stage.key === selectedStage) && (
+                <option value={selectedStage}>{selectedStageLabel}</option>
+              )}
               {context.leadType === "patient"
                 ? patientStages.map((s) => (
                     <option key={s.key} value={s.key}>
@@ -806,15 +843,20 @@ export default function AddLeadModal({
           </div>
           {context.canAssign && (
             <div>
-              <label className={labelCls}>Lead Owner</label>
-              <select className={inputCls} {...register("leadOwnerId")}>
+              <label htmlFor="lead-owner" className={labelCls}>Lead Owner</label>
+              <select id="lead-owner" className={inputCls} {...register("leadOwnerId")} value={selectedOwner} aria-invalid={!!errors.leadOwnerId} aria-describedby={errors.leadOwnerId ? 'lead-owner-error' : undefined}>
                 <option value="">Unassigned</option>
+                {selectedOwner && !owners.some(owner => owner.id === selectedOwner) && (
+                  <option value={selectedOwner} disabled>{selectedOwner === editLead?.lead_owner_id ? storedOwner?.full_name || 'Current owner' : 'Selected owner'} (current)</option>
+                )}
                 {owners.map((u) => (
                   <option key={u.id} value={u.id}>
                     {u.full_name ?? ""}
                   </option>
                 ))}
               </select>
+              {selectedOwner && !ownersLoading && !ownersError && !owners.some(owner => owner.id === selectedOwner) && <p className="mt-1 text-xs text-gray-500">This owner can be retained but is unavailable for new assignments.</p>}
+              {errors.leadOwnerId && <p id="lead-owner-error" className="mt-1 text-sm text-red-600">{errors.leadOwnerId.message}</p>}
             </div>
           )}
         </div>
@@ -947,7 +989,7 @@ export default function AddLeadModal({
           <Button
             variant="primary"
             type="submit"
-            disabled={isSubmitting || detailsLoading || !!detailsError || stagesLoading || !!stagesError}
+            disabled={isSubmitting || detailsLoading || !!detailsError || stagesLoading || !!stagesError || ownersLoading || !!ownersError}
             loading={isSubmitting}
           >
             {isEdit ? "Save Changes" : "Add Lead"}

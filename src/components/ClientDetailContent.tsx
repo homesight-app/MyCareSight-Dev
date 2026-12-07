@@ -77,7 +77,8 @@ import InternalNotesPanel from '@/components/InternalNotesPanel'
 import ClientRecordNavigation from './ClientRecordNavigation'
 import ClientCaregiverCompetencies from './ClientCaregiverCompetencies'
 import { patientFullName } from '@/lib/patient-name'
-import { US_STATES } from '@/lib/constants'
+import { normalizeUSState } from '@/lib/constants'
+import StateSelect from '@/components/ui/StateSelect'
 import { encodeVisitAnytimeOccurrence, extractVisitTaskToken, isVisitTaskAssigned, visitTaskAnytimeFrequency, visitTaskAnytimeOccurrence, visitTaskAssignmentKey } from '@/lib/visit-task-codes'
 import { allCarePlanDaysEnabled, toggleCarePlanWeek } from '@/lib/care-plan-days'
 import { suggestedVisitTaskTokens } from '@/lib/visit-task-prefill'
@@ -3497,7 +3498,7 @@ export default function ClientDetailContent({ client, representatives = [], care
                             title="Edit address"
                             onClick={() => {
                               setEditingAddress(addr)
-                              setAddressForm({ label: addr.label, street_address: addr.street_address, city: addr.city, state: addr.state, zip_code: addr.zip_code, is_primary: addr.is_primary })
+                              setAddressForm({ label: addr.label, street_address: addr.street_address, city: addr.city, state: normalizeUSState(addr.state ?? ''), zip_code: addr.zip_code, is_primary: addr.is_primary })
                               setAddressError(null)
                               setAddressModalOpen(true)
                             }}
@@ -6763,15 +6764,14 @@ export default function ClientDetailContent({ client, representatives = [], care
                 </div>
               </div>
               <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">State *</label>
-                <select
+                <label htmlFor="client-address-state" className="block text-sm font-medium text-gray-700 mb-1">State *</label>
+                <StateSelect
+                  id="client-address-state"
+                  currentValue={addressForm.state}
                   value={addressForm.state}
                   onChange={(e) => setAddressForm(f => ({ ...f, state: e.target.value }))}
                   className="w-full rounded border border-gray-300 px-3 py-2 text-sm bg-white"
-                >
-                  <option value="">Select state</option>
-                  {US_STATES.map(s => <option key={s} value={s}>{s}</option>)}
-                </select>
+                />
               </div>
               <div className="flex items-center gap-2">
                 <input

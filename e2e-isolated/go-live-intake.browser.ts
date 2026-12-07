@@ -15,11 +15,12 @@ test.beforeAll(async () => {
   fs.writeFileSync(path.join(directory, 'baseline-client.tsx'), execFileSync('git', ['show', 'HEAD:src/components/AddNewClientModal.tsx'], { encoding: 'utf8', windowsHide: true }))
   fs.writeFileSync(path.join(directory, 'baseline-stages.tsx'), execFileSync('git', ['show', 'HEAD:src/components/AgencyLeadStageSettings.tsx'], { encoding: 'utf8', windowsHide: true }))
   fs.writeFileSync(path.join(directory, 'baseline-leads.tsx'), execFileSync('git', ['show', 'HEAD:src/components/LeadsContent.tsx'], { encoding: 'utf8', windowsHide: true }).replaceAll('from "./', 'from "@/components/'))
+  fs.writeFileSync(path.join(directory, 'baseline-playbook.tsx'), execFileSync('git', ['show', 'HEAD:src/components/PlaybookItemModal.tsx'], { encoding: 'utf8', windowsHide: true }))
   const loader = path.join(directory, 'loader.cjs'), adapters = path.join(directory, 'adapters.js'), entry = path.join(directory, 'entry.js')
   fs.writeFileSync(loader, `const ts=require(${JSON.stringify(require.resolve('typescript'))});module.exports=function(source){return ts.transpileModule(source,{fileName:this.resourcePath,compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2020}}).outputText}`)
   fs.writeFileSync(adapters, `
     export const id=n=>'96000000-0000-4000-8000-'+String(n).padStart(12,'0');
-    window.intakeReview={writes:[],options:0,closed:0,error:false,orders:[],routes:[]};
+    window.intakeReview={writes:[],options:0,closed:0,error:false,orders:[],routes:[],editorReads:{contact:0,stages:0,owners:0}};
     export function useRouter(){return {refresh(){},push(url){window.intakeReview.routes.push(url)}}}
     export function useSearchParams(){return new URLSearchParams()}
     export function useSession(){return {data:{user:{id:id(20)}}}}
@@ -35,10 +36,17 @@ test.beforeAll(async () => {
     export async function createLead(data){window.intakeReview.writes.push({kind:'lead',data});return {error:null,leadId:id(10)}}
     export async function updateLead(recordId,data){window.intakeReview.writes.push({kind:'edit',data});return {error:null}}
     export async function updatePatientLeadDetailsAction(){return {error:null}}
-    export async function fetchLeadEditDetailsAction(){return {success:true,error:null,data:{poc_name:'Synthetic Representative',poc_phone:'',poc_relationship:'child',poc_email:'representative@example.test',start_date:'2026-12-10'}}}
-    export async function getLeadCollaboratorOptionsAction(){return {data:[],currentUserId:null}}
+    export async function fetchLeadEditDetailsAction(){window.intakeReview.editorReads.contact++;return {success:true,error:null,data:{poc_name:'Synthetic Representative',poc_phone:'',poc_relationship:'child',poc_email:'representative@example.test',start_date:'2026-12-10'}}}
+    export async function getLeadCollaboratorOptionsAction(){window.intakeReview.editorReads.owners++;return {data:[],currentUserId:null}}
     export async function getActiveAgencyOptionsAction(){return {data:[]}}
-    export async function getAgencyLeadStagesAction(){return {data:[{key:'new',label:'New'},{key:'closed_signed',label:'Closed ? Signed',is_won:true}]}}
+    export async function getAgencyLeadStagesAction(){window.intakeReview.editorReads.stages++;return {data:[{key:'new',label:'New'},{key:'closed_signed',label:'Closed ? Signed',is_won:true}]}}
+    export async function updateCertificationDetails(recordId,agencyId,data){window.intakeReview.writes.push({kind:'certification',data});return {success:true}}
+    export async function deleteLicenseDocument(){return {success:true}}
+    export async function linkProgramToCertification(){return {success:true}}
+    export async function unlinkProgramFromCertification(){return {success:true}}
+    export async function getAvailableProgramsForCert(){return {error:null,data:[]}}
+    export async function getCertificationVersionHistory(){return {error:null,data:[]}}
+    export async function uploadLicenseDocumentAction(){return {success:true}}
     export async function getPeopleForAgency(){return {keyStaff:[]}}
     export async function branchOptionsAction(){window.intakeReview.options++;return {success:true,data:[{id:id(1),name:'Main',status:'active',is_default:true},...(window.intakeReview.singleBranch?[]:[{id:id(2),name:'West',status:'active',is_default:false}])]}}
     export async function createAgencyLeadStageAction(){return {success:false,error:'Synthetic unused action'}}
@@ -50,20 +58,24 @@ test.beforeAll(async () => {
     import React from 'react';import {createRoot} from 'react-dom/client';
     import Client from '@/components/AddNewClientModal';import Baseline from './baseline-client';import Lead from '@/components/AddLeadModal';
     import LeadTable from '@/components/LeadsContent';import LeadDetail from '@/components/LeadDetailContent';import BaselineLeadTable from './baseline-leads';import StatusModal from '@/components/ClientStatusModal';import StageSettings from '@/components/AgencyLeadStageSettings';import BaselineStages from './baseline-stages';
-    import {AGENCY_LEAD_CONTEXT} from '@/lib/constants/lead-configs';import {id} from './adapters';
+    import ItemEditor from '@/components/PlaybookItemModal';import BaselineItemEditor from './baseline-playbook';
+    import Certification from '@/components/CertificationDetailModal';import StateSelect from '@/components/ui/StateSelect';import {normalizeUSState} from '@/lib/constants';
+    import {AGENCY_LEAD_CONTEXT,agencyLeadStageLabel} from '@/lib/constants/lead-configs';import {id} from './adapters';
     const root=createRoot(document.getElementById('root'));
     const lead={id:id(10),contact_first_name:'Synthetic',contact_last_name:'Lead',contact_email:'',contact_phone:'',company_name:'',service_type:'',service_states:[],stage:'new',source:'Other',price:30,retainer_amount:null,retainer_paid_date:null,installments:null,installment_amount:null,signed_date:null,notes:'',branch_id:id(1),branch_name:'Main'};
     const done=()=>window.intakeReview.closed++;
+    function RuleHarness({baseline=false}){const [loading,setLoading]=React.useState(true),[failed,setFailed]=React.useState(false);window.finishRules=()=>setLoading(false);return React.createElement(baseline?BaselineItemEditor:ItemEditor,{isOpen:true,onClose:done,onSave:async(data,ids)=>window.intakeReview.writes.push({kind:'rules',data,ids}),editItem:{id:id(40),item_type:'document',name:'Synthetic document',assignment:'client',requirement_type:'required'},initialSelectedRuleIds:loading?[]:[id(41)],ruleLibrary:[{id:id(41),name:'Synthetic validation'}],rulesLoading:loading,rulesError:failed?'Unable to load saved validation rules. Retry before saving.':null,onRetryRules:()=>{setFailed(false);setLoading(false)}})}
+    window.mountSafeEditor=(mode,baseline=false)=>root.render(mode==='rules'?React.createElement(RuleHarness,{key:String(baseline),baseline}):mode==='owner'?React.createElement(Lead,{isOpen:true,onClose:done,onSuccess:done,context:AGENCY_LEAD_CONTEXT,editLead:{...lead,lead_owner_id:id(42),lead_owner:{id:id(42),full_name:'Synthetic previous owner'}},initialOwners:[],editDetails:null}):mode==='category'?React.createElement(Certification,{license:{id:id(50),license_name:'Synthetic certification',license_number:'SYN-100',expiry_date:'2027-12-31',state:'California',status:'active',category_id:id(51),category:{id:id(51),name:'Synthetic retired category'},created_at:'2026-01-01',license_documents:[],certification_applications:[]},agencyId:id(21),backPath:'/synthetic',categoryOptions:[{id:id(52),name:'Synthetic active category'}],canEdit:true,onClose:done}):React.createElement(StateSelect,{'aria-label':'Client address State',currentValue:normalizeUSState('FL'),defaultValue:normalizeUSState('FL')}));
     const stageBase={color:'bg-gray-100 text-gray-600',is_entry:false,is_won:false,is_lost:false};
     const stages=[{...stageBase,id:'entry',key:'new',label:'New',sort_order:0,is_entry:true},{...stageBase,id:'contacted',key:'contacted',label:'Contacted',sort_order:10},{...stageBase,id:'quoted',key:'quoted',label:'Quoted',sort_order:20},{...stageBase,id:'won',key:'closed_signed',label:'Closed - Won',sort_order:90,is_won:true},{...stageBase,id:'lost',key:'closed_not_signed',label:'Closed - Lost',sort_order:91,is_lost:true}];
     function StatusHarness(){const [open,setOpen]=React.useState(false);return React.createElement('div',null,React.createElement('button',{onClick:()=>setOpen(true)},'Change status'),open?React.createElement(StatusModal,{patientId:id(10),currentStatus:'in_progress',onClose:()=>setOpen(false),onSaved:status=>{window.intakeReview.savedStatus=status;setOpen(false)}}):null)}
     window.mountLeadTable=(baseline,seeded=false)=>root.render(React.createElement(baseline?BaselineLeadTable:LeadTable,{key:String(baseline),leads:[{...lead,lead_type:'patient',status:'active',created_at:'2026-01-01T00:00:00Z',lead_owner_id:null,proposal_sent_date:null}],context:{...AGENCY_LEAD_CONTEXT,agencyId:id(21)},branchesEnabled:true,initialBranchOptions:seeded?{success:true,data:[{id:id(1),name:'Main',status:'active',is_default:true},{id:id(2),name:'West',status:'active',is_default:false}]}:undefined,initialSearch:'Synthetic',initialServiceType:'other',initialSource:'Phone'}));
     window.mountStatus=()=>root.render(React.createElement(StatusHarness));
-    window.mountLeadDetail=()=>root.render(React.createElement(LeadDetail,{lead:{...lead,lead_type:'patient',agency_id:id(21),status:'active',created_at:'2026-01-01T00:00:00Z',stage:'closed_signed'},context:{...AGENCY_LEAD_CONTEXT,agencyId:id(21)},notes:[],tasks:[],documents:[],currentUserId:id(20)}));
+    window.mountLeadDetail=(preloaded=false)=>root.render(React.createElement(LeadDetail,{lead:{...lead,lead_type:'patient',agency_id:id(21),status:'active',created_at:'2026-01-01T00:00:00Z',stage:'closed_signed'},stages:preloaded?stages.map(s=>({...s,label:agencyLeadStageLabel(s)})):undefined,patientDetails:preloaded?null:undefined,platformStaff:preloaded?[{id:id(20),full_name:'Synthetic Staff'}]:undefined,context:{...AGENCY_LEAD_CONTEXT,agencyId:id(21)},notes:[],tasks:[],documents:[],currentUserId:id(20)}));
     window.mountIntake=mode=>root.render(mode.startsWith('stages')?React.createElement(mode==='stages-baseline'?BaselineStages:StageSettings,{key:mode,agencyId:id(21),initialStages:stages}):mode.startsWith('lead')?React.createElement(Lead,{key:mode,isOpen:true,onClose:done,onSuccess:done,context:{...AGENCY_LEAD_CONTEXT,agencyId:id(21)},branchesEnabled:true,canEditBranch:true,editLead:mode==='lead-edit'?lead:null}):React.createElement(mode==='client-baseline'?Baseline:Client,{key:mode,isOpen:true,onClose:done,onSuccess:done}));
   `)
   const alias: Record<string, string> = { 'next/navigation$': adapters, 'next-auth/react$': adapters, '@/lib/form-validation-toast$': adapters }
-  for (const actionModule of ['client-status', 'patients', 'users', 'leads', 'agencies', 'agency-lead-stages', 'agency-people', 'agency-branches', 'query-bridge']) alias[`@/app/actions/${actionModule}$`] = adapters
+  for (const actionModule of ['client-status', 'patients', 'users', 'leads', 'agencies', 'agency-lead-stages', 'agency-people', 'agency-branches', 'query-bridge', 'licenses', 'license-documents']) alias[`@/app/actions/${actionModule}$`] = adapters
   alias['@'] = path.resolve('src')
   await new Promise<void>((resolve, reject) => {
     const compiler = webpack({ mode: 'development', target: 'web', devtool: false, entry,
@@ -268,14 +280,16 @@ test('cancel leaves status untouched; failed save keeps the dialog and entered r
 
 test('lead toolbar contains the branch filter and keeps search/filters while hiding Price',async({page})=>{
   await page.evaluate(()=>(window as any).mountLeadTable(true))
-  await expect(page.getByRole('columnheader',{name:'Price',exact:true})).toBeVisible()
+  // HEAD may already include the earlier Price removal; capture its current layout.
+  await expect(page.getByRole('columnheader',{name:'Name',exact:true})).toBeVisible()
   await page.screenshot({path:test.info().outputPath('synthetic-lead-table-before.png')})
+  const previousBranchReads = await page.evaluate(()=>(window as any).intakeReview.options)
   await page.evaluate(()=>(window as any).mountLeadTable(false))
   await expect(page.getByRole('columnheader',{name:'Price',exact:true})).toHaveCount(0)
   const branch=page.getByRole('combobox',{name:'Filter leads by branch'})
   await expect(branch).toBeVisible()
   await expect(branch.getByRole('option',{name:'West',exact:true})).toHaveCount(1)
-  await expect.poll(()=>page.evaluate(()=>(window as any).intakeReview.options)).toBe(1)
+  await expect.poll(()=>page.evaluate(()=>(window as any).intakeReview.options)).toBe(previousBranchReads + 1)
   await branch.focus()
   await page.keyboard.press('ArrowDown');await page.keyboard.press('ArrowDown');await page.keyboard.press('Enter')
   await expect(branch).toHaveValue('96000000-0000-4000-8000-000000000002')
@@ -319,4 +333,66 @@ test('the consolidated lead editor remains scrollable and saveable on a narrow s
   await page.getByRole('button',{name:'Save Changes',exact:true}).click()
   await expect.poll(()=>page.evaluate(()=>(window as any).intakeReview.writes.length)).toBe(1)
   expect(await page.evaluate(()=>(window as any).intakeReview.writes[0].data.patientDetails.pocName)).toBe('Mobile Synthetic Representative')
+})
+
+
+test('detail Edit reuses loaded stages, owners and an empty contact result on every opening',async({page},testInfo)=>{
+  await page.evaluate(()=>(window as any).mountLeadDetail(true))
+  await page.getByRole('button',{name:'Edit',exact:true}).click()
+  await expect(page.getByLabel('Stage',{exact:true})).toHaveValue('closed_signed')
+  await expect(page.getByRole('button',{name:'Save Changes',exact:true})).toBeEnabled()
+  await expect(page.getByText('Loading stages...',{exact:true})).toHaveCount(0)
+  await expect(page.getByText('Loading lead contact details...',{exact:true})).toHaveCount(0)
+  expect(await page.evaluate(()=>(window as any).intakeReview.editorReads)).toEqual({contact:0,stages:0,owners:0})
+  await page.getByRole('button',{name:'Cancel',exact:true}).click()
+  await page.getByRole('button',{name:'Edit',exact:true}).click()
+  await expect(page.getByLabel('Stage',{exact:true})).toHaveValue('closed_signed')
+  expect(await page.evaluate(()=>(window as any).intakeReview.editorReads)).toEqual({contact:0,stages:0,owners:0})
+  await page.screenshot({path:testInfo.outputPath('synthetic-preloaded-lead-editor.png'),fullPage:true})
+  await page.getByRole('button',{name:'Save Changes',exact:true}).click()
+  await expect.poll(()=>page.evaluate(()=>(window as any).intakeReview.writes.length)).toBe(1)
+  expect(await page.evaluate(()=>(window as any).intakeReview.writes[0].data.stage)).toBe('closed_signed')
+})
+
+
+test('rule editor blocks a premature save, retains loaded rules, and supports keyboard editing',async({page},testInfo)=>{
+  await page.evaluate(()=>(window as any).mountSafeEditor('rules',true))
+  await expect(page.getByRole('button',{name:'Save Changes',exact:true})).toBeEnabled()
+  await page.screenshot({path:testInfo.outputPath('synthetic-rule-editor-before.png'),fullPage:true})
+  await page.evaluate(()=>(window as any).mountSafeEditor('rules'))
+  const save=page.getByRole('button',{name:'Save Changes',exact:true})
+  await expect(save).toBeDisabled()
+  await expect(page.getByRole('status')).toContainText('Loading saved validation rules')
+  await page.evaluate(()=>(window as any).finishRules())
+  await expect(save).toBeEnabled()
+  await expect(page.getByRole('checkbox',{name:'Synthetic validation'})).toBeChecked()
+  await page.getByLabel(/^Name/).focus()
+  await page.keyboard.press('ControlOrMeta+A');await page.keyboard.type('Updated synthetic document')
+  await page.screenshot({path:testInfo.outputPath('synthetic-rule-editor-after.png'),fullPage:true})
+  await save.click()
+  await expect.poll(()=>page.evaluate(()=>(window as any).intakeReview.writes.length)).toBe(1)
+  expect(await page.evaluate(()=>(window as any).intakeReview.writes[0])).toMatchObject({kind:'rules',ids:['96000000-0000-4000-8000-000000000041']})
+})
+
+test('missing owner and inactive category remain visibly selected and save unchanged',async({page},testInfo)=>{
+  await page.evaluate(()=>(window as any).mountSafeEditor('owner'))
+  const owner=page.getByLabel('Lead Owner',{exact:true})
+  await expect(owner).toHaveValue('96000000-0000-4000-8000-000000000042')
+  await expect(owner).toContainText('Synthetic previous owner (current)')
+  await page.getByRole('button',{name:'Save Changes',exact:true}).click()
+  await expect.poll(()=>page.evaluate(()=>(window as any).intakeReview.writes.length)).toBe(1)
+  expect(await page.evaluate(()=>(window as any).intakeReview.writes[0].data.leadOwnerId)).toBe('96000000-0000-4000-8000-000000000042')
+  await page.evaluate(()=>(window as any).mountSafeEditor('category'))
+  await page.getByRole('button',{name:'Edit',exact:true}).click()
+  await expect(page.getByLabel('Category',{exact:true})).toHaveValue('96000000-0000-4000-8000-000000000051')
+  await page.screenshot({path:testInfo.outputPath('synthetic-retained-category.png'),fullPage:true})
+  await page.getByRole('button',{name:'Save',exact:true}).click()
+  await expect.poll(()=>page.evaluate(()=>(window as any).intakeReview.writes.length)).toBe(2)
+  expect(await page.evaluate(()=>(window as any).intakeReview.writes[1].data.category_id)).toBe('96000000-0000-4000-8000-000000000051')
+})
+
+test('legacy address abbreviation displays a real state selection',async({page})=>{
+  await page.evaluate(()=>(window as any).mountSafeEditor('state'))
+  await expect(page.getByLabel('Client address State')).toHaveValue('Florida')
+  await expect(page.getByLabel('Client address State').locator('option:checked')).toHaveText('Florida')
 })

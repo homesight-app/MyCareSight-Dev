@@ -41,7 +41,8 @@ export default async function AgencyLeadDetailPage({
 
   const context: LeadContext = { ...AGENCY_LEAD_CONTEXT, agencyId }
   const agencyStages = (agencyStagesResult.data ?? []) as import('@/lib/constants/lead-configs').AgencyLeadStage[]
-  const patientDetails = patientDetailsResult.data ?? null
+  // A successful empty result is reusable; a failed read must be retried by the editor.
+  const patientDetails = patientDetailsResult.error ? undefined : patientDetailsResult.data ?? null
   const { data: collaborators } = await getLeadCollaboratorOptionsAction()
 
   return (

@@ -996,6 +996,7 @@ export default function LeadsContent({
 
       <AddLeadModal
         isOpen={modalOpen}
+        initialStages={stages}
         onClose={() => setModalOpen(false)}
         onSuccess={() => {
           setModalOpen(false);

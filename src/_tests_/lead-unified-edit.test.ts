@@ -146,3 +146,17 @@ test('Signed stays in Active, archive preserves its outcome, restore returns it,
   expect((await getLeadsPaginated({ leadType: 'patient', agencyId: AGENCY, stageFilter: 'active' })).data).toHaveLength(0)
   expect((await getLeadStageCounts({ leadType: 'patient', agencyId: AGENCY })).active).toBe(0)
 })
+
+
+test('unchanged unavailable owners can be retained, new invalid assignments cannot, and an owner can be cleared', async () => {
+  const inactive = id(30), otherAgency = id(31)
+  await db.exec(`INSERT INTO user_profiles VALUES('${inactive}','company_owner','${AGENCY}',false,'Synthetic inactive'),('${otherAgency}','company_owner','${id(8)}',true,'Synthetic foreign');
+    INSERT INTO user_agency_roles VALUES('${otherAgency}','${id(8)}','company_owner','active');
+    UPDATE leads SET lead_owner_id='${inactive}' WHERE id='${LEAD}';`)
+  expect(await updateLead(LEAD, { leadOwnerId: inactive, contactFirstName: 'Retained synthetic' })).toEqual({ error: null })
+  expect((await updateLead(LEAD, { leadOwnerId: otherAgency })).error).toBeTruthy()
+  expect((await db.query('SELECT lead_owner_id FROM leads WHERE id=$1', [LEAD])).rows[0]).toEqual({ lead_owner_id: inactive })
+  expect(await updateLead(LEAD, { leadOwnerId: null })).toEqual({ error: null })
+  expect((await updateLead(LEAD, { leadOwnerId: inactive })).error).toBeTruthy()
+  expect((await db.query('SELECT lead_owner_id FROM leads WHERE id=$1', [LEAD])).rows[0]).toEqual({ lead_owner_id: null })
+})

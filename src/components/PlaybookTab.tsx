@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
 import { GripVertical, Plus, Copy, Edit2, Trash2, Download, FileText, Loader2 } from 'lucide-react'
 import PlaybookItemModal from '@/components/PlaybookItemModal'
 import Button from '@/components/ui/PrimaryButton'
@@ -59,17 +59,38 @@ export default function PlaybookTab({ playbookId, licenseRequirementId, initialI
   const [editItem, setEditItem] = useState<PlaybookItem | null>(null)
   const [editItemRuleIds, setEditItemRuleIds] = useState<string[]>([])
   const [ruleLibrary, setRuleLibrary] = useState<ValidationRule[]>([])
+  const [rulesLoading, setRulesLoading] = useState(false)
+  const [rulesError, setRulesError] = useState<string | null>(null)
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string[]> | undefined>()
+  const [libraryLoading, setLibraryLoading] = useState(true)
+  const [libraryError, setLibraryError] = useState<string | null>(null)
+  const rulesRequest = useRef(0)
+  const libraryRequest = useRef(0)
+  const invalidatePendingReads = useCallback(() => {
+    ++rulesRequest.current
+    ++libraryRequest.current
+  }, [])
 
   // Drag state
   const [draggedId, setDraggedId] = useState<string | null>(null)
   const [dragOverId, setDragOverId] = useState<string | null>(null)
 
   // Load rule library once on mount
+  async function loadLibrary() {
+    const request = ++libraryRequest.current
+    setLibraryLoading(true); setLibraryError(null)
+    try {
+      const result = await getValidationRuleLibrary()
+      if (request !== libraryRequest.current) return
+      if (result.error) { setLibraryError('Unable to load validation rule choices. Retry before saving.'); return }
+      setRuleLibrary(result.rules)
+    } catch { if (request === libraryRequest.current) setLibraryError('Unable to load validation rule choices. Retry before saving.') }
+    finally { if (request === libraryRequest.current) setLibraryLoading(false) }
+  }
   useEffect(() => {
-    getValidationRuleLibrary().then(r => {
-      if (!r.error) setRuleLibrary(r.rules)
-    })
-  }, [])
+    void loadLibrary()
+    return invalidatePendingReads
+  }, [invalidatePendingReads])
 
   // Unique phases for filter dropdown
   const phases = Array.from(new Set(items.map(i => i.phase).filter(Boolean))) as string[]
@@ -112,14 +133,30 @@ export default function PlaybookTab({ playbookId, licenseRequirementId, initialI
     setShowCopyModal(false)
   }
 
-  const openEdit = async (item: PlaybookItem) => {
+  const loadRules = async (item: PlaybookItem) => {
+    const request = ++rulesRequest.current
+    setRulesError(null); setRulesLoading(item.item_type === 'document')
+    if (item.item_type !== 'document') { setEditItemRuleIds([]); return }
+    try {
+      const result = await getPlaybookItemRules(item.id)
+      if (request !== rulesRequest.current) return
+      if (result.error) { setRulesError('Unable to load saved validation rules. Retry before saving.'); return }
+      setEditItemRuleIds(result.ruleIds)
+    } catch { if (request === rulesRequest.current) setRulesError('Unable to load saved validation rules. Retry before saving.') }
+    finally { if (request === rulesRequest.current) setRulesLoading(false) }
+  }
+  const closeEditor = () => {
+    if (isSaving) return
+    ++rulesRequest.current
+    setShowModal(false)
+  }
+  const openEdit = (item: PlaybookItem) => {
     setEditItem(item)
     setEditItemRuleIds([])
+    setError(null)
+    setFieldErrors(undefined)
     setShowModal(true)
-    if (item.item_type === 'document') {
-      const r = await getPlaybookItemRules(item.id)
-      if (!r.error) setEditItemRuleIds(r.ruleIds)
-    }
+    void loadRules(item)
   }
 
   const handleSave = async (
@@ -136,49 +173,53 @@ export default function PlaybookTab({ playbookId, licenseRequirementId, initialI
     },
     selectedRuleIds: string[]
   ) => {
+    if (isSaving || rulesLoading || rulesError || (formData.item_type === 'document' && (libraryLoading || libraryError))) return
     setIsSaving(true)
     setError(null)
+    setFieldErrors(undefined)
+    try {
+      const payload = {
+        item_type: formData.item_type,
+        name: formData.name.trim(),
+        description: formData.description.trim() || null,
+        instructions: formData.instructions.trim() || null,
+        estimated_days: formData.estimated_days,
+        document_type: formData.document_type.trim() || null,
+        phase: formData.phase.trim() || null,
+        assignment: formData.assignment,
+        requirement_type: formData.requirement_type,
+      }
 
-    const payload = {
-      item_type: formData.item_type,
-      name: formData.name.trim(),
-      description: formData.description.trim() || null,
-      instructions: formData.instructions.trim() || null,
-      estimated_days: formData.estimated_days,
-      document_type: formData.document_type.trim() || null,
-      phase: formData.phase.trim() || null,
-      assignment: formData.assignment,
-      requirement_type: formData.requirement_type,
-    }
-
-    if (editItem) {
-      const result = await updatePlaybookItem(editItem.id, payload)
-      if (result.error) {
-        setError(result.error)
-        setIsSaving(false)
-        return
+      if (editItem) {
+        const result = await updatePlaybookItem(editItem.id, payload)
+        if (result.error) {
+          setError(result.error)
+          setFieldErrors(result.fieldErrors)
+          return
+        }
+        if (formData.item_type === 'document') {
+          const ruleResult = await setPlaybookItemRules(editItem.id, selectedRuleIds)
+          if (ruleResult.error) { setError('Item changes were saved, but validation rules could not be confirmed. Retry before closing.'); return }
+        }
+        setItems(prev => prev.map(i => i.id === editItem.id ? { ...i, ...payload, updated_at: new Date().toISOString() } : i))
+        setShowModal(false)
+      } else {
+        const result = await addPlaybookItem(playbookId, payload)
+        if (result.error) {
+          setError(result.error)
+          return
+        }
+        if (result.item && formData.item_type === 'document') {
+          const ruleResult = await setPlaybookItemRules(result.item.id, selectedRuleIds)
+          if (ruleResult.error) { setError('Item was created, but validation rules could not be confirmed. Refresh before retrying.'); return }
+        }
+        if (result.item) {
+          setItems(prev => [...prev, result.item as PlaybookItem])
+        }
+        setShowModal(false)
       }
-      if (formData.item_type === 'document') {
-        await setPlaybookItemRules(editItem.id, selectedRuleIds)
-      }
-      setItems(prev => prev.map(i => i.id === editItem.id ? { ...i, ...payload, updated_at: new Date().toISOString() } : i))
-      setShowModal(false)
-    } else {
-      const result = await addPlaybookItem(playbookId, payload)
-      if (result.error) {
-        setError(result.error)
-        setIsSaving(false)
-        return
-      }
-      if (result.item && formData.item_type === 'document') {
-        await setPlaybookItemRules(result.item.id, selectedRuleIds)
-      }
-      if (result.item) {
-        setItems(prev => [...prev, result.item as PlaybookItem])
-      }
-      setShowModal(false)
-    }
-    setIsSaving(false)
+    } catch { setError('Unable to confirm the save. Refresh the playbook before retrying.') }
+    finally { setIsSaving(false) }
   }
 
   // ── Delete ──────────────────────────────────────────────────────────────────
@@ -440,15 +481,23 @@ export default function PlaybookTab({ playbookId, licenseRequirementId, initialI
         onItemsCopied={handleItemsCopied}
       />
 
-      <PlaybookItemModal
+      {showModal && <PlaybookItemModal
         isOpen={showModal}
-        onClose={() => setShowModal(false)}
+        onClose={closeEditor}
         onSave={handleSave}
         editItem={editItem}
         initialSelectedRuleIds={editItemRuleIds}
         ruleLibrary={ruleLibrary}
         isSaving={isSaving}
-      />
+        rulesLoading={rulesLoading}
+        rulesError={rulesError}
+        libraryLoading={libraryLoading}
+        libraryError={libraryError}
+        saveError={error}
+        fieldErrors={fieldErrors}
+        onRetryRules={() => { if (editItem) void loadRules(editItem) }}
+        onRetryLibrary={() => void loadLibrary()}
+      />}
     </div>
   )
 }

@@ -342,7 +342,12 @@ export async function updateCertificationDetails(
 
   try {
     await withUserContext(session.user.id, role, agencyId, async () => {
-      if (parsed.data.category_id && !await isActiveCertificationCategory(parsed.data.category_id)) {
+      const [current] = await sql<{ category_id: string | null }[]>`
+        SELECT category_id FROM public.licenses
+        WHERE id = ${certificationId}::uuid AND agency_id = ${agencyId}::uuid FOR UPDATE
+      `
+      if (!current) throw new Error('CERTIFICATION_NOT_FOUND')
+      if (parsed.data.category_id && parsed.data.category_id !== current.category_id && !await isActiveCertificationCategory(parsed.data.category_id)) {
         throw new Error('INVALID_CATEGORY')
       }
 

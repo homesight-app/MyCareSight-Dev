@@ -141,6 +141,7 @@ function CertInfoSection({
     handleSubmit,
     reset,
     setError,
+    watch,
     formState: { errors, isSubmitting },
   } = useForm<CertificationDetailsInput>({
     resolver: zodResolver(certificationDetailsSchema),
@@ -211,9 +212,13 @@ function CertInfoSection({
           <select
             id={`certification-${fieldName}`}
             {...register(fieldName)}
+            value={watch('category_id') ?? ''}
             className="block w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none bg-white"
           >
             <option value="">Select category</option>
+            {(license.category_id ?? license.category?.id) && !categoryOptions.some(option => option.id === (license.category_id ?? license.category?.id)) && (
+              <option value={license.category_id ?? license.category?.id ?? ''} disabled>{license.category?.name || 'Current category'} (current)</option>
+            )}
             {categoryOptions.map(option => <option key={option.id} value={option.id}>{option.name}</option>)}
           </select>
         ) : (
@@ -227,6 +232,7 @@ function CertInfoSection({
       ) : (
         <p className="text-sm text-gray-900 capitalize">{value || '—'}</p>
       )}
+      {isEditing && type === 'category' && watch('category_id') && !categoryOptions.some(option => option.id === watch('category_id')) && <p className="mt-1 text-xs text-gray-500">This category can be retained but is unavailable for new assignments.</p>}
       {isEditing && errors[fieldName]?.message && <p className="mt-1 text-xs text-red-600">{errors[fieldName]?.message}</p>}
     </div>
   )

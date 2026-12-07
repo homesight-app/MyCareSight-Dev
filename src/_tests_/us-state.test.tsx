@@ -43,3 +43,11 @@ test('agency addresses require a valid physical state and validate mailing state
   if (!invalid.success) expect(invalid.error.issues.some(issue => issue.path[0] === 'mailingState')).toBe(true)
   expect(companyDetailsSchema.parse({ ...separate, mailingState: 'ny' }).mailingState).toBe('New York')
 })
+
+
+test('a legacy client address abbreviation is displayed as a selected full state name', () => {
+  const state = normalizeUSState('FL')
+  render(<StateSelect aria-label="Client address State" currentValue={state} value={state} onChange={() => {}} />)
+  expect(screen.getByRole('combobox', { name: 'Client address State' })).toHaveValue('Florida')
+  expect((screen.getByRole('option', { name: 'Florida' }) as HTMLOptionElement).selected).toBe(true)
+})

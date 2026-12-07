@@ -12,6 +12,8 @@ import { removeFiles } from '@/lib/storage/client'
 import { STORAGE_BUCKET } from '@/lib/storage'
 import { withAuthorizedApplication } from '@/lib/repositories/application-access'
 import { readAuthorizedStoredFile } from '@/lib/storage/server'
+import { playbookItemSchema } from '@/lib/schemas/playbook'
+import { zodErrorToFieldErrors } from '@/lib/validation'
 
 export type OtherPlaybook = {
   id: string
@@ -274,7 +276,9 @@ export async function updatePlaybookItem(
   const { error: authErr, session } = await requireStaff()
   if (authErr || !session) return { error: authErr ?? 'Forbidden' }
 
-  const { error } = await q.updatePlaybookItem(itemId, payload)
+  const parsed = playbookItemSchema.partial().safeParse(payload)
+  if (!parsed.success) return { error: 'Check the highlighted fields.', fieldErrors: zodErrorToFieldErrors(parsed.error) }
+  const { error } = await q.updatePlaybookItem(itemId, parsed.data)
   if (error) return { error: error.message }
 
   const { error: auditErr } = await q.insertAuditLog({

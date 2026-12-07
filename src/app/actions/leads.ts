@@ -318,12 +318,6 @@ export async function updateLead(
   const parsed = leadUpdateSchema.safeParse(payload)
   if (!parsed.success) return { error: 'Check the highlighted fields.', fieldErrors: zodErrorToFieldErrors(parsed.error) }
   payload = parsed.data
-  const ownerChanged = 'leadOwnerId' in payload && payload.leadOwnerId !== access.lead.lead_owner_id
-  if ('leadOwnerId' in payload) {
-    if (payload.leadOwnerId && !(await isEligibleLeadCollaborator(payload.leadOwnerId, access.lead.lead_type, access.lead.agency_id))) {
-      return { error: 'Select an active eligible lead owner' }
-    }
-  }
   const raw: Record<string, unknown> = {
     contact_first_name: payload.contactFirstName,
     contact_last_name: payload.contactLastName,
@@ -356,10 +350,14 @@ export async function updateLead(
       // Recheck access in the write transaction and serialize against conversion.
       const authorized = await getManageableLead(leadId, access.session.user.id)
       if (!authorized) throw new Error('LEAD_NOT_FOUND')
-      const [locked] = await tx<{ converted_at: string | null }[]>`
-        SELECT converted_at FROM public.leads WHERE id = ${leadId}::uuid FOR UPDATE
+      const [locked] = await tx<{ converted_at: string | null; lead_owner_id: string | null }[]>`
+        SELECT converted_at, lead_owner_id FROM public.leads WHERE id = ${leadId}::uuid FOR UPDATE
       `
       if (!locked || locked.converted_at) throw new Error('LEAD_CONVERTED')
+      const ownerChanged = 'leadOwnerId' in payload && payload.leadOwnerId !== locked.lead_owner_id
+      if (ownerChanged && payload.leadOwnerId && !await isEligibleLeadCollaborator(payload.leadOwnerId, authorized.lead_type, authorized.agency_id)) {
+        throw new Error('INVALID_OWNER')
+      }
       if (payload.patientDetails && authorized.lead_type !== 'patient') throw new Error('INVALID_DETAILS')
       if (payload.stage !== undefined) {
         await validateLeadStage(authorized.lead_type, authorized.agency_id, payload.stage)
@@ -385,7 +383,7 @@ export async function updateLead(
           ) VALUES (
             ${access.lead.agency_id}::uuid, 'leads', ${leadId}::uuid, 'ASSIGN_OWNER',
             ${access.session.user.id}::uuid,
-            ${tx.json({ previous_owner_user_id: access.lead.lead_owner_id, owner_user_id: payload.leadOwnerId })}::jsonb
+            ${tx.json({ previous_owner_user_id: locked.lead_owner_id, owner_user_id: payload.leadOwnerId })}::jsonb
           )
         `
       }
@@ -396,6 +394,7 @@ export async function updateLead(
       await withUserContext(access.session.user.id, access.session.profile?.role ?? '', access.lead.agency_id, () => write(sql))
     }
   } catch (err: any) {
+    if (err instanceof Error && err.message === 'INVALID_OWNER') return { error: 'Select an active eligible lead owner', fieldErrors: { leadOwnerId: ['Select an active eligible lead owner'] } }
     if (err instanceof Error && err.message === 'INVALID_STAGE') return { error: 'Choose a valid stage.', fieldErrors: { stage: ['Choose a stage belonging to this agency.'] } }
     return { error: err instanceof BranchError ? err.message : 'Failed to update lead. Refresh before retrying.' }
   }

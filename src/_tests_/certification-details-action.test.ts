@@ -39,6 +39,7 @@ const mockSql = sql as unknown as jest.Mock
 
 beforeEach(() => {
   jest.clearAllMocks()
+  mockSql.mockReset()
   jest.mocked(getSession).mockResolvedValue({
     user: { id: USER_ID },
     profile: { role: 'admin' },
@@ -76,6 +77,7 @@ test('rejects an inactive or foreign category before creating a certification', 
 
 test('updates only the agency-scoped license category_id and writes an audit event', async () => {
   mockSql
+    .mockResolvedValueOnce([{ category_id: null }])
     .mockResolvedValueOnce([{ id: CATEGORY_ID }])
     .mockResolvedValueOnce([{ id: LICENSE_ID }])
     .mockResolvedValueOnce([])
@@ -83,9 +85,9 @@ test('updates only the agency-scoped license category_id and writes an audit eve
   await expect(updateCertificationDetails(LICENSE_ID, AGENCY_ID, input)).resolves.toEqual({ success: true })
 
   expect(withUserContext).toHaveBeenCalledWith(USER_ID, 'company_owner', AGENCY_ID, expect.any(Function))
-  expect(mockSql).toHaveBeenCalledTimes(3)
+  expect(mockSql).toHaveBeenCalledTimes(4)
 
-  const updateCall = mockSql.mock.calls[1]
+  const updateCall = mockSql.mock.calls[2]
   const updateText = (updateCall[0] as TemplateStringsArray).join(' ')
   expect(updateText).toContain('category_id =')
   expect(updateText).toContain('AND agency_id =')
@@ -93,19 +95,19 @@ test('updates only the agency-scoped license category_id and writes an audit eve
   expect(updateCall).toContain(LICENSE_ID)
   expect(updateCall).toContain(AGENCY_ID)
 
-  const auditText = (mockSql.mock.calls[2][0] as TemplateStringsArray).join(' ')
+  const auditText = (mockSql.mock.calls[3][0] as TemplateStringsArray).join(' ')
   expect(auditText).toContain('INSERT INTO public.audit_log')
 })
 
 test('rejects a category outside the active top-level configuration list', async () => {
-  mockSql.mockResolvedValueOnce([])
+  mockSql.mockResolvedValueOnce([{ category_id: null }]).mockResolvedValueOnce([])
 
   await expect(updateCertificationDetails(LICENSE_ID, AGENCY_ID, input)).resolves.toEqual({
     success: false,
     error: 'Check the highlighted fields.',
     fieldErrors: { category_id: ['Select a valid category'] },
   })
-  expect(mockSql).toHaveBeenCalledTimes(1)
+  expect(mockSql).toHaveBeenCalledTimes(2)
 })
 
 test('fails closed before database access when the actor lacks agency access', async () => {
@@ -116,4 +118,18 @@ test('fails closed before database access when the actor lacks agency access', a
     error: 'Forbidden',
   })
   expect(mockSql).not.toHaveBeenCalled()
+})
+
+
+test('preserves the same saved category without allowing a new inactive assignment', async () => {
+  mockSql.mockResolvedValueOnce([{ category_id: CATEGORY_ID }]).mockResolvedValueOnce([{ id: LICENSE_ID }]).mockResolvedValueOnce([])
+  expect(await updateCertificationDetails(LICENSE_ID, AGENCY_ID, input)).toEqual({ success: true })
+  expect(mockSql).toHaveBeenCalledTimes(3)
+  expect(mockSql.mock.calls.map(call => call[0].join(' ')).join(' ')).not.toContain('configuration_values')
+})
+
+test('does not mutate or audit a missing agency-scoped certification', async () => {
+  mockSql.mockResolvedValueOnce([])
+  expect(await updateCertificationDetails(LICENSE_ID, AGENCY_ID, input)).toEqual({ success: false, error: 'Certification not found.' })
+  expect(mockSql).toHaveBeenCalledTimes(1)
 })

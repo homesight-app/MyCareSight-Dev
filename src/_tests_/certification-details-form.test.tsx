@@ -153,3 +153,14 @@ test('downloads certification bytes through the app with the original filename a
     clickMock.mockRestore()
   }
 })
+
+
+test('a stored category absent from active choices stays visible and is retained when editing another field', async () => {
+  render(<CertificationDetailModal license={license} agencyId={AGENCY_ID} backPath="/synthetic"
+    categoryOptions={[{ id: MEDICARE_ID, name: 'Medicare' }]} canEdit onClose={jest.fn()} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+  expect(screen.getByLabelText('Category')).toHaveValue(STATE_LICENSE_ID)
+  expect(screen.getByRole('option', { name: /State License.*current/ })).toHaveAttribute('disabled')
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(updateCertificationDetails).toHaveBeenCalledWith(LICENSE_ID, AGENCY_ID, expect.objectContaining({ category_id: STATE_LICENSE_ID })))
+})

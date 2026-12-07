@@ -288,3 +288,29 @@ Changed files are the three lead UI components, retired contact-details modal, l
 Rollback: revert this code/documentation batch together (or retain the AGENTS.md review requirement separately), then redeploy through the usual operator workflow. No schema or data rollback is required; preserve append-only audit evidence. A code rollback restores the previous Active rule and editors, so it also restores the behavior this batch fixes.
 
 Local verification: 150 focused tests across 10 suites passed, five Chromium workflows passed (final two editor checks rerun after layout refinement), TypeScript and full lint passed with 13 existing unrelated warnings, and the isolated synthetic-environment production build generated 78 pages successfully. Full application regression, hosted UAT/load testing and a broad accessibility audit were not run. No live target connection, push, merge or deployment occurred.
+
+
+### Lead editor metadata reuse after UAT feedback — December 6, 2026
+
+The existing detail page supplies successful contact results (including null for no details), stage choices and eligible owner choices to AddLeadModal. Failed contact reads remain undefined so opening the editor retries through the existing authorized action and blocks Save if loading fails. Add Lead on the list page also reuses stage choices. No endpoint, query, schema, permission, audit requirement, cross-request cache or poll was added. Each save still independently revalidates access, stage and branch. The form's Stage value starts from the stored key and includes a current-value option during fallback loading, preventing a temporary New selection.
+
+UAT acceptance: open an existing non-New lead from its detail page, confirm its stored stage immediately, and verify no contact/stage/owner reload actions when those results are supplied. Reopen without a route refresh and confirm the same behavior. A genuinely missing or failed result must still load or fail locally rather than being treated as empty. Edit stage/branch/contact fields and save once; then reopen to verify persistence. Check Add Lead still defaults ownership to its creator and uses the default branch. Review timing after application startup has settled; this change does not establish the cause of the supplied PDF native-package warnings or the platform startup/recycling interval.
+
+The payload remains one lead and existing small reference lists. Existing parent page bounds (50 leads, 100 branches) are unchanged. Fallback requests remain lazy and independently authorized; supplied data is page-owned, never persisted in browser storage. Main risk is a reference choice becoming stale while a page remains open; the existing server rejects invalid assignments/stages at save. Refresh obtains current page data. Roll back this code batch together if needed; no SQL/ledger rollback is required.
+
+Local validation passed 46 focused tests, four Chromium workflows, TypeScript, full lint with 13 existing unrelated warnings and whitespace checks. The synthetic editor screenshot was inspected. Full regression, broad accessibility, a new before/after visual baseline and hosted/10x-load checks were not run. Production-build completion is recorded in the compliance log. No cloud operation or deployment was performed.
+
+
+### Four-editor saved-selection integrity batch - 2026-12-06
+
+Technical Architect review: reuse the current editors, authorized actions, actor transactions and shared state utility. Avoid additional record-page dependencies or global polling. Owner eligibility is rechecked only for a real assignment change against the locked record; retained category checks remain agency-scoped. No migration is required.
+
+Business Analyst review: editing unrelated fields must preserve the existing owner/category/rules. An unavailable historical selection is distinct from no assignment. Users can keep it, clear it where already supported, or select a valid current choice; a failed read must never stand for an empty rule set. Explicit partial-save messaging preserves the existing two-action playbook flow without claiming atomicity.
+
+UX Designer review: preserve the existing field order, shared dialogs and button placement. Show current values immediately, keep loading/retry feedback inside the affected editor and disable incomplete saves. Current-option labels remain short with explanatory help below them. No additional edit surface or duplicate primary action was added. The legacy shared-modal accessibility backlog and full address-form validation migration remain separate.
+
+Affected portals/workflows: admin/expert playbook item edits; shared admin/agency certification edits; shared lead editor and agency client address edits. Files and detailed safeguard/coverage notes are in the compliance-log entry above. Prior lead preload/stage work remains included in the working tree.
+
+Validation: 136 focused Jest tests passed; 18 distinct Chromium workflows checked across the initial run and corrected targeted reruns; typecheck passed. Final full lint passed with 11 existing warnings and no errors; the isolated production build passed, including all 78 static-page generation steps. The build used synthetic local-only settings without environment files; no hosted database was contacted. Real cloud/database access, hosted UAT acceptance and full client-address persistence in a browser were not exercised. Existing reference collections remain small lists; no new unbounded collection, pagination behavior or 10x load benchmark was introduced.
+
+Rollback: revert this source batch and its tests; no migration reversal is needed. No deployment or merge was performed.

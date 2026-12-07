@@ -1,8 +1,8 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import AddNewClientModal from '@/components/AddNewClientModal'
 import AddLeadModal from '@/components/AddLeadModal'
 import { createCareRecipientAction } from '@/app/actions/patients'
-import { convertPatientLeadToClientAction, createLead, updateLead, fetchLeadEditDetailsAction } from '@/app/actions/leads'
+import { convertPatientLeadToClientAction, createLead, updateLead, fetchLeadEditDetailsAction, getLeadCollaboratorOptionsAction } from '@/app/actions/leads'
 import { getAgencyLeadStagesAction } from '@/app/actions/agency-lead-stages'
 import { branchOptionsAction } from '@/app/actions/agency-branches'
 import { AGENCY_LEAD_CONTEXT, ADMIN_LEAD_CONTEXT } from '@/lib/constants/lead-configs'
@@ -165,10 +165,12 @@ test('platform lead keeps one Price field and feature-off agency lead does not l
 
 test('platform lead Price still supports zero and clearing to null',async()=>{
   const view=render(<AddLeadModal isOpen onClose={jest.fn()} onSuccess={jest.fn()} context={ADMIN_LEAD_CONTEXT} editLead={lead} />)
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Save Changes' })).toBeEnabled())
   fireEvent.change(screen.getByLabelText('Price ($)'),{target:{value:'0'}})
   fireEvent.click(screen.getByRole('button',{name:'Save Changes'}))
   await waitFor(()=>expect(updateLead).toHaveBeenLastCalledWith(main,expect.objectContaining({price:0})))
   view.rerender(<AddLeadModal isOpen onClose={jest.fn()} onSuccess={jest.fn()} context={ADMIN_LEAD_CONTEXT} editLead={{...lead,price:0}} />)
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Save Changes' })).toBeEnabled())
   fireEvent.change(screen.getByLabelText('Price ($)'),{target:{value:''}})
   fireEvent.click(screen.getByRole('button',{name:'Save Changes'}))
   await waitFor(()=>expect(updateLead).toHaveBeenLastCalledWith(main,expect.objectContaining({price:null})))
@@ -198,4 +200,63 @@ test('an unavailable contact read blocks save and preserves the open editor', as
   expect(screen.getByRole('button',{name:'Save Changes'})).toBeDisabled()
   fireEvent.click(screen.getByRole('button',{name:'Save Changes'}))
   expect(updateLead).not.toHaveBeenCalled();expect(success).not.toHaveBeenCalled()
+})
+
+const seededStages = [
+  { id: 'new', key: 'new', label: 'New', color: '', sort_order: 0, is_entry: true, is_won: false, is_lost: false },
+  { id: 'signed', key: 'closed_signed', label: 'Closed \u2013 Signed', color: '', sort_order: 90, is_entry: false, is_won: true, is_lost: false },
+]
+
+test('a preloaded editor shows the stored stage with no redundant stage, contact or owner action', () => {
+  render(<AddLeadModal isOpen onClose={jest.fn()} onSuccess={jest.fn()} context={{...AGENCY_LEAD_CONTEXT,agencyId:main}}
+    editLead={{...lead,stage:'closed_signed'}} editDetails={null} initialStages={seededStages} initialOwners={[]} />)
+  expect(screen.getByLabelText('Stage')).toHaveValue('closed_signed')
+  expect(screen.getByRole('option',{name:'Closed \u2013 Signed'})).toBeInTheDocument()
+  expect(screen.getByRole('button',{name:'Save Changes'})).toBeEnabled()
+  expect(screen.queryByText(/Loading stages|Loading lead contact/)).not.toBeInTheDocument()
+  expect(fetchLeadEditDetailsAction).not.toHaveBeenCalled()
+  expect(getAgencyLeadStagesAction).not.toHaveBeenCalled()
+  expect(getLeadCollaboratorOptionsAction).not.toHaveBeenCalled()
+})
+
+test('a deferred stage list never substitutes New for a stored Signed stage', async () => {
+  let finish!: (value: Awaited<ReturnType<typeof getAgencyLeadStagesAction>>) => void
+  jest.mocked(getAgencyLeadStagesAction).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+  render(<AddLeadModal isOpen onClose={jest.fn()} onSuccess={jest.fn()} context={{...AGENCY_LEAD_CONTEXT,agencyId:main}}
+    editLead={{...lead,stage:'closed_signed'}} editDetails={null} />)
+  expect(screen.getByLabelText('Stage')).toHaveValue('closed_signed')
+  expect(screen.getByRole('option',{name:'Closed \u2013 Signed'})).toBeInTheDocument()
+  expect(screen.getByRole('button',{name:'Save Changes'})).toBeDisabled()
+  await act(async () => { finish({success:true,error:null,data:seededStages}) })
+  expect(screen.getByLabelText('Stage')).toHaveValue('closed_signed')
+  expect(screen.getByRole('button',{name:'Save Changes'})).toBeEnabled()
+})
+
+
+test('a saved owner absent from eligible choices remains visible and is submitted unchanged', async () => {
+  const props = { isOpen: true, onClose: jest.fn(), onSuccess: jest.fn(), context: ADMIN_LEAD_CONTEXT,
+    editLead: { ...lead, lead_owner_id: west, lead_owner: { id: west, full_name: 'Synthetic previous owner' } }, initialOwners: [] }
+  render(<AddLeadModal {...props} />)
+  const owner = screen.getByLabelText('Lead Owner')
+  expect(owner).toHaveValue(west)
+  expect((within(owner).getByRole('option', { name: /Synthetic previous owner/ }) as HTMLOptionElement).selected).toBe(true)
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Save Changes' })).toBeEnabled())
+  fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+  await waitFor(() => expect(updateLead).toHaveBeenCalledWith(main, expect.objectContaining({ leadOwnerId: west })))
+  expect(getLeadCollaboratorOptionsAction).not.toHaveBeenCalled()
+})
+
+test('pending and failed owner reads block editing and save while preserving the stored selection', async () => {
+  let finish!: (value: Awaited<ReturnType<typeof getLeadCollaboratorOptionsAction>>) => void
+  jest.mocked(getLeadCollaboratorOptionsAction).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+  const props = { isOpen: true, onClose: jest.fn(), onSuccess: jest.fn(), context: ADMIN_LEAD_CONTEXT, editLead: { ...lead, lead_owner_id: west } }
+  render(<AddLeadModal {...props} />)
+  expect(screen.getByLabelText('Lead Owner')).toHaveValue(west)
+  expect(screen.getByLabelText('Lead Owner')).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Save Changes' })).toBeDisabled()
+  await act(async () => finish({ error: 'Synthetic unavailable', data: [], currentUserId: null }))
+  expect(screen.getByRole('button', { name: 'Save Changes' })).toBeDisabled()
+  expect(screen.getByRole('alert')).toHaveTextContent('Unable to load lead owners')
+  expect(screen.getByLabelText('Lead Owner')).toHaveValue(west)
+  expect(updateLead).not.toHaveBeenCalled()
 })

@@ -30,7 +30,9 @@ Use this format:
 >
 > **Business Analyst:** 3-5 bullets on workflow value, edge cases, business rules, MVP scope, scale, and operational implications.
 >
-> **Recommendation:** 1-2 sentences with the preferred approach and any decision that needs user input.
+> **UX Designer:** 3-5 bullets on consistency with existing screens, information hierarchy, action clarity, accessibility, and efficient user workflows.
+>
+> **Recommendation:** 1-2 sentences synthesizing the Technical Architect, Business Analyst, and UX Designer reviews, including tradeoffs and any decision that needs user input.
 
 ### Technical Architect Lens
 
@@ -47,6 +49,23 @@ Use this format:
 - Business-rule edge cases and interaction with adjacent workflows.
 - Behavior at 10x agencies and 10x data volume.
 - Regulatory, licensing, compliance, and operational implications.
+
+### UX Designer Lens
+
+- Review every new or changed screen, modal, form, table, and user flow alongside the Business Analyst and Technical Architect, before implementation and again against the completed result. These are mandatory review perspectives; separate agents are not required.
+- Inspect comparable screens and shared components first. Preserve established placement of search, filters, Add/Edit actions, sorting, pagination, tabs, save/cancel controls, and record attributes across portals. Document a workflow-based reason for any intentional difference.
+- Make the primary task and next action clear. Avoid duplicate buttons with the same purpose, overlapping edit screens, conflicting labels, unnecessary intermediate steps, and controls whose scope is unclear. Prefer one coherent editor for the same record, with distinct account-security actions kept separate where required.
+- Group related information logically, use familiar terminology, and balance compact layouts with readability. Keep forms and dialogs usable at narrow widths and with longer content; scrolling must not make required fields or save/cancel actions difficult to reach.
+- Review the complete interaction: initial, empty, loading, error, disabled, success, unsaved-change, and permission-restricted states. Explain consequential decisions and provide actionable feedback without exposing sensitive information.
+- Check keyboard operation, focus behavior, accessible labels, visible focus, contrast, and appropriately sized controls through existing approved foundations. Identify broader accessibility gaps without silently expanding the implementation scope.
+- Minimize unnecessary clicks, repeated entry, and waiting. Apply the performance-first rules below so hidden tabs and unopened editors do not delay the user's current task, and loading or retry states remain local to the affected surface.
+
+### Combined Review and Implementation
+
+- Screen recommendations and implementation choices must incorporate all three perspectives. A technically correct and business-valid change is not ready if its layout or interaction is inconsistent or confusing.
+- Before coding, identify the existing UI pattern being reused and the affected user journey. Resolve UX concerns within the authorized scope; ask for a decision when resolving a conflict requires a new business rule or an unapproved workflow change.
+- Before completion, compare the result with the agreed design and comparable screens. Check for duplicate actions, inconsistent field placement, lost functionality, unclear loading/error feedback, and avoidable navigation or scrolling. Use synthetic-data screenshots and focused interaction tests where practical, and report any UX validation not performed.
+- Do not use UX review as authorization for bulk redesign, new design tokens, permission changes, or unrelated workflow changes. Existing functional-preservation, accessibility, and change-control requirements continue to apply.
 
 ## Reuse Before Building
 

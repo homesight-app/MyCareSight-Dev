@@ -1,15 +1,14 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { convertStoredPatientLeadToClientAction } from '@/app/actions/leads'
+import { convertStoredPatientLeadToClientAction, archiveLead } from '@/app/actions/leads'
 import type { ComponentProps } from 'react'
 import LeadDetailContent from '@/components/LeadDetailContent'
 import { AGENCY_LEAD_CONTEXT, ADMIN_LEAD_CONTEXT } from '@/lib/constants/lead-configs'
 
 const router={push:jest.fn(),refresh:jest.fn()}
 jest.mock('next/navigation',()=>({useRouter:()=>router,useSearchParams:()=>new URLSearchParams()}))
-jest.mock('@/app/actions/leads',()=>({convertStoredPatientLeadToClientAction:jest.fn()}))
+jest.mock('@/app/actions/leads',()=>({convertStoredPatientLeadToClientAction:jest.fn(),archiveLead:jest.fn()}))
 jest.mock('@/components/AddLeadModal',()=>()=>null)
 jest.mock('@/components/AddNewClientModal',()=>()=>null)
-jest.mock('@/components/EditPatientLeadDetailsModal',()=>()=>null)
 jest.mock('@/components/LeadSignedModal',()=>()=>null)
 jest.mock('@/components/LeadCollectRetainerModal',()=>()=>null)
 jest.mock('@/components/ConvertToAgencyPromptModal',()=>()=>null)
@@ -24,6 +23,20 @@ const lead: ComponentProps<typeof LeadDetailContent>['lead']={
   contact_city:null,contact_state:null,contact_zip:null,converted_agency:null,lead_owner_id:null,proposal_sent_date:null,
   service_states:[],branch_id:'99000000-0000-4000-8000-000000000003',branch_name:'Main Branch',
 }
+
+test('a signed lead has one Edit, a clear next-step explanation, and one archive action that honors failures',async()=>{
+  router.push.mockClear()
+  jest.mocked(archiveLead).mockResolvedValueOnce({error:'Synthetic archival unavailable'}).mockResolvedValueOnce({error:null})
+  render(<LeadDetailContent lead={{...lead,stage:'closed_signed'}} context={AGENCY_LEAD_CONTEXT} notes={[]} tasks={[]} documents={[]} currentUserId="synthetic-user" />)
+  expect(screen.getAllByRole('button',{name:'Edit'})).toHaveLength(1)
+  expect(screen.getByText(/Archiving preserves the Signed outcome/)).toBeVisible()
+  expect(screen.getAllByRole('button',{name:'Archive Lead'})).toHaveLength(1)
+  fireEvent.click(screen.getByRole('button',{name:'Archive Lead'}))
+  await screen.findByRole('alert')
+  expect(router.push).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button',{name:'Archive Lead'}))
+  await waitFor(()=>expect(router.push).toHaveBeenCalledWith('/pages/agency/leads'))
+})
 
 test.each([true,false])('agency lead details hide Price regardless of branch support=%s',branchesEnabled=>{
   render(<LeadDetailContent lead={lead} context={AGENCY_LEAD_CONTEXT} notes={[]} tasks={[]} documents={[]}

@@ -11,7 +11,7 @@ import { recordBranchLabel } from '@/lib/agency-branches'
 
 jest.mock('@/app/actions/agency-branches', () => ({ branchOptionsAction: jest.fn() }))
 jest.mock('@/app/actions/client-personal-info', () => ({ saveClientPersonalInfoAction: jest.fn() }))
-jest.mock('@/app/actions/leads', () => ({ updateLead: jest.fn(), createLead: jest.fn(), updatePatientLeadDetailsAction: jest.fn(), getLeadCollaboratorOptionsAction: jest.fn().mockResolvedValue({ data: [], currentUserId: null }) }))
+jest.mock('@/app/actions/leads', () => ({ updateLead: jest.fn(), createLead: jest.fn(), fetchLeadEditDetailsAction: jest.fn().mockResolvedValue({ success: true, data: null, error: null }), updatePatientLeadDetailsAction: jest.fn(), getLeadCollaboratorOptionsAction: jest.fn().mockResolvedValue({ data: [], currentUserId: null }) }))
 jest.mock('@/app/actions/agencies', () => ({ getActiveAgencyOptionsAction: jest.fn().mockResolvedValue({ data: [] }) }))
 jest.mock('@/app/actions/agency-lead-stages', () => ({ getAgencyLeadStagesAction: jest.fn().mockResolvedValue({ data: [] }) }))
 jest.mock('@/app/actions/agency-people', () => ({ getPeopleForAgency: jest.fn().mockResolvedValue({ keyStaff: [] }) }))
@@ -176,7 +176,7 @@ test('server-seeded lead choices are immediately usable and shared with Add Lead
   expect(branchOptionsAction).not.toHaveBeenCalled()
 })
 
-test('agency list fallback tab counts use the new closed outcome codes', () => {
+test('agency list fallback counts retain Signed as actionable while excluding Not Signed', () => {
   const fixture = { ...lead, lead_type: 'patient', status: 'active', created_at: '2026-01-01T00:00:00Z', lead_owner_id: null, proposal_sent_date: null }
   const common = { color: 'bg-gray-100 text-gray-600', is_entry: false, is_won: false, is_lost: false }
   render(<LeadsContent leads={[fixture, { ...fixture, id: main, stage: 'closed_signed' }, { ...fixture, id: west, stage: 'closed_not_signed' }]}
@@ -185,7 +185,7 @@ test('agency list fallback tab counts use the new closed outcome codes', () => {
       { ...common, id: 'signed', key: 'closed_signed', label: 'Closed – Signed', sort_order: 90, is_won: true },
       { ...common, id: 'not-signed', key: 'closed_not_signed', label: 'Closed – Not Signed', sort_order: 91, is_lost: true },
     ]} />)
-  expect(screen.getByRole('button', { name: /^Active\s*1$/ })).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: /^Active\s*2$/ })).toBeInTheDocument()
   expect(screen.getByRole('button', { name: /^Closed – Signed\s*1$/ })).toBeInTheDocument()
   expect(screen.getByRole('button', { name: /^Closed – Not Signed\s*1$/ })).toBeInTheDocument()
 })

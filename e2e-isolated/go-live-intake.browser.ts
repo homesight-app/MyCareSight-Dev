@@ -35,9 +35,10 @@ test.beforeAll(async () => {
     export async function createLead(data){window.intakeReview.writes.push({kind:'lead',data});return {error:null,leadId:id(10)}}
     export async function updateLead(recordId,data){window.intakeReview.writes.push({kind:'edit',data});return {error:null}}
     export async function updatePatientLeadDetailsAction(){return {error:null}}
+    export async function fetchLeadEditDetailsAction(){return {success:true,error:null,data:{poc_name:'Synthetic Representative',poc_phone:'',poc_relationship:'child',poc_email:'representative@example.test',start_date:'2026-12-10'}}}
     export async function getLeadCollaboratorOptionsAction(){return {data:[],currentUserId:null}}
     export async function getActiveAgencyOptionsAction(){return {data:[]}}
-    export async function getAgencyLeadStagesAction(){return {data:[{key:'new',label:'New'}]}}
+    export async function getAgencyLeadStagesAction(){return {data:[{key:'new',label:'New'},{key:'closed_signed',label:'Closed ? Signed',is_won:true}]}}
     export async function getPeopleForAgency(){return {keyStaff:[]}}
     export async function branchOptionsAction(){window.intakeReview.options++;return {success:true,data:[{id:id(1),name:'Main',status:'active',is_default:true},...(window.intakeReview.singleBranch?[]:[{id:id(2),name:'West',status:'active',is_default:false}])]}}
     export async function createAgencyLeadStageAction(){return {success:false,error:'Synthetic unused action'}}
@@ -58,8 +59,8 @@ test.beforeAll(async () => {
     function StatusHarness(){const [open,setOpen]=React.useState(false);return React.createElement('div',null,React.createElement('button',{onClick:()=>setOpen(true)},'Change status'),open?React.createElement(StatusModal,{patientId:id(10),currentStatus:'in_progress',onClose:()=>setOpen(false),onSaved:status=>{window.intakeReview.savedStatus=status;setOpen(false)}}):null)}
     window.mountLeadTable=(baseline,seeded=false)=>root.render(React.createElement(baseline?BaselineLeadTable:LeadTable,{key:String(baseline),leads:[{...lead,lead_type:'patient',status:'active',created_at:'2026-01-01T00:00:00Z',lead_owner_id:null,proposal_sent_date:null}],context:{...AGENCY_LEAD_CONTEXT,agencyId:id(21)},branchesEnabled:true,initialBranchOptions:seeded?{success:true,data:[{id:id(1),name:'Main',status:'active',is_default:true},{id:id(2),name:'West',status:'active',is_default:false}]}:undefined,initialSearch:'Synthetic',initialServiceType:'other',initialSource:'Phone'}));
     window.mountStatus=()=>root.render(React.createElement(StatusHarness));
-    window.mountLeadDetail=()=>root.render(React.createElement(LeadDetail,{lead:{...lead,lead_type:'patient',agency_id:id(21),status:'active',created_at:'2026-01-01T00:00:00Z',stage:'closed_signed'},context:AGENCY_LEAD_CONTEXT,notes:[],tasks:[],documents:[],currentUserId:id(20)}));
-    window.mountIntake=mode=>root.render(mode.startsWith('stages')?React.createElement(mode==='stages-baseline'?BaselineStages:StageSettings,{key:mode,agencyId:id(21),initialStages:stages}):mode.startsWith('lead')?React.createElement(Lead,{key:mode,isOpen:true,onClose:done,onSuccess:done,context:AGENCY_LEAD_CONTEXT,branchesEnabled:true,canEditBranch:true,editLead:mode==='lead-edit'?lead:null}):React.createElement(mode==='client-baseline'?Baseline:Client,{key:mode,isOpen:true,onClose:done,onSuccess:done}));
+    window.mountLeadDetail=()=>root.render(React.createElement(LeadDetail,{lead:{...lead,lead_type:'patient',agency_id:id(21),status:'active',created_at:'2026-01-01T00:00:00Z',stage:'closed_signed'},context:{...AGENCY_LEAD_CONTEXT,agencyId:id(21)},notes:[],tasks:[],documents:[],currentUserId:id(20)}));
+    window.mountIntake=mode=>root.render(mode.startsWith('stages')?React.createElement(mode==='stages-baseline'?BaselineStages:StageSettings,{key:mode,agencyId:id(21),initialStages:stages}):mode.startsWith('lead')?React.createElement(Lead,{key:mode,isOpen:true,onClose:done,onSuccess:done,context:{...AGENCY_LEAD_CONTEXT,agencyId:id(21)},branchesEnabled:true,canEditBranch:true,editLead:mode==='lead-edit'?lead:null}):React.createElement(mode==='client-baseline'?Baseline:Client,{key:mode,isOpen:true,onClose:done,onSuccess:done}));
   `)
   const alias: Record<string, string> = { 'next/navigation$': adapters, 'next-auth/react$': adapters, '@/lib/form-validation-toast$': adapters }
   for (const actionModule of ['client-status', 'patients', 'users', 'leads', 'agencies', 'agency-lead-stages', 'agency-people', 'agency-branches', 'query-bridge']) alias[`@/app/actions/${actionModule}$`] = adapters
@@ -286,4 +287,36 @@ test('lead toolbar contains the branch filter and keeps search/filters while hid
   expect(url.searchParams.get('source')).toBe('Phone')
   expect(url.searchParams.has('page')).toBe(false)
   await page.screenshot({path:test.info().outputPath('synthetic-lead-table-after.png')})
+})
+
+
+test('one shared editor preserves contact values and saves the selected stage with a clear Signed decision',async({page},testInfo)=>{
+  await page.evaluate(()=>(window as any).mountLeadDetail())
+  await expect(page.getByRole('button',{name:'Edit',exact:true})).toHaveCount(1)
+  await expect(page.getByText(/Archiving preserves the Signed outcome/)).toBeVisible()
+  await expect(page.getByRole('button',{name:'Archive Lead',exact:true})).toHaveCount(1)
+  await page.getByRole('button',{name:'Edit',exact:true}).click()
+  await expect(page.getByLabel('Name',{exact:true})).toHaveValue('Synthetic Representative')
+  await expect(page.getByLabel('Stage',{exact:true})).toHaveValue('closed_signed')
+  await page.getByLabel('Name',{exact:true}).fill('Updated Synthetic Representative')
+  await page.getByLabel('Stage',{exact:true}).selectOption('new')
+  await page.getByLabel('Stage',{exact:true}).focus()
+  await page.keyboard.press('End'); await page.keyboard.press('Enter')
+  await expect(page.getByLabel('Stage',{exact:true})).toHaveValue('closed_signed')
+  await page.screenshot({path:testInfo.outputPath('synthetic-unified-lead-editor-desktop.png'),fullPage:true})
+  await page.getByRole('button',{name:'Save Changes',exact:true}).click()
+  await expect.poll(()=>page.evaluate(()=>(window as any).intakeReview.writes.length)).toBe(1)
+  expect(await page.evaluate(()=>(window as any).intakeReview.writes[0])).toMatchObject({kind:'edit',data:{stage:'closed_signed',patientDetails:{pocName:'Updated Synthetic Representative',pocEmail:'representative@example.test',startDate:'2026-12-10'}}})
+})
+
+test('the consolidated lead editor remains scrollable and saveable on a narrow screen',async({page},testInfo)=>{
+  await page.setViewportSize({width:390,height:844})
+  await page.evaluate(()=>(window as any).mountIntake('lead-edit'))
+  await expect(page.getByRole('button',{name:'Save Changes',exact:true})).toBeEnabled()
+  await page.getByLabel('Name',{exact:true}).fill('Mobile Synthetic Representative')
+  await page.getByRole('button',{name:'Save Changes',exact:true}).scrollIntoViewIfNeeded()
+  await page.screenshot({path:testInfo.outputPath('synthetic-unified-lead-editor-mobile.png'),fullPage:true})
+  await page.getByRole('button',{name:'Save Changes',exact:true}).click()
+  await expect.poll(()=>page.evaluate(()=>(window as any).intakeReview.writes.length)).toBe(1)
+  expect(await page.evaluate(()=>(window as any).intakeReview.writes[0].data.patientDetails.pocName)).toBe('Mobile Synthetic Representative')
 })

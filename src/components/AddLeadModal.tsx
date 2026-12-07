@@ -14,7 +14,7 @@ import {
   createLead,
   getLeadCollaboratorOptionsAction,
   updateLead,
-  updatePatientLeadDetailsAction,
+  fetchLeadEditDetailsAction,
 } from "@/app/actions/leads";
 import { getActiveAgencyOptionsAction } from "@/app/actions/agencies";
 import { getAgencyLeadStagesAction } from "@/app/actions/agency-lead-stages";
@@ -28,6 +28,7 @@ import {
 } from "@/lib/form-validation-toast";
 import Button from "@/components/ui/PrimaryButton";
 import BranchSelectField from "./BranchSelectField";
+import type { PatientLeadDetails } from '@/lib/supabase/query/leads';
 
 const US_STATES = [
   "AL",
@@ -113,6 +114,7 @@ interface AddLeadModalProps {
   onSuccess: (leadId?: string) => void;
   context: LeadContext;
   editLead?: Lead | null;
+  editDetails?: PatientLeadDetails | null;
   branchesEnabled?: boolean;
   canEditBranch?: boolean;
 }
@@ -154,6 +156,7 @@ const defaultValues: LeadFormData = {
   pocName: "",
   pocPhone: "",
   pocRelationship: "",
+  pocEmail: "",
   startDate: "",
 };
 
@@ -170,6 +173,7 @@ export default function AddLeadModal({
   onSuccess,
   context,
   editLead,
+  editDetails,
   branchesEnabled = false,
   canEditBranch = false,
 }: AddLeadModalProps) {
@@ -193,6 +197,10 @@ export default function AddLeadModal({
     { id: string; full_name: string | null }[]
   >([]);
   const [patientStages, setPatientStages] = useState<AgencyLeadStage[]>([]);
+  const [detailsLoading, setDetailsLoading] = useState(false);
+  const [detailsError, setDetailsError] = useState<string | null>(null);
+  const [stagesLoading, setStagesLoading] = useState(false);
+  const [stagesError, setStagesError] = useState<string | null>(null);
 
   const isEdit = !!editLead;
 
@@ -202,6 +210,7 @@ export default function AddLeadModal({
     formState: { errors, isSubmitting },
     reset,
     setValue,
+    getValues,
     setError,
     watch,
   } = useForm<LeadFormData>({
@@ -212,6 +221,16 @@ export default function AddLeadModal({
 
   useEffect(() => {
     if (!isOpen) return;
+    let cancelled = false;
+    setDetailsError(null);
+    setDetailsLoading(false);
+    const applyDetails = (details: PatientLeadDetails | null | undefined) => {
+      setValue('pocName', details?.poc_name ?? '');
+      setValue('pocPhone', details?.poc_phone ?? '');
+      setValue('pocRelationship', details?.poc_relationship ?? '');
+      setValue('pocEmail', details?.poc_email ?? '');
+      setValue('startDate', details?.start_date ?? '');
+    };
     if (editLead) {
       const hasExistingAgency = !!editLead.converted_agency_id;
       setContactMode(hasExistingAgency ? "existing" : "new");
@@ -250,8 +269,22 @@ export default function AddLeadModal({
         pocName: "",
         pocPhone: "",
         pocRelationship: "",
+        pocEmail: "",
         startDate: "",
       });
+      if (context.leadType === 'patient') {
+        if (editDetails !== undefined) applyDetails(editDetails);
+        else {
+          setDetailsLoading(true);
+          fetchLeadEditDetailsAction(editLead.id).then(result => {
+            if (cancelled) return;
+            if (result.success) applyDetails(result.data as PatientLeadDetails | null);
+            else setDetailsError(result.error);
+          }).catch(() => {
+            if (!cancelled) setDetailsError('Unable to load lead contact details. Close and reopen the editor to retry.');
+          }).finally(() => { if (!cancelled) setDetailsLoading(false); });
+        }
+      }
     } else {
       setContactMode("new");
       setServiceStates([]);
@@ -260,7 +293,8 @@ export default function AddLeadModal({
       setKeyStaff([]);
       reset(defaultValues);
     }
-  }, [isOpen, editLead, reset, context.billingVisible]);
+    return () => { cancelled = true; };
+  }, [isOpen, editLead, editDetails, reset, setValue, context.billingVisible, context.leadType]);
 
   useEffect(() => {
     if (!isOpen || !context.canAssign) return;
@@ -272,10 +306,18 @@ export default function AddLeadModal({
 
   useEffect(() => {
     if (!isOpen || context.leadType !== "patient" || !context.agencyId) return;
-    getAgencyLeadStagesAction(context.agencyId).then(({ data }) =>
-      setPatientStages((data ?? []) as AgencyLeadStage[]),
-    );
-  }, [isOpen, context.leadType, context.agencyId]);
+    let cancelled = false;
+    setStagesLoading(true); setStagesError(null);
+    getAgencyLeadStagesAction(context.agencyId).then(({ data }) => {
+      if (cancelled) return;
+      if (!data?.length) { setStagesError('Unable to load stages. Close and reopen the editor to retry.'); return; }
+      setPatientStages(data as AgencyLeadStage[]);
+      setValue('stage', getValues('stage'));
+    }).catch(() => {
+      if (!cancelled) setStagesError('Unable to load stages. Close and reopen the editor to retry.');
+    }).finally(() => { if (!cancelled) setStagesLoading(false); });
+    return () => { cancelled = true; };
+  }, [isOpen, context.leadType, context.agencyId, getValues, setValue]);
 
   useEffect(() => {
     if (contactMode !== "existing" || agencies.length > 0) return;
@@ -350,129 +392,126 @@ export default function AddLeadModal({
   };
 
   const onSubmit = async (data: LeadFormData) => {
-    const numericOrNull = (val: string) => {
-      const n = parseFloat(val);
-      return isNaN(n) ? null : n;
-    };
-    const intOrNull = (val: string) => {
-      const n = parseInt(val);
-      return isNaN(n) ? null : n;
-    };
-    const dateOrNull = (val: string) => val.trim() || null;
+    if (detailsLoading || detailsError || stagesLoading || stagesError) return;
+    try {
+      const numericOrNull = (val: string) => {
+        const n = parseFloat(val);
+        return isNaN(n) ? null : n;
+      };
+      const intOrNull = (val: string) => {
+        const n = parseInt(val);
+        return isNaN(n) ? null : n;
+      };
+      const dateOrNull = (val: string) => val.trim() || null;
 
-    const convertedAgencyId =
-      contactMode === "existing" ? linkedAgencyId || null : null;
+      const convertedAgencyId =
+        contactMode === "existing" ? linkedAgencyId || null : null;
 
-    if (isEdit && editLead) {
-      const result = await updateLead(editLead.id, {
-        contactFirstName: data.contactFirstName,
-        contactLastName: data.contactLastName,
-        contactEmail: data.contactEmail || undefined,
-        contactPhone: data.contactPhone || undefined,
-        companyName: data.companyName || undefined,
-        serviceType: data.serviceType || undefined,
-        branchId: branchesEnabled && canEditBranch ? data.branchId : undefined,
-        ...(context.billingVisible
-          ? { price: numericOrNull(data.price ?? "") }
-          : {}),
-        retainerAmount: context.billingVisible
-          ? numericOrNull(data.retainerAmount ?? "")
-          : undefined,
-        retainerPaidDate: context.billingVisible
-          ? dateOrNull(data.retainerPaidDate ?? "")
-          : undefined,
-        installments: context.billingVisible
-          ? intOrNull(data.installments ?? "")
-          : undefined,
-        installmentAmount: context.billingVisible
-          ? numericOrNull(data.installmentAmount ?? "")
-          : undefined,
-        signedDate: context.billingVisible
-          ? dateOrNull(data.signedDate ?? "")
-          : undefined,
-        notes: data.notes || null,
-        source: data.source || null,
-        convertedAgencyId,
-        leadOwnerId: context.canAssign ? data.leadOwnerId || null : undefined,
-        serviceStates: serviceStates.length > 0 ? serviceStates : null,
-      });
-      if (result.error) {
-        if (result.fieldErrors)
-          Object.entries(result.fieldErrors).forEach(([key, messages]) =>
-            setError(key as keyof LeadFormData, { message: messages[0] }),
-          );
-        else showValidationToast({ error: result.error });
-        return;
-      }
-      showSuccessToast("Lead updated successfully");
-      onSuccess(editLead.id);
-    } else {
-      const result = await createLead({
-        leadType: context.leadType,
-        agencyId: context.agencyId,
-        contactFirstName: data.contactFirstName,
-        contactLastName: data.contactLastName,
-        contactEmail: data.contactEmail || undefined,
-        contactPhone: data.contactPhone || undefined,
-        companyName: data.companyName || undefined,
-        serviceType: data.serviceType || undefined,
-        branchId:
-          branchesEnabled && context.leadType === "patient"
-            ? data.branchId
+      if (isEdit && editLead) {
+        const result = await updateLead(editLead.id, {
+          contactFirstName: data.contactFirstName,
+          contactLastName: data.contactLastName,
+          contactEmail: data.contactEmail ?? "",
+          contactPhone: data.contactPhone ?? "",
+          companyName: data.companyName || undefined,
+          serviceType: data.serviceType || undefined,
+          stage: data.stage,
+          ...(context.leadType === 'patient' ? { patientDetails: {
+            pocName: data.pocName, pocPhone: data.pocPhone, pocRelationship: data.pocRelationship,
+            pocEmail: data.pocEmail, startDate: data.startDate,
+          } } : {}),
+          branchId: branchesEnabled && canEditBranch ? data.branchId : undefined,
+          ...(context.billingVisible
+            ? { price: numericOrNull(data.price ?? "") }
+            : {}),
+          retainerAmount: context.billingVisible
+            ? numericOrNull(data.retainerAmount ?? "")
             : undefined,
-        stage: data.stage || "new",
-        source: data.source || "Other",
-        ...(context.billingVisible
-          ? { price: numericOrNull(data.price ?? "") }
-          : {}),
-        retainerAmount: context.billingVisible
-          ? numericOrNull(data.retainerAmount ?? "")
-          : null,
-        retainerPaidDate: context.billingVisible
-          ? dateOrNull(data.retainerPaidDate ?? "")
-          : null,
-        installments: context.billingVisible
-          ? intOrNull(data.installments ?? "")
-          : null,
-        installmentAmount: context.billingVisible
-          ? numericOrNull(data.installmentAmount ?? "")
-          : null,
-        signedDate: context.billingVisible
-          ? dateOrNull(data.signedDate ?? "")
-          : null,
-        notes: data.notes || undefined,
-        convertedAgencyId,
-        leadOwnerId: context.canAssign ? data.leadOwnerId || null : null,
-        serviceStates: serviceStates.length > 0 ? serviceStates : null,
-      });
-      if (result.error) {
-        if (result.fieldErrors)
-          Object.entries(result.fieldErrors).forEach(([key, messages]) =>
-            setError(key as keyof LeadFormData, { message: messages[0] }),
-          );
-        else showValidationToast({ error: result.error });
-        return;
-      }
-
-      // Save patient details if any were provided
-      if (context.leadType === "patient" && result.leadId) {
-        const hasPatientData =
-          data.pocName ||
-          data.pocPhone ||
-          data.pocRelationship ||
-          data.startDate;
-        if (hasPatientData) {
-          await updatePatientLeadDetailsAction(result.leadId, {
-            pocName: data.pocName || null,
-            pocPhone: data.pocPhone || null,
-            pocRelationship: data.pocRelationship || null,
-            startDate: data.startDate || null,
-          });
+          retainerPaidDate: context.billingVisible
+            ? dateOrNull(data.retainerPaidDate ?? "")
+            : undefined,
+          installments: context.billingVisible
+            ? intOrNull(data.installments ?? "")
+            : undefined,
+          installmentAmount: context.billingVisible
+            ? numericOrNull(data.installmentAmount ?? "")
+            : undefined,
+          signedDate: context.billingVisible
+            ? dateOrNull(data.signedDate ?? "")
+            : undefined,
+          notes: data.notes || null,
+          source: data.source || null,
+          convertedAgencyId,
+          leadOwnerId: context.canAssign ? data.leadOwnerId || null : undefined,
+          serviceStates: serviceStates.length > 0 ? serviceStates : null,
+        });
+        if (result.error) {
+          if (result.fieldErrors)
+            Object.entries(result.fieldErrors).forEach(([key, messages]) =>
+              setError(key.replace(/^patientDetails\./, '') as keyof LeadFormData, { message: messages[0] }),
+            );
+          else showValidationToast({ error: result.error });
+          return;
         }
-      }
+        showSuccessToast("Lead updated successfully");
+        onSuccess(editLead.id);
+      } else {
+        const result = await createLead({
+          ...(context.leadType === 'patient' ? { patientDetails: {
+            pocName: data.pocName, pocPhone: data.pocPhone, pocRelationship: data.pocRelationship,
+            pocEmail: data.pocEmail, startDate: data.startDate,
+          } } : {}),
+          leadType: context.leadType,
+          agencyId: context.agencyId,
+          contactFirstName: data.contactFirstName,
+          contactLastName: data.contactLastName,
+          contactEmail: data.contactEmail || undefined,
+          contactPhone: data.contactPhone || undefined,
+          companyName: data.companyName || undefined,
+          serviceType: data.serviceType || undefined,
+          branchId:
+            branchesEnabled && context.leadType === "patient"
+              ? data.branchId
+              : undefined,
+          stage: data.stage || "new",
+          source: data.source || "Other",
+          ...(context.billingVisible
+            ? { price: numericOrNull(data.price ?? "") }
+            : {}),
+          retainerAmount: context.billingVisible
+            ? numericOrNull(data.retainerAmount ?? "")
+            : null,
+          retainerPaidDate: context.billingVisible
+            ? dateOrNull(data.retainerPaidDate ?? "")
+            : null,
+          installments: context.billingVisible
+            ? intOrNull(data.installments ?? "")
+            : null,
+          installmentAmount: context.billingVisible
+            ? numericOrNull(data.installmentAmount ?? "")
+            : null,
+          signedDate: context.billingVisible
+            ? dateOrNull(data.signedDate ?? "")
+            : null,
+          notes: data.notes || undefined,
+          convertedAgencyId,
+          leadOwnerId: context.canAssign ? data.leadOwnerId || null : null,
+          serviceStates: serviceStates.length > 0 ? serviceStates : null,
+        });
+        if (result.error) {
+          if (result.fieldErrors)
+            Object.entries(result.fieldErrors).forEach(([key, messages]) =>
+              setError(key.replace(/^patientDetails\./, '') as keyof LeadFormData, { message: messages[0] }),
+            );
+          else showValidationToast({ error: result.error });
+          return;
+        }
 
-      showSuccessToast("Lead created successfully");
-      onSuccess(result.leadId);
+        showSuccessToast("Lead created successfully");
+        onSuccess(result.leadId);
+      }
+    } catch {
+      showValidationToast({ error: 'Unable to confirm the save. Refresh the lead before retrying.' });
     }
   };
 
@@ -488,6 +527,11 @@ export default function AddLeadModal({
       size="lg"
     >
       <form onSubmit={handleSubmit(onSubmit)} noValidate className="space-y-5">
+        {detailsLoading && <p role="status">Loading lead contact details...</p>}
+        {detailsError && <p role="alert" className="text-sm text-red-600">{detailsError}</p>}
+        {stagesLoading && <p role="status">Loading stages...</p>}
+        {stagesError && <p role="alert" className="text-sm text-red-600">{stagesError}</p>}
+        <fieldset disabled={isSubmitting || detailsLoading || !!detailsError || stagesLoading || !!stagesError} className="space-y-5 min-w-0">
         {/* Contact */}
         <div>
           <div className="flex items-center justify-between mb-3">
@@ -628,8 +672,9 @@ export default function AddLeadModal({
             </p>
             <div className="grid grid-cols-2 gap-3">
               <div className="col-span-2">
-                <label className={labelCls}>Name</label>
+                <label htmlFor="lead-poc-name" className={labelCls}>Name</label>
                 <input
+                  id="lead-poc-name"
                   className={inputCls}
                   {...register("pocName")}
                   placeholder="Family member or representative"
@@ -644,8 +689,8 @@ export default function AddLeadModal({
                 />
               </div>
               <div>
-                <label className={labelCls}>Relationship</label>
-                <select className={inputCls} {...register("pocRelationship")}>
+                <label htmlFor="lead-poc-relationship" className={labelCls}>Relationship</label>
+                <select id="lead-poc-relationship" className={inputCls} {...register("pocRelationship")}>
                   <option value="">— Select —</option>
                   <option value="spouse">Spouse</option>
                   <option value="child">Child</option>
@@ -655,6 +700,10 @@ export default function AddLeadModal({
                   <option value="other">Other</option>
                 </select>
               </div>
+              <div className="col-span-2">
+                <label htmlFor="lead-poc-email" className={labelCls}>Point of Contact Email</label>
+                <EmailInput id="lead-poc-email" className={inputCls} {...register('pocEmail')} error={errors.pocEmail?.message} />
+              </div>
             </div>
           </div>
         )}
@@ -662,8 +711,8 @@ export default function AddLeadModal({
         {/* Stage & Service Type */}
         <div className="grid grid-cols-2 gap-3">
           <div>
-            <label className={labelCls}>Stage</label>
-            <select className={inputCls} {...register("stage")}>
+            <label htmlFor="lead-stage" className={labelCls}>Stage</label>
+            <select id="lead-stage" className={inputCls} {...register("stage")} aria-invalid={!!errors.stage} aria-describedby={errors.stage ? 'lead-stage-error' : undefined}>
               {context.leadType === "patient"
                 ? patientStages.map((s) => (
                     <option key={s.key} value={s.key}>
@@ -676,6 +725,8 @@ export default function AddLeadModal({
                     </option>
                   ))}
             </select>
+            {errors.stage && <p id="lead-stage-error" className="mt-1 text-sm text-red-600">{errors.stage.message}</p>}
+            {context.leadType === 'patient' && watch('stage') === 'closed_signed' && <p className="mt-1 text-xs text-gray-500">Signed leads stay in Active until you convert them to a client or archive them.</p>}
           </div>
           <div>
             <label className={labelCls}>Service Type</label>
@@ -772,12 +823,16 @@ export default function AddLeadModal({
         {context.leadType === "patient" && (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div className="md:col-span-1">
-              <label className={labelCls}>Start Date</label>
+              <label htmlFor="lead-desired-start-date" className={labelCls}>Start Date</label>
               <input
+                id="lead-desired-start-date"
                 type="date"
                 className={inputCls}
                 {...register("startDate")}
+                aria-invalid={!!errors.startDate}
+                aria-describedby={errors.startDate ? 'lead-start-date-error' : undefined}
               />
+              {errors.startDate && <p id="lead-start-date-error" className="mt-1 text-sm text-red-600">{errors.startDate.message}</p>}
               <p className="mt-1 text-xs text-gray-500">
                 Approximate requested start date; confirmed during intake.
               </p>
@@ -879,6 +934,7 @@ export default function AddLeadModal({
           />
         </div>
 
+        </fieldset>
         <div className="flex justify-end gap-3 pt-2 border-t border-gray-100">
           <Button
             variant="secondary"
@@ -891,7 +947,7 @@ export default function AddLeadModal({
           <Button
             variant="primary"
             type="submit"
-            disabled={isSubmitting}
+            disabled={isSubmitting || detailsLoading || !!detailsError || stagesLoading || !!stagesError}
             loading={isSubmitting}
           >
             {isEdit ? "Save Changes" : "Add Lead"}

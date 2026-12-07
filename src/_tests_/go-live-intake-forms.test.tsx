@@ -2,7 +2,8 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import AddNewClientModal from '@/components/AddNewClientModal'
 import AddLeadModal from '@/components/AddLeadModal'
 import { createCareRecipientAction } from '@/app/actions/patients'
-import { convertPatientLeadToClientAction, createLead, updateLead } from '@/app/actions/leads'
+import { convertPatientLeadToClientAction, createLead, updateLead, fetchLeadEditDetailsAction } from '@/app/actions/leads'
+import { getAgencyLeadStagesAction } from '@/app/actions/agency-lead-stages'
 import { branchOptionsAction } from '@/app/actions/agency-branches'
 import { AGENCY_LEAD_CONTEXT, ADMIN_LEAD_CONTEXT } from '@/lib/constants/lead-configs'
 
@@ -10,6 +11,7 @@ jest.mock('@/app/actions/patients', () => ({ createCareRecipientAction: jest.fn(
 jest.mock('@/app/actions/users', () => ({ createAgencyAdminAccount: jest.fn() }))
 jest.mock('@/app/actions/leads', () => ({
   createLead: jest.fn(), updateLead: jest.fn(), convertPatientLeadToClientAction: jest.fn(), updatePatientLeadDetailsAction: jest.fn(),
+  fetchLeadEditDetailsAction: jest.fn(),
   getLeadCollaboratorOptionsAction: jest.fn().mockResolvedValue({ data: [], currentUserId: null }),
 }))
 jest.mock('@/app/actions/agency-branches', () => ({ branchOptionsAction: jest.fn() }))
@@ -32,6 +34,7 @@ beforeEach(() => {
   jest.mocked(createCareRecipientAction).mockResolvedValue({ success: true, patient: { id: main } })
   jest.mocked(createLead).mockResolvedValue({ error: null, leadId: main })
   jest.mocked(updateLead).mockResolvedValue({ error: null })
+  jest.mocked(fetchLeadEditDetailsAction).mockResolvedValue({ success: true, data: null, error: null })
   jest.mocked(branchOptionsAction).mockResolvedValue({ success: true, data: [
     { id: main, name: 'Main', status: 'active', is_default: true },
     { id: west, name: 'West', status: 'active', is_default: false },
@@ -145,6 +148,7 @@ test('default branch sorts ahead of alphabetically earlier offices and later rer
 test('agency lead editing hides Price and omits it from updates, preserving the stored value',async()=>{
   render(<AddLeadModal isOpen onClose={jest.fn()} onSuccess={jest.fn()} context={AGENCY_LEAD_CONTEXT} editLead={lead} />)
   expect(screen.queryByLabelText('Price ($)')).not.toBeInTheDocument()
+  await waitFor(()=>expect(screen.getByRole('button',{name:'Save Changes'})).toBeEnabled())
   fireEvent.click(screen.getByRole('button',{name:'Save Changes'}))
   await waitFor(()=>expect(updateLead).toHaveBeenCalled())
   expect(jest.mocked(updateLead).mock.calls.at(-1)![1]).not.toHaveProperty('price')
@@ -168,4 +172,30 @@ test('platform lead Price still supports zero and clearing to null',async()=>{
   fireEvent.change(screen.getByLabelText('Price ($)'),{target:{value:''}})
   fireEvent.click(screen.getByRole('button',{name:'Save Changes'}))
   await waitFor(()=>expect(updateLead).toHaveBeenLastCalledWith(main,expect.objectContaining({price:null})))
+})
+
+
+test('one edit loads stored representative values and submits stage, branch and contact details together', async () => {
+  jest.mocked(fetchLeadEditDetailsAction).mockResolvedValue({success:true,error:null,data:{lead_id:lead.id,poc_name:'Synthetic Representative',poc_phone:null,poc_email:'representative@example.test',poc_relationship:'child',start_date:'2026-12-10'}})
+  jest.mocked(getAgencyLeadStagesAction).mockResolvedValueOnce({success:true,data:[{key:'new',label:'New'},{key:'closed_signed',label:'Closed \u2013 Signed'}] as never,error:null})
+  const success=jest.fn()
+  render(<AddLeadModal isOpen onClose={jest.fn()} onSuccess={success} context={{...AGENCY_LEAD_CONTEXT,agencyId:main}} editLead={lead} />)
+  await screen.findByDisplayValue('Synthetic Representative')
+  const stage=screen.getByLabelText('Stage')
+  await screen.findByRole('option',{name:'Closed \u2013 Signed'})
+  fireEvent.change(stage,{target:{value:'closed_signed'}})
+  fireEvent.change(screen.getByLabelText('Name',{exact:true}),{target:{value:'Updated Representative'}})
+  fireEvent.click(screen.getByRole('button',{name:'Save Changes'}))
+  await waitFor(()=>expect(success).toHaveBeenCalledTimes(1))
+  expect(updateLead).toHaveBeenCalledWith(lead.id,expect.objectContaining({stage:'closed_signed',patientDetails:{pocName:'Updated Representative',pocPhone:'',pocRelationship:'child',pocEmail:'representative@example.test',startDate:'2026-12-10'}}))
+})
+
+test('an unavailable contact read blocks save and preserves the open editor', async () => {
+  jest.mocked(fetchLeadEditDetailsAction).mockResolvedValue({success:false,error:'Synthetic read unavailable',data:null})
+  const success=jest.fn()
+  render(<AddLeadModal isOpen onClose={jest.fn()} onSuccess={success} context={AGENCY_LEAD_CONTEXT} editLead={lead} />)
+  await screen.findByRole('alert')
+  expect(screen.getByRole('button',{name:'Save Changes'})).toBeDisabled()
+  fireEvent.click(screen.getByRole('button',{name:'Save Changes'}))
+  expect(updateLead).not.toHaveBeenCalled();expect(success).not.toHaveBeenCalled()
 })

@@ -18,9 +18,12 @@ import {
 import { directLeadConversionSchema, leadConversionSchema, patientLeadDetailsSchema } from '@/lib/schemas/patient-lead'
 import { zodErrorToFieldErrors } from '@/lib/validation'
 import { leadCreateSchema, leadUpdateSchema } from '@/lib/schemas/lead'
+import type { PatientLeadDetailsFormData } from '@/lib/schemas/patient-lead'
 import { BranchError, saveRecordAttributesWithBranch } from '@/lib/repositories/agency-branches'
 import { assertAgencyCapability } from '@/lib/feature-access'
 import { AGENCY_LEAD_OUTCOME_LABELS } from '@/lib/constants/lead-configs'
+
+import { validateLeadStage, saveLeadContactDetails, readLeadEditDetails } from '@/lib/repositories/lead-edit-details'
 
 type LeadCollaborator = {
   id: string
@@ -185,6 +188,7 @@ export async function getAdminLeadOwnerOptionsAction() {
 // ——— Create / Update ————————————————————————————————————————
 
 export async function createLead(payload: {
+  patientDetails?: PatientLeadDetailsFormData
   leadType: 'agency' | 'patient'
   agencyId?: string
   branchId?: string
@@ -235,6 +239,8 @@ export async function createLead(payload: {
     const data = await withUserContext(actor.id, actor.role, agencyId, async () => {
       const tx = sql
       if (agencyId) await assertAgencyCapability(agencyId, 'client_management')
+      if (payload.patientDetails && payload.leadType !== 'patient') throw new Error('INVALID_DETAILS')
+      await validateLeadStage(payload.leadType, agencyId, payload.stage ?? 'new')
       if (payload.branchId !== undefined) {
         const [branch] = await tx`SELECT id FROM public.agency_branches
           WHERE id = ${payload.branchId}::uuid AND agency_id = ${agencyId}::uuid AND status = 'active' FOR SHARE`
@@ -267,12 +273,14 @@ export async function createLead(payload: {
           ${tx.json({ owner_user_id: ownerId, operation: 'lead_created', ...(useBranches ? { branch_id: created.branch_id } : {}) })}::jsonb
         )
       `
+      if (payload.patientDetails) await saveLeadContactDetails(created.id, agencyId, actor.id, payload.patientDetails)
       return created
     })
     if (!data) return { error: 'Insert failed' }
     revalidateLeadPaths()
     return { error: null, leadId: data.id }
   } catch (err: any) {
+    if (err instanceof Error && err.message === 'INVALID_STAGE') return { error: 'Choose a valid stage.', fieldErrors: { stage: ['Choose an available stage.'] } }
     if (err instanceof BranchError) return { error: 'Check the highlighted fields.', fieldErrors: { branchId: [err.message] } }
     return { error: 'Failed to create lead. Refresh before retrying.' }
   }
@@ -288,6 +296,8 @@ export async function updateLead(
     companyName?: string
     serviceType?: string
     branchId?: string
+    stage?: string
+    patientDetails?: PatientLeadDetailsFormData
     price?: number | null
     retainerAmount?: number | null
     retainerPaidDate?: string | null
@@ -321,6 +331,7 @@ export async function updateLead(
     contact_phone: payload.contactPhone,
     company_name: payload.companyName,
     service_type: payload.serviceType,
+    stage: payload.stage,
     price: payload.price,
     retainer_amount: payload.retainerAmount,
     retainer_paid_date: payload.retainerPaidDate,
@@ -342,12 +353,28 @@ export async function updateLead(
 
   try {
     const write = async (tx: typeof sql) => {
+      // Recheck access in the write transaction and serialize against conversion.
+      const authorized = await getManageableLead(leadId, access.session.user.id)
+      if (!authorized) throw new Error('LEAD_NOT_FOUND')
+      const [locked] = await tx<{ converted_at: string | null }[]>`
+        SELECT converted_at FROM public.leads WHERE id = ${leadId}::uuid FOR UPDATE
+      `
+      if (!locked || locked.converted_at) throw new Error('LEAD_CONVERTED')
+      if (payload.patientDetails && authorized.lead_type !== 'patient') throw new Error('INVALID_DETAILS')
+      if (payload.stage !== undefined) {
+        await validateLeadStage(authorized.lead_type, authorized.agency_id, payload.stage)
+        if (payload.stage === 'proposal_sent' && payload.proposalSentDate === undefined) {
+          await tx`UPDATE public.leads SET proposal_sent_date = CURRENT_DATE
+            WHERE id = ${leadId}::uuid AND proposal_sent_date IS NULL`
+        }
+      }
       const updated = await tx<{ id: string }[]>`
         UPDATE leads SET ${tx(updateData)}
         WHERE id = ${leadId} AND converted_at IS NULL
         RETURNING id
       `
       if (!updated[0]) throw new Error('Converted leads are read-only')
+      if (payload.patientDetails) await saveLeadContactDetails(leadId, authorized.agency_id, access.session.user.id, payload.patientDetails)
       await tx`INSERT INTO public.audit_log(agency_id, table_name, record_id, action, performed_by_user_id, details)
         VALUES (${access.lead.agency_id}::uuid, 'leads', ${leadId}::uuid, 'UPDATE', ${access.session.user.id}::uuid,
           '{"operation":"update_lead_attributes"}'::jsonb)`
@@ -369,6 +396,7 @@ export async function updateLead(
       await withUserContext(access.session.user.id, access.session.profile?.role ?? '', access.lead.agency_id, () => write(sql))
     }
   } catch (err: any) {
+    if (err instanceof Error && err.message === 'INVALID_STAGE') return { error: 'Choose a valid stage.', fieldErrors: { stage: ['Choose a stage belonging to this agency.'] } }
     return { error: err instanceof BranchError ? err.message : 'Failed to update lead. Refresh before retrying.' }
   }
   try { revalidateLeadDetail(leadId); revalidateLeadPaths() } catch { /* Save already committed. */ }
@@ -376,52 +404,50 @@ export async function updateLead(
 }
 
 export async function updateLeadStage(leadId: string, stage: string) {
+  return updateLead(leadId, { stage })
+}
+
+/** Only the minimum contact fields needed by the shared editor; never clinical intake. */
+export async function fetchLeadEditDetailsAction(leadId: string) {
   const access = await requireMutableLead(leadId)
-  if (access.error) return { error: access.error }
-  const updates: Record<string, unknown> = { stage, updated_at: new Date().toISOString() }
-
-  if (stage === 'proposal_sent') {
-    const [existing] = await sql<{ proposal_sent_date: string | null }[]>`
-      SELECT proposal_sent_date FROM leads WHERE id = ${leadId} LIMIT 1
-    `
-    if (!existing?.proposal_sent_date) {
-      updates.proposal_sent_date = new Date().toISOString().split('T')[0]
-    }
-  }
-
+  if (access.error || !access.session || access.lead?.lead_type !== 'patient') return { success: false as const, error: access.error ?? 'Lead not found or not authorized', data: null }
   try {
-    const updated = await sql<{ id: string }[]>`
-      UPDATE leads SET ${sql(updates)}
-      WHERE id = ${leadId} AND converted_at IS NULL
-      RETURNING id
-    `
-    if (!updated[0]) return { error: 'Converted leads are read-only' }
-  } catch (err: any) {
-    return { error: err.message || 'Failed to update lead stage' }
-  }
-  revalidateLeadDetail(leadId)
-  revalidateLeadPaths()
+    const data = await withUserContext(access.session.user.id, access.session.profile?.role ?? '', access.lead.agency_id, async () => {
+      const authorized = await getManageableLead(leadId, access.session.user.id)
+      if (!authorized || leadIsConverted(authorized)) throw new Error('LEAD_UNAVAILABLE')
+      return readLeadEditDetails(leadId, authorized.agency_id, access.session.user.id)
+    })
+    return { success: true as const, data, error: null }
+  } catch { return { success: false as const, error: 'Unable to load lead contact details. Close and reopen the editor to retry.', data: null } }
+}
+
+async function changeLeadArchiveStatus(leadId: string, status: 'active' | 'archived') {
+  const access = await requireMutableLead(leadId)
+  if (access.error || !access.session || !access.lead) return { error: access.error ?? 'Not authenticated' }
+  try {
+    await withUserContext(access.session.user.id, access.session.profile?.role ?? '', access.lead.agency_id, async () => {
+      const authorized = await getManageableLead(leadId, access.session.user.id)
+      if (!authorized || leadIsConverted(authorized)) throw new Error('LEAD_UNAVAILABLE')
+      const [updated] = await sql<{ id: string }[]>`
+        UPDATE public.leads SET status = ${status}, updated_at = clock_timestamp()
+        WHERE id = ${leadId}::uuid AND converted_at IS NULL RETURNING id
+      `
+      if (!updated) throw new Error('LEAD_UNAVAILABLE')
+      await sql`INSERT INTO public.audit_log(agency_id, table_name, record_id, action, performed_by_user_id, details)
+        VALUES (${authorized.agency_id}::uuid, 'leads', ${leadId}::uuid, 'UPDATE', ${access.session.user.id}::uuid,
+          ${sql.json({ operation: status === 'archived' ? 'archive_lead' : 'restore_lead' })}::jsonb)`
+    })
+  } catch { return { error: 'Unable to update lead archival. Refresh before retrying.' } }
+  try { revalidateLeadDetail(leadId); revalidateLeadPaths() } catch { /* Save already committed. */ }
   return { error: null }
 }
 
 export async function archiveLead(leadId: string) {
-  const access = await requireMutableLead(leadId)
-  if (access.error) return { error: access.error }
-  try {
-    await sql`UPDATE leads SET status = 'archived', updated_at = ${new Date().toISOString()} WHERE id = ${leadId} AND converted_at IS NULL`
-  } catch (err: any) { return { error: err.message } }
-  revalidateLeadPaths()
-  return { error: null }
+  return changeLeadArchiveStatus(leadId, 'archived')
 }
 
 export async function unarchiveLead(leadId: string) {
-  const access = await requireMutableLead(leadId)
-  if (access.error) return { error: access.error }
-  try {
-    await sql`UPDATE leads SET status = 'active', updated_at = ${new Date().toISOString()} WHERE id = ${leadId} AND converted_at IS NULL`
-  } catch (err: any) { return { error: err.message } }
-  revalidateLeadPaths()
-  return { error: null }
+  return changeLeadArchiveStatus(leadId, 'active')
 }
 
 // ——— Notes ——————————————————————————————————————————————————
@@ -768,55 +794,12 @@ export async function updatePatientLeadDetailsAction(
 ): Promise<{ success: boolean; error?: string; fieldErrors?: Record<string, string[]> }> {
   const { error: authErr, session } = await requireAgencyMember()
   if (authErr || !session) return { success: false, error: authErr ?? 'Forbidden' }
-
-  const parsed = patientLeadDetailsSchema.safeParse(data)
+  const parsed = patientLeadDetailsSchema.safeParse(Object.fromEntries(
+    Object.entries(data).map(([key, value]) => [key, value === null ? '' : value]),
+  ))
   if (!parsed.success) return { success: false, fieldErrors: zodErrorToFieldErrors(parsed.error) }
-  const agencyId = session.profile?.agency_id ?? null
-  if (!agencyId) return { success: false, error: 'No agency found for this user' }
-
-  try {
-    await withUserContext(session.user.id, session.profile?.role ?? '', agencyId, async () => {
-      const [lead] = await sql<{
-        id: string
-        converted_agency_id: string | null
-        converted_client_id: string | null
-        converted_at: string | null
-      }[]>`
-        SELECT id, converted_agency_id, converted_client_id, converted_at
-        FROM public.leads
-        WHERE id = ${leadId}::uuid AND agency_id = ${agencyId}::uuid AND lead_type = 'patient'
-        LIMIT 1
-      `
-      if (!lead) throw new Error('LEAD_NOT_FOUND')
-      if (leadIsConverted(lead)) throw new Error('LEAD_CONVERTED')
-      const [upserted] = await sql<{ id: string }[]>`
-        INSERT INTO public.patient_lead_details (
-          lead_id, poc_name, poc_phone, poc_relationship, poc_email, start_date, updated_at
-        ) VALUES (
-          ${leadId}::uuid, ${parsed.data.pocName || null}, ${parsed.data.pocPhone || null},
-          ${parsed.data.pocRelationship || null}, ${parsed.data.pocEmail || null},
-          ${parsed.data.startDate || null}::date, clock_timestamp()
-        )
-        ON CONFLICT (lead_id) DO UPDATE SET
-          poc_name = EXCLUDED.poc_name, poc_phone = EXCLUDED.poc_phone,
-          poc_relationship = EXCLUDED.poc_relationship, poc_email = EXCLUDED.poc_email,
-          start_date = EXCLUDED.start_date, updated_at = clock_timestamp()
-        RETURNING id
-      `
-      await sql`
-        INSERT INTO public.audit_log (agency_id, table_name, record_id, action, performed_by_user_id, details)
-        VALUES (${agencyId}::uuid, 'patient_lead_details', ${upserted.id}::uuid, 'UPSERT',
-          ${session.user.id}::uuid, ${sql.json({ lead_id: leadId, fields: ['contact', 'desired_start_date'] })}::jsonb)
-      `
-    })
-  } catch (error) {
-    if (error instanceof Error && error.message === 'LEAD_NOT_FOUND') return { success: false, error: 'Lead not found or not authorized' }
-    if (error instanceof Error && error.message === 'LEAD_CONVERTED') return { success: false, error: 'Converted leads are read-only' }
-    return { success: false, error: 'Unable to save lead contact details' }
-  }
-
-  revalidateLeadDetail(leadId)
-  return { success: true }
+  const result = await updateLead(leadId, { patientDetails: parsed.data })
+  return result.error ? { success: false, error: result.error, fieldErrors: result.fieldErrors } : { success: true }
 }
 
 export async function convertPatientLeadToClientAction(input: unknown) {

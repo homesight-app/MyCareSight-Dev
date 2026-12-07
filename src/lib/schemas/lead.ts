@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { phoneZodField, optionalEmailZodField } from '@/lib/validation'
+import { patientLeadDetailsSchema } from './patient-lead'
 
 export const leadFormSchema = z.object({
   contactFirstName: z.string().min(1, 'First name is required'),
@@ -20,11 +21,7 @@ export const leadFormSchema = z.object({
   notes: z.string().optional(),
   leadOwnerId: z.string().optional(),
   // Patient-context fields (optional, only submitted when leadType === 'patient')
-  pocName: z.string().optional(),
-  pocPhone: phoneZodField,
-  pocRelationship: z.string().optional(),
-  startDate: z.string().optional(),
-})
+}).extend(patientLeadDetailsSchema.shape)
 
 export type LeadFormData = z.infer<typeof leadFormSchema>
 
@@ -35,6 +32,8 @@ export const leadUpdateSchema = leadFormSchema.pick({ contactFirstName: true, co
   notes: z.string().nullable().optional(), source: z.string().nullable().optional(),
   leadOwnerId: z.uuid().nullable().optional(), assignedTo: z.uuid().nullable().optional(),
   convertedAgencyId: z.uuid().nullable().optional(),
+  stage: z.string().min(1, 'Choose a stage').optional(),
+  patientDetails: patientLeadDetailsSchema.optional(),
   price: z.number().finite().nullable().optional(), retainerAmount: z.number().finite().nullable().optional(),
   installments: z.number().int().nullable().optional(), installmentAmount: z.number().finite().nullable().optional(),
   retainerPaidDate: z.string().nullable().optional(), signedDate: z.string().nullable().optional(),

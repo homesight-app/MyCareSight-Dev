@@ -385,7 +385,7 @@ export async function getPatientByIdAndAgencyId(patientId: string, agencyId: str
         ${agencyBranchesEnabled()?sql`p.branch_id,`:sql``}
         ${options.tab==='overview'?sql`p.emergency_contact_name,p.emergency_phone,`:sql``}
         ${options.tab==='medical'?sql`p.primary_diagnosis,p.current_medications,p.allergies,`:sql``}
-        ${options.tab==='documents'?sql`p.documents`:sql`NULL::jsonb AS documents`}` : sql`p.*`},
+        NULL::jsonb AS documents` : sql`p.*`},
         ${agencyBranchesEnabled() ? sql`branch.name AS branch_name,` : sql``}
         ${options ? sql`'[]'::json AS patients_representatives` : sql`COALESCE(
           (

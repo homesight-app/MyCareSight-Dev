@@ -21,7 +21,7 @@ export type ManageableLead = {
   converted_at: string | null
 }
 
-export async function getManageableLead(leadId: string, actorId: string) {
+export async function getManageableLead(leadId: string, actorId: string, lockForMutation = false) {
   const rows = await sql<ManageableLead[]>`
     SELECT lead.id, lead.lead_type, lead.agency_id, lead.lead_owner_id, lead.converted_agency_id,
       lead.converted_client_id, lead.converted_at
@@ -43,6 +43,7 @@ export async function getManageableLead(leadId: string, actorId: string) {
         )
       )
     LIMIT 1
+    ${lockForMutation ? sql`FOR UPDATE OF lead` : sql``}
   `
   return rows[0] ?? null
 }
@@ -72,7 +73,7 @@ export async function getManageableLeadDocument(
   documentId: string,
   actorId: string,
 ) {
-  const lead = await getManageableLead(leadId, actorId)
+  const lead = await getManageableLead(leadId, actorId, true)
   if (!lead) return null
   const rows = await sql<LeadDocumentRecord[]>`
     SELECT id, lead_id, document_name, file_url, file_name, document_type, created_at

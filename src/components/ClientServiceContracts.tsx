@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, useCallback } from 'react'
 import { Pencil, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import DataTable, { type DataTableColumn } from '@/components/ui/DataTable'
@@ -21,7 +21,7 @@ const columns: DataTableColumn<ContractListRow>[] = [
   {key:'status',label:'Status',render:r=>r.status},
   {key:'phase',label:'Phase',sortable:true,render:r=>r.phase},
 ]
-export default function ClientServiceContracts({patientId,onChanged,onInteractionLockChange,nested = false}: {patientId:string;onChanged?:(created?:PatientServiceContractRow)=>Promise<void>;onInteractionLockChange?:(locked:boolean)=>void;nested?:boolean}) {
+export default function ClientServiceContracts({patientId,onChanged,onInteractionLockChange,nested = false,initialContractId}: {initialContractId?:string;patientId:string;onChanged?:(created?:PatientServiceContractRow)=>Promise<void>;onInteractionLockChange?:(locked:boolean)=>void;nested?:boolean}) {
   const [query,setQuery]=useState<ServiceContractListInput>({patientId,page:0,search:'',serviceType:'all',phase:'all',sort:'effective_date',dir:'desc',asOf:localDate()})
   const [search,setSearch]=useState(''), [refresh,setRefresh]=useState(0)
   const [data,setData]=useState<ContractListPage>({rows:[],totalCount:0,summary:[]})
@@ -47,11 +47,28 @@ export default function ClientServiceContracts({patientId,onChanged,onInteractio
     setRefresh(n=>n+1)
     try{await onChanged?.(created)}catch{toast.error('Contract saved. Refresh Schedule before making further changes.')}
   }
-  const open=async(row:ContractListRow)=>{
+  const editorRequest=useRef(0)
+  const editorRead=useRef<{key:string;promise:ReturnType<typeof readContractEditorAction>}|null>(null)
+  const invalidateEditor=useCallback(()=>{++editorRequest.current},[])
+  useEffect(()=>invalidateEditor,[invalidateEditor,patientId])
+  const open=useCallback(async(row:{id:string})=>{
+    const version=++editorRequest.current
+    const key=patientId+':'+row.id
+    if(editorRead.current?.key!==key)editorRead.current={key,promise:readContractEditorAction(patientId,row.id)}
+    const pending=editorRead.current.promise
     setBusy(true)
-    try{const result=await readContractEditorAction(patientId,row.id);if(!result.success){toast.error(result.error);return}setEditor({contract:result.data})}
-    catch{toast.error('Unable to open contract. Try again.')}finally{setBusy(false)}
-  }
+    try{const result=await pending;if(version!==editorRequest.current)return;if(!result.success){toast.error(result.error);return}setEditor({contract:result.data})}
+    catch{if(version===editorRequest.current)toast.error('Unable to open contract. Try again.')}finally{if(editorRead.current?.promise===pending)editorRead.current=null;if(version===editorRequest.current)setBusy(false)}
+  },[patientId])
+  const deepLink=useRef<string|null>(null)
+  useEffect(()=>{
+    if(!initialContractId)return
+    const key=patientId+':'+initialContractId
+    if(deepLink.current===key)return
+    deepLink.current=key
+    void open({id:initialContractId})
+    return()=>{deepLink.current=null}
+  },[initialContractId,patientId,open])
   const mutate=async(row:ContractListRow,operation:'active'|'inactive'|'delete')=>{
     if(operation==='delete'&&!window.confirm('Delete this contract permanently? This action cannot be undone.'))return
     setBusy(true)
@@ -77,6 +94,6 @@ export default function ClientServiceContracts({patientId,onChanged,onInteractio
         {label:'Set Inactive',hidden:row.status==='inactive',onClick:()=>void mutate(row,'inactive')},
         {label:'Delete Contract',icon:Trash2,destructive:true,onClick:()=>void mutate(row,'delete')},
       ]} loading={loading} error={error} onRetry={()=>setRefresh(v=>v+1)} disabled={busy||!!editor} emptyMessage="No contracts match these filters."/>
-    {editor&&<ClientContractEditor key={editor.contract?.id??'new'} patientId={patientId} contract={editor.contract} nested={nested} onClose={()=>setEditor(null)} onSaved={row=>{setEditor(null);void changed(editor.contract?undefined:row)}}/>}
+    {editor&&<ClientContractEditor key={editor.contract?.id??'new'} patientId={patientId} contract={editor.contract} nested={nested} onClose={()=>{setEditor(null);setRefresh(v=>v+1)}} onSaved={row=>{setEditor(null);void changed(editor.contract?undefined:row)}}/>}
   </section>
 }

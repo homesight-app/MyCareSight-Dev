@@ -2,6 +2,7 @@ type SigningStage = 'delegation-key' | 'sas-generation'
 const providerCodes = new Set([
   'AuthorizationPermissionMismatch', 'AuthorizationFailure', 'AuthenticationFailed',
   'AccountIsDisabled', 'ResourceNotFound', 'InvalidResourceName',
+  'BlobNotFound', 'ContainerNotFound', '22023', '42501', '42P01', '42703', '23514',
   'ENOTFOUND', 'EAI_AGAIN', 'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT',
   'SELF_SIGNED_CERT_IN_CHAIN', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'CERT_HAS_EXPIRED',
 ])

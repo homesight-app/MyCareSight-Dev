@@ -11,6 +11,8 @@ import { CACHE_TAG_AGENCY_CLIENT_DETAIL } from '@/lib/cache-tags'
 import { withClientCarePlanAccess } from '@/lib/repositories/client-care-plan-access'
 import { requireAgencyCapability } from '@/lib/feature-access'
 import {updatePersonalProfile} from '@/app/actions/users'
+import { zodErrorToFieldErrors } from '@/lib/validation'
+import { createPatientIncidentSchema } from '@/lib/schemas/patient-incidents'
 import { reportDatabaseDiagnostic } from '@/lib/observability/database-diagnostics'
 
 export type {
@@ -449,7 +451,9 @@ export async function insertAdls(...args: Parameters<typeof q.insertAdls>) {
 }
 
 export async function insertIncident(...args: Parameters<typeof q.insertIncident>) {
-  return ctx(() => q.insertIncident(...args), { allowedRoles: PLATFORM_OR_AGENCY_MANAGER_ROLES })
+  const parsed=createPatientIncidentSchema.safeParse(args[0])
+  if(!parsed.success)return {data:null,error:new Error('Check the incident details.'),fieldErrors:zodErrorToFieldErrors(parsed.error)}
+  return ctx(() => q.insertIncident(parsed.data), { allowedRoles: PLATFORM_OR_AGENCY_MANAGER_ROLES })
 }
 
 export async function insertPatient(...args: Parameters<typeof q.insertPatient>) {
@@ -485,7 +489,8 @@ export async function replaceSchedules(...args: Parameters<typeof managerSchedul
 }
 
 export async function updateIncident(...args: Parameters<typeof q.updateIncident>) {
-  return ctx(() => q.updateIncident(...args), { allowedRoles: PLATFORM_OR_AGENCY_MANAGER_ROLES })
+  void args
+  return {data:null,error:new Error('Use the verified incident attachment action.')}
 }
 
 export async function updatePatient(...args: Parameters<typeof q.updatePatient>) {

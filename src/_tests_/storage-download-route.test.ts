@@ -2,7 +2,7 @@
 import { GET, HEAD } from '@/app/api/storage/download/route'
 import { withUserContext } from '@/db'
 import { getSession } from '@/lib/auth'
-import { auditStoredObjectAccess, authorizeStoredObject } from '@/lib/storage/authorization'
+import { auditStoredObjectAccess, authorizeStoredObject, authorizeClientDocument } from '@/lib/storage/authorization'
 import { downloadFile, getFileMetadata } from '@/lib/storage/client'
 import { STORAGE_DOWNLOAD_MAX_BYTES, STORAGE_UPLOAD_MAX_BYTES } from '@/lib/storage/contracts'
 
@@ -15,6 +15,7 @@ jest.mock('@/db', () => ({
 }))
 jest.mock('@/lib/storage/authorization', () => ({
   authorizeStoredObject: jest.fn(),
+  authorizeClientDocument: jest.fn(),
   auditStoredObjectAccess: jest.fn(),
 }))
 jest.mock('@/lib/storage/client', () => ({ downloadFile: jest.fn(), getFileMetadata: jest.fn() }))
@@ -61,6 +62,9 @@ test('HEAD denies unauthenticated or unregistered access before checking provide
   expect((await HEAD(request)).status).toBe(404)
   expect(getFileMetadata).not.toHaveBeenCalled()
   expect(downloadFile).not.toHaveBeenCalled()
+  expect(auditStoredObjectAccess).toHaveBeenCalledWith(USER_ID, {
+    agencyId: '00000000-0000-4000-8000-000000000003', recordId: USER_ID, tableName: 'user_profiles',
+  }, 'ACCESS_DENIED')
 })
 
 test('HEAD fails closed on metadata or audit failure and never includes an error body', async () => {
@@ -135,4 +139,20 @@ test('rejects missing authentication, invalid input, unregistered objects, and s
 
   jest.mocked(downloadFile).mockResolvedValueOnce(null)
   expect((await GET(new Request('https://uat.example.test/api/storage/download?bucket=lead-documents&path=x'))).status).toBe(503)
+})
+
+
+test('library downloads resolve the authorized ID and ignore caller-supplied storage locations',async()=>{
+  jest.mocked(authorizeClientDocument).mockResolvedValueOnce({recordId:RECORD_ID,agencyId:'00000000-0000-4000-8000-000000000003',tableName:'client_document_files',downloadFileName:'Synthetic incident.pdf',bucket:'patient-documents',path:'synthetic/authorized.pdf'})
+  const response=await GET(new Request('https://uat.example.test/api/storage/download?documentId='+RECORD_ID+'&bucket=lead-documents&path=synthetic-forged.pdf'))
+  expect(response.status).toBe(200)
+  expect(downloadFile).toHaveBeenCalledWith('patient-documents','synthetic/authorized.pdf',STORAGE_DOWNLOAD_MAX_BYTES)
+  expect(authorizeStoredObject).not.toHaveBeenCalled()
+  expect(auditStoredObjectAccess).toHaveBeenCalledWith(USER_ID,expect.objectContaining({tableName:'client_document_files'}),'DOWNLOAD')
+})
+
+test('a missing, removed or unauthorized library ID never returns document bytes',async()=>{
+  jest.mocked(authorizeClientDocument).mockResolvedValueOnce(null)
+  expect((await GET(new Request('https://uat.example.test/api/storage/download?documentId='+RECORD_ID))).status).toBe(404)
+  expect(downloadFile).not.toHaveBeenCalled()
 })

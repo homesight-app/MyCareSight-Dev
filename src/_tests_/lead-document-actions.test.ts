@@ -12,8 +12,10 @@ import {
   insertLeadDocument,
 } from '@/lib/repositories/lead-documents'
 import { commitLeadDocumentUploadAction, deleteLeadDocumentAction } from '@/app/actions/leads'
+import { lockClientDocumentUpload, registeredClientDocumentUpload } from '@/lib/repositories/client-documents'
 
 jest.mock('server-only', () => ({}), { virtual: true })
+jest.mock('@/lib/repositories/client-documents',()=>({lockClientDocumentUpload:jest.fn(),registeredClientDocumentUpload:jest.fn()}))
 jest.mock('next/cache', () => ({ revalidatePath: jest.fn() }))
 jest.mock('@/lib/auth', () => ({ getSession: jest.fn() }))
 jest.mock('@/db', () => ({
@@ -51,6 +53,7 @@ const document = {
 
 beforeEach(() => {
   jest.clearAllMocks()
+  jest.mocked(registeredClientDocumentUpload).mockResolvedValue(false)
   jest.mocked(getSession).mockResolvedValue({
     user: { id: userId },
     profile: { role: 'company_owner', agency_id: agencyId },
@@ -102,6 +105,9 @@ test('commits a signed upload for an authorized same-agency manager', async () =
     size: 1024,
   })
   expect(result).toEqual({ error: null, doc: document })
+  expect(getManageableLead).toHaveBeenCalledWith(leadId,userId,true)
+  expect(jest.mocked(getManageableLead).mock.invocationCallOrder[0]).toBeLessThan(jest.mocked(lockClientDocumentUpload).mock.invocationCallOrder[0])
+  expect(jest.mocked(lockClientDocumentUpload).mock.invocationCallOrder[0]).toBeLessThan(jest.mocked(insertLeadDocument).mock.invocationCallOrder[0])
   expect(insertLeadDocument).toHaveBeenCalledWith(expect.objectContaining({ leadId, path, uploadedBy: userId }))
   expect(q.insertAuditLog).toHaveBeenCalledWith(expect.objectContaining({
     agency_id: agencyId,
@@ -120,6 +126,13 @@ test('rejects a mismatched signed object path before writing metadata', async ()
     size: 1024,
   })
   expect(result.error).toBe('Invalid document upload')
+  expect(insertLeadDocument).not.toHaveBeenCalled()
+})
+
+test('replayed lead uploads cannot duplicate a committed attachment',async()=>{
+  jest.mocked(registeredClientDocumentUpload).mockResolvedValueOnce(true)
+  const result=await commitLeadDocumentUploadAction({leadId,upload:{path,cleanupToken:'synthetic-token'},name:'Synthetic proposal',originalFileName:'synthetic.pdf',documentType:'Proposal',size:1024})
+  expect(result.error).toBe('Could not save document metadata')
   expect(insertLeadDocument).not.toHaveBeenCalled()
 })
 

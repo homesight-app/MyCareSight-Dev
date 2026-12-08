@@ -5,12 +5,14 @@ import { findAgencyDocumentUpload, lockAgencyDocumentUpload } from '@/lib/reposi
 import {
   auditStoredObjectAccess,
   authorizeStoredObject,
+  authorizeClientDocument,
   authorizeStorageUpload,
   STORAGE_BUCKET,
 } from '@/lib/storage/authorization'
 
 jest.mock('server-only', () => ({}), { virtual: true })
 jest.mock('@/lib/auth', () => ({ getSession: jest.fn() }))
+jest.mock('@/lib/feature-access',()=>({assertAgencyCapability:jest.fn()}))
 
 let db: PGlite
 
@@ -62,7 +64,8 @@ beforeAll(async () => {
     CREATE TABLE license_documents(id uuid PRIMARY KEY, license_id uuid, document_url text);
     CREATE TABLE caregiver_credentials(id uuid PRIMARY KEY, agency_id uuid, caregiver_member_id uuid, user_id uuid, document_url text);
     CREATE TABLE patients(id uuid PRIMARY KEY, agency_id uuid, documents jsonb);
-    CREATE TABLE patient_incidents(id uuid PRIMARY KEY, patient_id uuid, file_path text);
+    CREATE TABLE client_document_files(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,storage_bucket text,storage_path text,file_name text,removed_at timestamptz);
+    CREATE TABLE patient_incidents(id uuid PRIMARY KEY, patient_id uuid, file_path text, file_name text);
     CREATE TABLE license_requirement_templates(id uuid PRIMARY KEY, file_url text);
     CREATE TABLE playbook_templates(id uuid PRIMARY KEY, file_url text);
     CREATE TABLE license_requirements(id uuid PRIMARY KEY);
@@ -80,7 +83,7 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   await db.exec(`
-    TRUNCATE audit_log, agency_documents, agencies, lead_documents, leads, playbooks, license_requirements, playbook_templates, license_requirement_templates, patient_incidents,
+    TRUNCATE client_document_files,audit_log, agency_documents, agencies, lead_documents, leads, playbooks, license_requirements, playbook_templates, license_requirement_templates, patient_incidents,
       patients, caregiver_credentials, license_documents, licenses, application_documents,
       applications, caregiver_members, user_agency_roles, user_profiles;
   `)
@@ -89,7 +92,7 @@ beforeEach(async () => {
   await db.query(`INSERT INTO applications VALUES ($1,$2,NULL,$3,NULL)`, [APP, AGENCY, OWNER])
   await db.query(`INSERT INTO application_documents VALUES ($1,$2,'applications/synthetic.pdf')`, [APP_DOC, APP])
   await db.query(`INSERT INTO patients VALUES ($1,$2,$3::jsonb)`, [PATIENT, AGENCY, JSON.stringify([{ path: 'patients/synthetic.pdf' }])])
-  await db.query(`INSERT INTO patient_incidents VALUES ($1,$2,NULL)`, [INCIDENT, PATIENT])
+  await db.query(`INSERT INTO patient_incidents(id,patient_id,file_path) VALUES ($1,$2,NULL)`, [INCIDENT, PATIENT])
   await db.query(`INSERT INTO caregiver_members(id,agency_id,user_id,status) VALUES ($1,$2,$3,'active')`, [CAREGIVER, AGENCY, STAFF])
   await db.query(`INSERT INTO licenses VALUES ($1,$2,$3)`, [LICENSE, AGENCY, OWNER])
   await db.query(`INSERT INTO license_requirement_templates VALUES ($1,'templates/synthetic.pdf')`, [TEMPLATE])
@@ -156,6 +159,27 @@ test('the upload repository locks and reads one exact agency/object without leak
 })
 
 afterAll(async () => { await db.close() })
+
+test('document IDs resolve only safe registered paths for active authorized members', async () => {
+  const documentId = id(90)
+  await db.query(`INSERT INTO client_document_files VALUES ($1,$2,$3,'patient-documents','patients/synthetic.pdf','Synthetic.pdf',NULL)`, [documentId, AGENCY, PATIENT])
+  expect(await authorizeClientDocument(documentId)).toMatchObject({ recordId: documentId, path: 'patients/synthetic.pdf' })
+  login(OTHER)
+  expect(await authorizeClientDocument(documentId)).toBeNull()
+  login(OWNER)
+  await db.query(`UPDATE user_agency_roles SET status='inactive' WHERE user_id=$1`, [OWNER])
+  expect(await authorizeClientDocument(documentId)).toBeNull()
+  await db.query(`UPDATE user_agency_roles SET status='active' WHERE user_id=$1`, [OWNER])
+  await db.query(`UPDATE client_document_files SET storage_path='../unsafe.pdf' WHERE id=$1`, [documentId])
+  expect(await authorizeClientDocument(documentId)).toBeNull()
+  expect(await authorizeClientDocument('not-a-document-id')).toBeNull()
+})
+
+test('denied storage access retains only operation and identifier audit evidence', async () => {
+  await auditStoredObjectAccess(OWNER, { agencyId: AGENCY, recordId: id(90), tableName: 'client_document_files' }, 'ACCESS_DENIED')
+  const result = await db.query(`SELECT action,details FROM audit_log WHERE performed_by_user_id=$1`, [OWNER])
+  expect(result.rows).toEqual([{ action: 'ACCESS_DENIED', details: { operation: 'ACCESS_DENIED' } }])
+})
 
 test('authorizes an exact application document for its owner and platform admin', async () => {
   expect(await authorizeStoredObject(STORAGE_BUCKET.APPLICATION, 'applications/synthetic.pdf')).toEqual({
@@ -324,4 +348,14 @@ test('limits reference-template uploads to platform admins', async () => {
     bucket: STORAGE_BUCKET.LICENSE_TEMPLATES,
     pathPrefix: `playbooks/${PLAYBOOK}/`,
   })
+})
+
+
+test.each(['null', JSON.stringify('legacy-encoded-value'), '{}'])('incident reads do not fail on unrelated non-array JSON: %s', async documents => {
+  await db.query('UPDATE patients SET documents=$1::jsonb WHERE id=$2', [documents, PATIENT])
+  await db.query('UPDATE patient_incidents SET file_path=$1,file_name=$2 WHERE id=$3', ['synthetic/incident.pdf','Synthetic incident.pdf', INCIDENT])
+  expect(await authorizeStoredObject(STORAGE_BUCKET.PATIENT,'synthetic/incident.pdf')).toEqual({recordId:INCIDENT,agencyId:AGENCY,tableName:'patient_incidents',downloadFileName:'Synthetic incident.pdf'})
+  expect(await authorizeStoredObject(STORAGE_BUCKET.PATIENT,'synthetic/missing.pdf')).toBeNull()
+  login(OTHER)
+  expect(await authorizeStoredObject(STORAGE_BUCKET.PATIENT,'synthetic/incident.pdf')).toBeNull()
 })

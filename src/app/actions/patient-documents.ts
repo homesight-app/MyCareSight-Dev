@@ -1,5 +1,6 @@
 'use server'
 
+import { lockClientDocumentUpload } from '@/lib/repositories/client-documents'
 import { randomUUID } from 'node:crypto'
 import { revalidatePath } from 'next/cache'
 import { getSession } from '@/lib/auth'
@@ -45,6 +46,7 @@ export async function commitPatientDocumentUploadAction(
       SELECT agency_id, documents FROM patients WHERE id = ${patientId} LIMIT 1 FOR UPDATE
     `
     if (!row || row.agency_id !== claim.agencyId) return null
+    await lockClientDocumentUpload(upload.path)
 
     const current = readPatientDocuments(row.documents)
     if (current.some((doc) => doc.path === upload.path)) return null

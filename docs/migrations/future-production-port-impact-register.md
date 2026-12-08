@@ -1,5 +1,7 @@
 # Future production port impact register
 
+2026-12-07 feature addendum: managed migration 057 adds normalized client-document metadata, synchronizes existing client/incident/lead uploads and supports service-contract attachments. Existing blobs remain in their private Azure locations; no source-object copy or container move is part of this feature. Apply through the normal verified target runner/workflow. Retain the registry after new uploads; a JSON-only UI rollback would hide normalized attachments. See [client document design and acceptance](../plans/client-document-library.md). This addendum does not authorize a production data import or deployment; the historical migration context below is not fresh evidence of any environment's current state.
+
 Status: tracking artifact only. This document records UAT changes that a future, separately approved production migration must reconcile. It does not authorize production access, data copying, credential changes, a production freeze, or cutover work.
 
 Production currently remains on Supabase and Vercel in its separate repository. The current MyCareSight-Dev repository, Neon branches, Azure Storage accounts, and migration scripts contain synthetic/non-PHI data only.

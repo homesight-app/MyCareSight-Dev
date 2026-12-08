@@ -1,7 +1,6 @@
 import 'server-only'
 import * as q from '@/lib/supabase/query'
 import { getCachedNonSkilledTasks } from '@/lib/server-cache/reference-lists'
-import { getConvertedLeadDocumentsForPatient } from '@/lib/repositories/lead-documents'
 import { getAgencyAllowedCapabilities } from '@/lib/feature-access'
 import { isCareOperationsClientTab } from '@/lib/constants/feature-keys'
 
@@ -95,9 +94,7 @@ async function loadAgencyClientDetailBundleUncached(
         })
       : Promise.resolve([]),
     needsSkilled ? dataOrThrow(q.getTaskCatalogSkilledTasks(), []) : Promise.resolve([]),
-    requestedTab === 'documents'
-      ? getConvertedLeadDocumentsForPatient(patientId, agencyId)
-      : Promise.resolve([]),
+    Promise.resolve([]),
   ])
 
   return {

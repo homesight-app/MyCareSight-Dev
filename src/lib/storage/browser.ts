@@ -26,14 +26,21 @@ export async function uploadStoredFile(
 }
 
 export async function cleanupStoredFile(upload: StoredFileUpload): Promise<void> {
+  await cleanupStoredFileWithResult(upload)
+}
+
+/** Preserve the original best-effort API while allowing safe upload retry decisions. */
+export async function cleanupStoredFileWithResult(upload: StoredFileUpload): Promise<'removed' | 'attached' | 'unavailable'> {
   try {
-    await fetch('/api/storage/upload', {
+    const response = await fetch('/api/storage/upload', {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(upload),
     })
+    return response.ok ? 'removed' : response.status === 409 ? 'attached' : 'unavailable'
   } catch {
     // Cleanup is best-effort; the upload remains auditable for operational repair.
+    return 'unavailable'
   }
 }
 
@@ -52,6 +59,16 @@ export async function fetchStoredFile(bucket: StorageBucket, path: string): Prom
 /** Save authorized bytes with the feature's existing filename; never fetch a provider URL. */
 export async function saveStoredFile(bucket: StorageBucket, path: string, filename: string): Promise<void> {
   const blob = await fetchStoredFile(bucket, path)
+  saveDownloadedBlob(blob, filename)
+}
+
+export async function saveClientDocument(documentId: string, filename: string): Promise<void> {
+  const response = await fetch(`/api/storage/download?${new URLSearchParams({ documentId })}`, { cache: 'no-store' })
+  if (!response.ok) throw new Error(await responseError(response, 'Unable to download document'))
+  saveDownloadedBlob(await response.blob(), filename)
+}
+
+function saveDownloadedBlob(blob: Blob, filename: string): void {
   const objectUrl = URL.createObjectURL(blob)
   const anchor = document.createElement('a')
   try {

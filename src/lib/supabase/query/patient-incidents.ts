@@ -84,7 +84,8 @@ export async function updateIncident(
 /** Delete an incident by id. */
 export async function deleteIncident(id: string) {
   try {
-    await sql`DELETE FROM patient_incidents WHERE id = ${id}`
+    const removed=await sql`DELETE FROM patient_incidents WHERE id = ${id} RETURNING id`
+    if(!removed.length)throw new Error('Incident not found or not authorized')
     return { data: null, error: null }
   } catch (err) {
     return { data: null, error: pgError(err) }

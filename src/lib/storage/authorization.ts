@@ -3,6 +3,7 @@ import 'server-only'
 import sql from '@/db'
 import { getSession } from '@/lib/auth'
 import { STORAGE_BUCKET, type StorageBucket, type UploadPurpose } from './contracts'
+import { assertAgencyCapability } from '@/lib/feature-access'
 
 export { STORAGE_BUCKET }
 export type { StorageBucket }
@@ -116,18 +117,38 @@ export async function authorizeStoredObject(
   }
 
   if (bucket === STORAGE_BUCKET.PATIENT) {
+    const registered = await sql<(AuthorizedObject & { removedAt: string | null })[]>`
+      SELECT f.id AS "recordId", f.agency_id AS "agencyId", 'client_document_files'::text AS "tableName",
+        f.file_name AS "downloadFileName", f.removed_at AS "removedAt"
+      FROM public.client_document_files f JOIN public.patients p ON p.id=f.patient_id AND p.agency_id=f.agency_id
+      WHERE f.storage_bucket=${bucket} AND f.storage_path=${path}
+        AND (${actor.role} IN ('admin','expert') OR ${agencyAccess(actor,sql`f.agency_id`)}) LIMIT 1
+    `
+    if (registered[0]) {
+      const { removedAt, ...object } = registered[0]
+      return removedAt ? null : object
+    }
+    // An incident attachment must not depend on the shape of unrelated document JSON.
+    const incidents = await sql<AuthorizedObject[]>`
+      SELECT incident.id AS "recordId", patient.agency_id AS "agencyId",
+        'patient_incidents'::text AS "tableName",
+        COALESCE(NULLIF(incident.file_name, ''), 'incident-report') AS "downloadFileName"
+      FROM public.patient_incidents incident
+      JOIN public.patients patient ON patient.id = incident.patient_id
+      WHERE incident.file_path = ${path}
+        AND (${actor.role} IN ('admin', 'expert') OR ${agencyAccess(actor, sql`patient.agency_id`)})
+      LIMIT 1
+    `
+    if (incidents[0]) return incidents[0]
     const rows = await sql<AuthorizedObject[]>`
       SELECT patient.id AS "recordId", patient.agency_id AS "agencyId",
         'patients'::text AS "tableName"
       FROM public.patients patient
       WHERE (
         EXISTS (
-          SELECT 1 FROM jsonb_array_elements(COALESCE(patient.documents, '[]'::jsonb)) document
+          SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(patient.documents) = 'array'
+            THEN patient.documents ELSE '[]'::jsonb END) document
           WHERE document->>'path' = ${path}
-        )
-        OR EXISTS (
-          SELECT 1 FROM public.patient_incidents incident
-          WHERE incident.patient_id = patient.id AND incident.file_path = ${path}
         )
       )
       AND (
@@ -204,10 +225,25 @@ export async function authorizeStoredObject(
   return null
 }
 
+/** Resolve a library ID inside the existing actor/RLS download boundary. */
+export async function authorizeClientDocument(documentId:string):Promise<(AuthorizedObject & {bucket:StorageBucket;path:string})|null> {
+  if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(documentId))return null
+  const session=await getSession();if(!session)return null
+  const [actor]=await sql<Actor[]>`SELECT id,role FROM public.user_profiles WHERE id=${session.user.id}::uuid AND is_active=true`
+  if(!actor)return null
+  const [row]=await sql<(AuthorizedObject & {bucket:StorageBucket;path:string})[]>`
+    SELECT f.id AS "recordId",f.agency_id AS "agencyId",'client_document_files'::text AS "tableName",
+      f.file_name AS "downloadFileName",f.storage_bucket AS bucket,f.storage_path AS path
+    FROM public.client_document_files f JOIN public.patients p ON p.id=f.patient_id AND p.agency_id=f.agency_id
+    WHERE f.id=${documentId}::uuid AND f.removed_at IS NULL
+      AND (${actor.role} IN ('admin','expert') OR ${agencyAccess(actor,sql`f.agency_id`)}) LIMIT 1`
+    return row && validObjectPath(row.path) ? row : null
+}
+
 export async function auditStoredObjectAccess(
   actorId: string,
   object: AuthorizedObject,
-  operation: 'SIGNED_URL' | 'DOWNLOAD' | 'METADATA' | 'UPLOAD' | 'DELETE'
+  operation: 'SIGNED_URL' | 'DOWNLOAD' | 'METADATA' | 'UPLOAD' | 'DELETE' | 'ACCESS_DENIED'
 ) {
   await sql`
     INSERT INTO public.audit_log
@@ -216,7 +252,7 @@ export async function auditStoredObjectAccess(
       ${object.agencyId}::uuid,
       ${object.tableName},
       ${object.recordId}::uuid,
-      ${operation === 'DELETE' ? 'DELETE' : operation === 'UPLOAD' ? 'CREATE' : 'READ'},
+      ${operation === 'ACCESS_DENIED' ? 'ACCESS_DENIED' : operation === 'DELETE' ? 'DELETE' : operation === 'UPLOAD' ? 'CREATE' : 'READ'},
       ${actorId}::uuid,
       ${JSON.stringify({ operation })}::jsonb
     )
@@ -289,6 +325,17 @@ export async function authorizeStorageUpload(
     } : null
   }
 
+  if (purpose === 'client-contract-document') {
+    const [row]=await sql<{agencyId:string;patientId:string}[]>`
+      SELECT c.agency_id AS "agencyId",c.patient_id AS "patientId" FROM public.patient_service_contracts c
+      JOIN public.patients p ON p.id=c.patient_id AND p.agency_id=c.agency_id
+      WHERE c.id=${resourceId}::uuid AND c.contract_type<>'weekly_hours'
+        AND ${actor.role} IN ('company_owner','care_coordinator') AND ${agencyAccess(actor,sql`c.agency_id`)} LIMIT 1`
+    if(!row)return null
+    await assertAgencyCapability(row.agencyId,'client_management')
+    return {agencyId:row.agencyId,recordId:resourceId,tableName:'patient_service_contracts',bucket:STORAGE_BUCKET.PATIENT,
+      pathPrefix:row.patientId+'/contracts/'+resourceId+'/'}
+  }
   if (purpose === 'patient-document') {
     const rows = await sql<{ agencyId: string }[]>`
       SELECT patient.agency_id AS "agencyId"

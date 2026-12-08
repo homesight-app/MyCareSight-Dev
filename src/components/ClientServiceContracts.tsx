@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useRef, useState, useCallback } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, useCallback } from 'react'
 import { Download, Pencil, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import DataTable, { type DataTableColumn } from '@/components/ui/DataTable'
@@ -8,6 +8,9 @@ import ClientContractEditor from '@/components/ClientContractEditor'
 import ClientDocumentLibrary from '@/components/ClientDocumentLibrary'
 import Modal from '@/components/Modal'
 import Button from '@/components/ui/PrimaryButton'
+import { listClientDocumentsAction } from '@/app/actions/client-documents'
+import { saveClientDocument } from '@/lib/storage/browser'
+import type { ClientDocumentPage } from '@/lib/client-documents'
 import { listClientContractsAction, readContractEditorAction, changeClientContractAction } from '@/app/actions/client-contracts'
 import type { ContractListPage, ContractListRow } from '@/lib/repositories/client-contract-list'
 import type { PatientServiceContractRow } from '@/lib/repositories/patient-service-contracts'
@@ -30,7 +33,8 @@ export default function ClientServiceContracts({patientId,onChanged,onInteractio
   const [data,setData]=useState<ContractListPage>({rows:[],totalCount:0,summary:[]})
   const [loading,setLoading]=useState(true), [error,setError]=useState<string|null>(null), [busy,setBusy]=useState(false)
   const [editor,setEditor]=useState<{contract:PatientServiceContractRow|null}|null>(null)
-  const [documents,setDocuments]=useState<ContractListRow|null>(null)
+  const [documents,setDocuments]=useState<{row:ContractListRow;page:ClientDocumentPage}|null>(null)
+  const [downloadingId,setDownloadingId]=useState<string|null>(null)
   const [documentsLocked,setDocumentsLocked]=useState(false)
   const request=useRef<{key:string;promise:ReturnType<typeof listClientContractsAction>}|null>(null)
   useEffect(()=>{onInteractionLockChange?.(busy||!!editor||!!documents);return()=>onInteractionLockChange?.(false)},[busy,editor,documents,onInteractionLockChange])
@@ -80,13 +84,47 @@ export default function ClientServiceContracts({patientId,onChanged,onInteractio
     try{const result=await changeClientContractAction(row.id,operation);if(!result.success){toast.error(result.error);return}await changed()}
     catch{toast.error('Unable to confirm this change. Refresh contracts before retrying.')}finally{setBusy(false)}
   }
+  const downloadRequest=useRef(0), downloadInFlight=useRef(false)
+  const downloadScope=useRef(patientId)
+  useLayoutEffect(()=>{
+    if(downloadScope.current===patientId)return
+    downloadScope.current=patientId
+    ++downloadRequest.current;downloadInFlight.current=false
+    setBusy(false);setDownloadingId(null);setDocuments(null)
+  },[patientId])
+  useEffect(()=>()=>{++downloadRequest.current;downloadInFlight.current=false},[patientId])
+  const downloadContract=async(row:ContractListRow)=>{
+    if(downloadInFlight.current||busy||editor||documents)return
+    downloadInFlight.current=true
+    const version=++downloadRequest.current
+    setBusy(true);setDownloadingId(row.id)
+    try{
+      const result=await listClientDocumentsAction({patientId,contractId:row.id,page:0,search:'',source:'contract',type:'all',sort:'uploaded',dir:'desc'})
+      if(version!==downloadRequest.current)return
+      if(!result.success){toast.error(result.error);return}
+      if(result.data.totalCount===0){toast.info('No documents are attached to this contract.');return}
+      if(result.data.totalCount===1&&result.data.rows.length===1){
+        const file=result.data.rows[0]
+        await saveClientDocument(file.id,file.file_name)
+      }else if(result.data.totalCount>1){
+        setDocuments({row,page:result.data})
+      }else{
+        toast.error('Unable to confirm the contract documents. Refresh and try again.')
+      }
+    }catch{
+      if(version===downloadRequest.current)toast.error('Unable to download this document. Retry or contact your administrator if the problem continues.')
+    }finally{
+      if(version===downloadRequest.current){downloadInFlight.current=false;setBusy(false);setDownloadingId(null)}
+    }
+  }
   return <section className="space-y-4" aria-label="Service Contracts">
     <div><h2 className="text-lg font-semibold">Service Contracts</h2><p className="text-sm text-gray-500">Manage billing contracts, weekly hours and contract history.</p></div>
     <p className="text-sm text-gray-500">Contracts may overlap. Weekly hours apply separately to each contract; any overall client cap still applies.</p>
     <DataTable label="Client service contracts" entityLabel="contracts" rows={data.rows} columns={[...columns, {
-      key:'documents',label:'Documents',className:'whitespace-nowrap',render:row=><Button type="button" variant="secondary" size="sm" icon={Download}
+      key:'documents',label:'Download',className:'w-12 text-right whitespace-nowrap',render:row=><Button type="button" variant="ghost" size="sm" icon={Download} iconOnly
+        className="hover:text-info hover:bg-info-subtle" title="Download contract documents"
         aria-label={`Download documents for ${name(row)}`} disabled={busy||!!editor||!!documents}
-        onClick={()=>setDocuments(row)}>Download documents</Button>,
+        loading={downloadingId===row.id} onClick={()=>void downloadContract(row)} />,
     }]} getRowKey={r=>r.id} getRowLabel={name}
       pagination={{page:query.page,pageSize:25,totalCount:data.totalCount,onPageChange:page=>setQuery(p=>p.page===page?p:{...p,page})}}
       search={{value:search,onChange:setSearch,label:'Search contracts',placeholder:'Search contracts…'}}
@@ -103,8 +141,8 @@ export default function ClientServiceContracts({patientId,onChanged,onInteractio
         {label:'Set Inactive',hidden:row.status==='inactive',onClick:()=>void mutate(row,'inactive')},
         {label:'Delete Contract',icon:Trash2,destructive:true,onClick:()=>void mutate(row,'delete')},
       ]} loading={loading} error={error} onRetry={()=>setRefresh(v=>v+1)} disabled={busy||!!editor||!!documents} emptyMessage="No contracts match these filters."/>
-    {documents&&<Modal isOpen title="Download contract documents" subtitle={name(documents)} size="xl" lockBodyScroll={!nested} closeOnEscape={!documentsLocked} onClose={()=>{if(!documentsLocked)setDocuments(null)}}>
-      <ClientDocumentLibrary key={documents.id} patientId={patientId} contractId={documents.id} allowUpload={false} nested onInteractionLockChange={setDocumentsLocked} />
+    {documents&&<Modal isOpen title="Download contract documents" subtitle={name(documents.row)} size="xl" lockBodyScroll={!nested} closeOnEscape={!documentsLocked} onClose={()=>{if(!documentsLocked)setDocuments(null)}}>
+      <ClientDocumentLibrary key={documents.row.id} patientId={patientId} contractId={documents.row.id} initialPage={documents.page} allowUpload={false} nested onInteractionLockChange={setDocumentsLocked} />
     </Modal>}
     {editor&&<ClientContractEditor key={editor.contract?.id??'new'} patientId={patientId} contract={editor.contract} nested={nested} onClose={()=>{setEditor(null);setRefresh(v=>v+1)}} onSaved={row=>{setEditor(null);void changed(editor.contract?undefined:row)}}/>}
   </section>

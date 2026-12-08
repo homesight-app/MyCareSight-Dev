@@ -9,13 +9,18 @@ import {
 } from '@/lib/repositories/client-documents'
 import { commitClientDocumentSchema } from '@/lib/schemas/client-documents'
 import { zodErrorToFieldErrors } from '@/lib/validation'
+import { CLIENT_DOCUMENT_DATABASE_UPDATE_MESSAGE } from '@/lib/client-documents'
+import { isMissingStorageRelationError, reportReadFailure } from '@/lib/storage/diagnostics'
 export async function listClientDocumentsAction(input: unknown) {
   try {
     return { success: true as const, data: await readClientDocumentPage(input) }
-  } catch {
+  } catch (error) {
+    reportReadFailure('document-list', error)
     return {
       success: false as const,
-      error: 'Unable to load documents. Check your access and try again.',
+      error: isMissingStorageRelationError(error)
+        ? CLIENT_DOCUMENT_DATABASE_UPDATE_MESSAGE
+        : 'Unable to load documents. Check your access and try again.',
     }
   }
 }

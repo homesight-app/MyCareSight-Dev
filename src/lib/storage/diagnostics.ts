@@ -31,7 +31,12 @@ export function reportSigningFailure(stage: SigningStage, error: unknown): void 
   console.error('[storage] Signed URL failed', { stage, ...safeFailureDetails(error) })
 }
 
-export function reportReadFailure(stage: 'blob-properties' | 'blob-download' | 'source-session' | 'record-authorization' | 'read-audit', error: unknown): void {
+/** Distinguish a missing database relation without exposing the provider error text. */
+export function isMissingStorageRelationError(error: unknown): boolean {
+  return safeFailureDetails(error).code === '42P01'
+}
+
+export function reportReadFailure(stage: 'blob-properties' | 'blob-download' | 'source-session' | 'record-authorization' | 'read-audit' | 'document-list', error: unknown): void {
   console.error('[storage] Read failed', { stage, ...safeFailureDetails(error) })
 }
 

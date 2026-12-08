@@ -1,4 +1,6 @@
 export type ClientDocumentSource = 'client' | 'lead' | 'incident' | 'contract'
+export const CLIENT_DOCUMENT_DATABASE_UPDATE_MESSAGE =
+  'Documents are temporarily unavailable. Ask your administrator to complete the database update.'
 export const CLIENT_DOCUMENT_SOURCE_LABELS: Record<ClientDocumentSource, string> = {
   client: 'Documents',
   lead: 'Lead',

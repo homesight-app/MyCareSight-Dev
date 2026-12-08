@@ -5,6 +5,7 @@ import { getSession } from '@/lib/auth'
 import { auditStoredObjectAccess, authorizeStoredObject, authorizeClientDocument } from '@/lib/storage/authorization'
 import { downloadFile, getFileMetadata } from '@/lib/storage/client'
 import { STORAGE_DOWNLOAD_MAX_BYTES, STORAGE_UPLOAD_MAX_BYTES } from '@/lib/storage/contracts'
+import { CLIENT_DOCUMENT_DATABASE_UPDATE_MESSAGE } from '@/lib/client-documents'
 
 jest.mock('server-only', () => ({}), { virtual: true })
 jest.mock('@/lib/auth', () => ({ getSession: jest.fn() }))
@@ -23,6 +24,18 @@ jest.mock('@/lib/storage/client', () => ({ downloadFile: jest.fn(), getFileMetad
 const USER_ID = '00000000-0000-4000-8000-000000000001'
 const RECORD_ID = '00000000-0000-4000-8000-000000000002'
 const PATH = 'lead-id/generated-object-id.pdf'
+
+test('missing database relations fail closed as unavailable before any blob read', async () => {
+  const log = jest.spyOn(console, 'error').mockImplementation(() => {})
+  try {
+    jest.mocked(authorizeStoredObject).mockRejectedValueOnce({ code: '42P01', message: 'Synthetic private provider context' })
+    const response = await GET(new Request('https://app.example.test/api/storage/download?bucket=patient-documents&path=synthetic.pdf'))
+    expect(response.status).toBe(503)
+    expect(await response.json()).toEqual({ error: CLIENT_DOCUMENT_DATABASE_UPDATE_MESSAGE })
+    expect(downloadFile).not.toHaveBeenCalled()
+    expect(log).toHaveBeenCalledWith('[storage] Read failed', { stage: 'record-authorization', code: '42P01' })
+  } finally { log.mockRestore() }
+})
 
 beforeEach(() => {
   jest.clearAllMocks()

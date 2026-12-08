@@ -8,7 +8,8 @@ import {
 } from '@/lib/storage/authorization'
 import { downloadFile, getFileMetadata } from '@/lib/storage/client'
 import { STORAGE_DOWNLOAD_MAX_BYTES } from '@/lib/storage/contracts'
-import { reportReadFailure } from '@/lib/storage/diagnostics'
+import { reportReadFailure, isMissingStorageRelationError } from '@/lib/storage/diagnostics'
+import { CLIENT_DOCUMENT_DATABASE_UPDATE_MESSAGE } from '@/lib/client-documents'
 
 export const runtime = 'nodejs'
 
@@ -84,6 +85,9 @@ async function handleRequest(request: Request, metadataOnly: boolean) {
     })
   } catch (error) {
     reportReadFailure(stage, error)
+    if (isMissingStorageRelationError(error)) {
+      return Response.json({ error: CLIENT_DOCUMENT_DATABASE_UPDATE_MESSAGE }, { status: 503 })
+    }
     return Response.json({ error: 'Unable to download document' }, { status: 500 })
   }
 }

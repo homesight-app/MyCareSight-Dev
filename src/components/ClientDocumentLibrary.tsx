@@ -35,6 +35,7 @@ export default function ClientDocumentLibrary({
   onFilesSelected,
   disabled = false,
   onInteractionLockChange,
+  initialPage,
 }: {
   patientId: string
   contractId?: string
@@ -45,6 +46,8 @@ export default function ClientDocumentLibrary({
   onFilesSelected?: (files: File[]) => void
   disabled?: boolean
   onInteractionLockChange?: (locked: boolean) => void
+  /** Already-authorized first page for this opening; refresh/filter changes still read afresh. */
+  initialPage?: ClientDocumentPage
 }) {
   const isContract = !!contractId || draftContract
   const [query, setQuery] = useState<ClientDocumentListInput>({
@@ -74,6 +77,10 @@ export default function ClientDocumentLibrary({
     request = useRef<{ key: string; promise: ReturnType<typeof listClientDocumentsAction> } | null>(
       null
     )
+  const initialResponse = useRef(initialPage ? {
+    key: JSON.stringify([{ ...query, patientId, contractId }, 0, refreshKey]),
+    data: initialPage,
+  } : null)
   useEffect(() => {
     const timer = setTimeout(
       () => setQuery((p) => (p.search === search ? p : { ...p, search, page: 0 })),
@@ -90,8 +97,12 @@ export default function ClientDocumentLibrary({
     let current = true
     const input = { ...query, patientId, contractId },
       key = JSON.stringify([input, refresh, refreshKey])
-    if (request.current?.key !== key)
-      request.current = { key, promise: listClientDocumentsAction(input) }
+    if (request.current?.key !== key) {
+      request.current = { key, promise: initialResponse.current?.key === key
+        ? Promise.resolve({ success: true, data: initialResponse.current.data })
+        : listClientDocumentsAction(input) }
+      initialResponse.current = null
+    }
     setLoading(true)
     setError(null)
     void request.current.promise

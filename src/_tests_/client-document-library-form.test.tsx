@@ -1,6 +1,6 @@
 /** @jest-environment jsdom */
 import { StrictMode } from 'react'
-import { fireEvent,render,screen,waitFor } from '@testing-library/react'
+import { fireEvent,render,screen,waitFor,within } from '@testing-library/react'
 import ClientDocumentLibrary from '@/components/ClientDocumentLibrary'
 import ClientContractEditor from '@/components/ClientContractEditor'
 import ClientServiceContracts from '@/components/ClientServiceContracts'
@@ -9,12 +9,13 @@ import { saveClientContractAction, listClientContractsAction, readContractEditor
 import { saveClientDocument } from '@/lib/storage/browser'
 import { uploadClientDocumentFiles } from '@/lib/storage/client-document-uploads'
 import type { ClientDocumentRow } from '@/lib/client-documents'
+import { toast } from 'sonner'
 
 jest.mock('@/app/actions/client-documents',()=>({listClientDocumentsAction:jest.fn(),removeClientDocumentAction:jest.fn()}))
 jest.mock('@/app/actions/client-contracts',()=>({saveClientContractAction:jest.fn(),listClientContractsAction:jest.fn(),readContractEditorAction:jest.fn(),changeClientContractAction:jest.fn()}))
 jest.mock('@/lib/storage/browser',()=>({saveClientDocument:jest.fn()}))
 jest.mock('@/lib/storage/client-document-uploads',()=>({clientDocumentFileError:()=>null,uploadClientDocumentFiles:jest.fn()}))
-jest.mock('sonner',()=>({toast:{error:jest.fn(),success:jest.fn()}}))
+jest.mock('sonner',()=>({toast:{error:jest.fn(),success:jest.fn(),info:jest.fn()}}))
 const id=(n:number)=>'57000000-0000-4000-8000-'+String(n).padStart(12,'0')
 const patient=id(1),contract=id(2),file=id(3)
 const row:ClientDocumentRow={id:file,patient_id:patient,source_type:'contract',source_record_id:contract,file_name:'Synthetic agreement.pdf',document_type:'Service contract',size_bytes:100,uploaded_at:'2026-12-01T12:00:00Z',source_title:'Synthetic agreement',source_available:true}
@@ -128,9 +129,13 @@ test('contract downloads defer bounded attachment loading until clicked and neve
   expect(screen.queryByRole('button',{name:'Upload Documents'})).not.toBeInTheDocument()
   fireEvent.click(screen.getByRole('button',{name:'Download Synthetic second.pdf'}))
   await waitFor(()=>expect(saveClientDocument).toHaveBeenCalledWith(second.id,second.file_name))
+  const attachments=within(screen.getByRole('region',{name:'Contract documents'}))
+  await waitFor(()=>expect(attachments.getByRole('button',{name:'Refresh'})).toBeEnabled())
+  fireEvent.click(attachments.getByRole('button',{name:'Refresh'}))
+  await waitFor(()=>expect(listClientDocumentsAction).toHaveBeenCalledTimes(2))
 })
 
-test('contract download chooser keeps empty and failed reads local with retry',async()=>{
+test('contract download reports failed and empty reads without opening a modal and permits retry',async()=>{
   jest.mocked(listClientContractsAction).mockResolvedValue({success:true,data:{rows:[{...savedContract,phase:'current'}],totalCount:1,summary:[]}} as never)
   jest.mocked(listClientDocumentsAction).mockResolvedValueOnce({success:false,error:'Synthetic attachment read unavailable'})
     .mockResolvedValueOnce({success:true,data:{rows:[],totalCount:0,types:[]}})
@@ -138,11 +143,73 @@ test('contract download chooser keeps empty and failed reads local with retry',a
   const button=await screen.findByRole('button',{name:'Download documents for Synthetic agreement'})
   expect(listClientDocumentsAction).not.toHaveBeenCalled()
   fireEvent.click(button)
-  await screen.findByRole('alert')
-  fireEvent.click(screen.getByRole('button',{name:'Retry'}))
-  await screen.findByText('No documents match these filters.')
+  await waitFor(()=>expect(toast.error).toHaveBeenCalledWith('Synthetic attachment read unavailable'))
+  expect(screen.queryByRole('heading',{name:'Download contract documents'})).not.toBeInTheDocument()
+  await waitFor(()=>expect(button).toBeEnabled())
+  fireEvent.click(button)
+  await waitFor(()=>expect(toast.info).toHaveBeenCalledWith('No documents are attached to this contract.'))
+  expect(saveClientDocument).not.toHaveBeenCalled()
   expect(listClientDocumentsAction).toHaveBeenCalledTimes(2)
   expect(readContractEditorAction).not.toHaveBeenCalled()
+})
+
+test('one contract attachment downloads directly without a modal or editor and blocks repeat clicks',async()=>{
+  jest.mocked(listClientContractsAction).mockResolvedValue({success:true,data:{rows:[{...savedContract,phase:'current'}],totalCount:1,summary:[]}} as never)
+  let finish!:()=>void
+  jest.mocked(saveClientDocument).mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+  render(<ClientServiceContracts patientId={patient}/>)
+  const button=await screen.findByRole('button',{name:'Download documents for Synthetic agreement'})
+  expect(listClientDocumentsAction).not.toHaveBeenCalled()
+  fireEvent.click(button)
+  fireEvent.click(button)
+  await waitFor(()=>expect(saveClientDocument).toHaveBeenCalledWith(file,row.file_name))
+  expect(button).toBeDisabled()
+  expect(listClientDocumentsAction).toHaveBeenCalledTimes(1)
+  expect(saveClientDocument).toHaveBeenCalledTimes(1)
+  expect(readContractEditorAction).not.toHaveBeenCalled()
+  expect(screen.queryByRole('heading',{name:'Download contract documents'})).not.toBeInTheDocument()
+  finish()
+  await waitFor(()=>expect(button).toBeEnabled())
+})
+
+test('a failed direct contract download leaves its icon available for a fresh retry',async()=>{
+  jest.mocked(listClientContractsAction).mockResolvedValue({success:true,data:{rows:[{...savedContract,phase:'current'}],totalCount:1,summary:[]}} as never)
+  jest.mocked(saveClientDocument).mockRejectedValueOnce(new Error('Synthetic storage unavailable'))
+  render(<ClientServiceContracts patientId={patient}/>)
+  const button=await screen.findByRole('button',{name:'Download documents for Synthetic agreement'})
+  fireEvent.click(button)
+  await waitFor(()=>expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('Unable to download')))
+  expect(button).toBeEnabled()
+  fireEvent.click(button)
+  await waitFor(()=>expect(saveClientDocument).toHaveBeenCalledTimes(2))
+  await waitFor(()=>expect(button).toBeEnabled())
+  expect(listClientDocumentsAction).toHaveBeenCalledTimes(2)
+})
+
+test('a contract attachment read finishing after unmount cannot start a download',async()=>{
+  jest.mocked(listClientContractsAction).mockResolvedValue({success:true,data:{rows:[{...savedContract,phase:'current'}],totalCount:1,summary:[]}} as never)
+  let finish!:(result:Awaited<ReturnType<typeof listClientDocumentsAction>>)=>void
+  jest.mocked(listClientDocumentsAction).mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+  const view=render(<ClientServiceContracts patientId={patient}/>)
+  fireEvent.click(await screen.findByRole('button',{name:'Download documents for Synthetic agreement'}))
+  view.unmount()
+  finish({success:true,data:{rows:[row],totalCount:1,types:[]}})
+  await Promise.resolve()
+  expect(saveClientDocument).not.toHaveBeenCalled()
+})
+
+test('changing the client cancels a pending contract lookup and releases its busy state',async()=>{
+  jest.mocked(listClientContractsAction).mockResolvedValue({success:true,data:{rows:[{...savedContract,phase:'current'}],totalCount:1,summary:[]}} as never)
+  let finish!:(result:Awaited<ReturnType<typeof listClientDocumentsAction>>)=>void
+  jest.mocked(listClientDocumentsAction).mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+  const view=render(<ClientServiceContracts patientId={patient}/>)
+  fireEvent.click(await screen.findByRole('button',{name:'Download documents for Synthetic agreement'}))
+  expect(screen.getByRole('button',{name:'Add Contract'})).toBeDisabled()
+  view.rerender(<ClientServiceContracts patientId={id(9)}/>)
+  await waitFor(()=>expect(screen.getByRole('button',{name:'Add Contract'})).toBeEnabled())
+  finish({success:true,data:{rows:[row],totalCount:1,types:[]}})
+  await Promise.resolve()
+  expect(saveClientDocument).not.toHaveBeenCalled()
 })
 
 test('the table toolbar uploads through the shared workflow and refreshes without polling',async()=>{

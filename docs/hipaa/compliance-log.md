@@ -1,5 +1,11 @@
 # HIPAA Compliance Log
 
+### Download a single service-contract attachment directly - 2026-12-08
+
+- Corrected the contract-table icon's behavior: an on-demand authorized attachment lookup downloads the file directly when exactly one exists. Multiple files use the existing selection popup; no files produce an informational message, and lookup/storage failures produce safe retry feedback. The icon shows progress and blocks duplicate clicks. Pending lookups are ignored after unmount/client changes; changing clients releases this action's busy state.
+- Reuses `listClientDocumentsAction` and `saveClientDocument`; every download still independently authorizes the opaque document ID and enforces existing tenant, private-storage and audit boundaries. The shared library can reuse the already-authorized first page for its opening, with exact query/scope matching; refresh, search, filtering and paging read afresh. No cross-user cache, browser persistence, automatic requests for unopened contracts, per-row queries, SQL or migration changes. Reads remain bounded to 25 rows and 100 type choices; the multiple-file path avoids a duplicate initial lookup. No hosted/10x benchmark or real Azure file access is implied.
+- Files: `src/components/{ClientServiceContracts,ClientDocumentLibrary}.tsx`, `src/_tests_/client-document-library-form.test.tsx`, `e2e-isolated/client-documents.browser.ts`, this log and `docs/plans/client-document-library.md`. Safeguard context: 45 CFR 164.312(a)(1), (b) and (e)(1). Reverting these UI changes restores the previous always-open-selector behavior without data rollback. Existing local Azure authentication setup remains required. Full repository regression/build and hosted acceptance are not run for this scoped change.
+
 ### Align table downloads with the incident attachment icon pattern - 2026-12-08
 
 - Corrected the document-library and service-contract table actions after UX feedback: both use the existing shared button's ghost/icon-only presentation, the same 16px Download glyph as incident attachments, muted default color and semantic blue hover treatment, with no visible button text or outlined button surface. The action column is right aligned. Accessible names identify the file/contract and native title tooltips explain the action. No shared button API/token changes were introduced.

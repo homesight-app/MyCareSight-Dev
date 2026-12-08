@@ -2,6 +2,7 @@
 import { getCachedAgencyClientDetailBundle } from '@/lib/server-cache/agency-client-detail-bundle'
 import { getAgencyAllowedCapabilities } from '@/lib/feature-access'
 import * as q from '@/lib/supabase/query'
+import { getConvertedLeadDocumentsForPatient } from '@/lib/repositories/lead-documents'
 jest.mock('server-only', () => ({}), { virtual: true })
 jest.mock('@/lib/feature-access', () => ({ getAgencyAllowedCapabilities: jest.fn() }))
 jest.mock('@/lib/repositories/lead-documents', () => ({ getConvertedLeadDocumentsForPatient: jest.fn() }))
@@ -35,6 +36,14 @@ test('Contracts streams its shell and leaves all history loading to the bounded 
   expect(await getCachedAgencyClientDetailBundle('synthetic-patient','synthetic-user','contracts')).toBeTruthy()
   expect(q.getPatientServiceContractsByPatientId).not.toHaveBeenCalled()
   expect(q.getPatientContractedHoursByPatientId).not.toHaveBeenCalled()
+})
+
+test.each(['overview', 'documents', 'contracts'] as const)('%s does not preload an unbounded document collection', async tab => {
+  const bundle = await getCachedAgencyClientDetailBundle('synthetic-patient', 'synthetic-user', tab)
+  expect(bundle?.convertedLeadDocuments).toEqual([])
+  expect(getConvertedLeadDocumentsForPatient).not.toHaveBeenCalled()
+  expect(q.getPatientByIdAndAgencyId).toHaveBeenCalledWith('synthetic-patient', 'synthetic-agency', { tab })
+  expect(q.getIncidentsByPatientId).not.toHaveBeenCalled()
 })
 
 test('Schedule retains both contract sources for historical visit and hours rules', async () => {

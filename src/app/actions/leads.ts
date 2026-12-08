@@ -1,4 +1,6 @@
 'use server'
+
+import { lockClientDocumentUpload, registeredClientDocumentUpload } from '@/lib/repositories/client-documents'
 import { agencyBranchesEnabled } from '@/lib/agency-branches'
 
 import { revalidatePath } from 'next/cache'
@@ -700,9 +702,11 @@ export async function commitLeadDocumentUploadAction(input: unknown) {
   const role = session.profile?.role ?? ''
   const agencyId = session.profile?.agency_id ?? null
   const result = await withUserContext(session.user.id, role, agencyId, async () => {
-    const lead = await getManageableLead(leadId, session.user.id)
+    const lead = await getManageableLead(leadId, session.user.id, true)
     if (!lead || lead.agency_id !== claim.agencyId) return null
     if (leadIsConverted(lead)) return null
+    await lockClientDocumentUpload(upload.path)
+    if (await registeredClientDocumentUpload(upload.path, STORAGE_BUCKET.LEAD)) return null
     const document = await insertLeadDocument({
       leadId,
       name,

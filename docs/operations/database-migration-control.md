@@ -1,5 +1,7 @@
 # Database Migration Control
 
+Managed migration **057** adds the consolidated client document registry, legacy-source backfill/synchronization, incident RLS, scoped grants, indexes and transactional audit triggers. It and its verifier are part of the normal checksummed manifest; environment workflows apply it once when pending. No standalone apply script or manual ledger insertion is required. Local implementation did not apply it to a hosted database. See [client document rollout and rollback](../plans/client-document-library.md).
+
 Managed migration 055 adds agency-managed employment fields and write guards to the existing private personnel boundary. It follows pending 054 (verified account email changes), uses the same transactional runner/verifier/checksum ledger, and performs no automatic employment-date backfill. See [profile and personnel acceptance](user-email-change.md#unified-profile-and-agency-people-editing). Neither migration was applied to a hosted database by this local implementation.
 
 Status: Phase 3 UAT workflow gate prepared locally. Development and UAT operator rehearsals passed; the workflow change is not deployed until its environment configuration is completed and the reviewed branch is merged.

@@ -2,6 +2,7 @@ type SigningStage = 'delegation-key' | 'sas-generation'
 const providerCodes = new Set([
   'AuthorizationPermissionMismatch', 'AuthorizationFailure', 'AuthenticationFailed',
   'AccountIsDisabled', 'ResourceNotFound', 'InvalidResourceName',
+  'BlobNotFound', 'ContainerNotFound', '22023', '42501', '42P01', '42703', '23514',
   'ENOTFOUND', 'EAI_AGAIN', 'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT',
   'SELF_SIGNED_CERT_IN_CHAIN', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'CERT_HAS_EXPIRED',
 ])
@@ -30,7 +31,12 @@ export function reportSigningFailure(stage: SigningStage, error: unknown): void 
   console.error('[storage] Signed URL failed', { stage, ...safeFailureDetails(error) })
 }
 
-export function reportReadFailure(stage: 'blob-properties' | 'blob-download' | 'source-session' | 'record-authorization' | 'read-audit', error: unknown): void {
+/** Distinguish a missing database relation without exposing the provider error text. */
+export function isMissingStorageRelationError(error: unknown): boolean {
+  return safeFailureDetails(error).code === '42P01'
+}
+
+export function reportReadFailure(stage: 'blob-properties' | 'blob-download' | 'source-session' | 'record-authorization' | 'read-audit' | 'document-list', error: unknown): void {
   console.error('[storage] Read failed', { stage, ...safeFailureDetails(error) })
 }
 

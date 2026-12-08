@@ -5,7 +5,9 @@ import sql, { withUserContext } from '@/db'
 import * as q from '@/lib/supabase/query'
 import { readStorageCleanupToken } from '@/lib/storage/cleanup-token'
 import { commitPatientDocumentUploadAction } from '@/app/actions/patient-documents'
+import { lockClientDocumentUpload } from '@/lib/repositories/client-documents'
 
+jest.mock('@/lib/repositories/client-documents',()=>({lockClientDocumentUpload:jest.fn()}))
 jest.mock('server-only', () => ({}), { virtual: true })
 jest.mock('next/cache', () => ({ revalidatePath: jest.fn() }))
 jest.mock('@/lib/auth', () => ({ getSession: jest.fn() }))
@@ -56,6 +58,7 @@ test('commits a signed storage upload and preserves existing documents', async (
   expect(result.error).toBeNull()
   expect(result.data?.map((doc) => doc.name)).toEqual(['synthetic-old.pdf', 'synthetic-new.pdf'])
   expect(q.updatePatientDocuments).toHaveBeenCalledTimes(1)
+  expect((sql as unknown as jest.Mock).mock.invocationCallOrder[0]).toBeLessThan(jest.mocked(lockClientDocumentUpload).mock.invocationCallOrder[0])
   expect(q.insertAuditLog).toHaveBeenCalledWith(expect.objectContaining({
     agency_id: agencyId, details: { field: 'documents', added: 1, total: 2 },
   }))

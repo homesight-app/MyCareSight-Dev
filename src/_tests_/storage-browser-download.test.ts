@@ -1,11 +1,23 @@
 /** @jest-environment jsdom */
-import { getStoredFileSize, saveStoredFile, saveTemplateFile } from '@/lib/storage/browser'
+import { getStoredFileSize, saveStoredFile, saveTemplateFile, cleanupStoredFileWithResult } from '@/lib/storage/browser'
 import { STORAGE_BUCKET } from '@/lib/storage/contracts'
 
 const originalFetch = global.fetch
 const originalCreate = URL.createObjectURL
 const originalRevoke = URL.revokeObjectURL
 const fetchMock = jest.fn()
+
+test.each([[200,'removed'],[409,'attached'],[500,'unavailable']] as const)('cleanup status %s produces a safe retry decision',async(status,expected)=>{
+  fetchMock.mockResolvedValueOnce({ok:status===200,status})
+  const upload={path:'synthetic/file.pdf',cleanupToken:'synthetic-proof'}
+  expect(await cleanupStoredFileWithResult(upload)).toBe(expected)
+  expect(fetchMock).toHaveBeenCalledWith('/api/storage/upload',expect.objectContaining({method:'DELETE',body:JSON.stringify(upload)}))
+})
+
+test('lost cleanup confirmation remains uncertain instead of authorizing a retry',async()=>{
+  fetchMock.mockRejectedValueOnce(new Error('Synthetic network failure'))
+  expect(await cleanupStoredFileWithResult({path:'synthetic/file.pdf',cleanupToken:'synthetic-proof'})).toBe('unavailable')
+})
 let click: jest.SpyInstance
 let open: jest.SpyInstance
 let saved: { name: string; href: string }[]

@@ -6,6 +6,9 @@ import ClientPersonalInfo from './ClientPersonalInfo'
 import ClientDetailTabs from './ClientDetailTabs'
 import { clientProfileAddress } from '@/lib/client-profile-address'
 
+import { useForm } from 'react-hook-form'
+import { zodResolver } from '@hookform/resolvers/zod'
+import { incidentReportFormSchema,type IncidentReportFormValues } from '@/lib/schemas/patient-incidents'
 import { useState, useEffect, useLayoutEffect, useRef, useMemo } from 'react'
 import { createPortal, flushSync } from 'react-dom'
 import { useRouter, useSearchParams } from 'next/navigation'
@@ -44,12 +47,11 @@ import {
 import UpgradePromptModal from './UpgradePromptModal'
 import Button from '@/components/ui/PrimaryButton'
 import { STORAGE_BUCKET } from '@/lib/storage/contracts'
-import { cleanupStoredFile, downloadStoredFile, saveStoredFile, uploadStoredFile } from '@/lib/storage/browser'
+import { cleanupStoredFile, saveStoredFile, uploadStoredFile } from '@/lib/storage/browser'
 import { getThreeWeekRollingWindowPacific } from '@/lib/pct-week-horizon'
 import { expandSeriesOccurrences, recurrenceDateDefaults } from '@/lib/recurrence-dates'
 import * as q from '@/app/actions/query-bridge'
 import type { PatientAddress } from '@/lib/supabase/query/patient-addresses'
-import { commitPatientDocumentUploadAction, deletePatientDocumentAction } from '@/app/actions/patient-documents'
 import { markScheduleMissedAction, markScheduleCancelledAction, markScheduleOnHoldAction, reinstateScheduleAction } from '@/app/actions/schedule-assignment-requests'
 import { addPatientAddressAction, updatePatientAddressAction, deletePatientAddressAction, setPrimaryPatientAddressAction } from '@/app/actions/patient-addresses'
 import type { PatientRepresentative } from '@/lib/supabase/query/patients-representatives'
@@ -74,6 +76,8 @@ import Modal from '@/components/Modal'
 import RecordActionsMenu from '@/components/ui/RecordActionsMenu'
 import PhoneInput from '@/components/ui/PhoneInput'
 import InternalNotesPanel from '@/components/InternalNotesPanel'
+import { commitClientDocumentAction, discardIncidentUploadAction } from '@/app/actions/client-documents'
+import ClientDocumentLibrary from '@/components/ClientDocumentLibrary'
 import ClientRecordNavigation from './ClientRecordNavigation'
 import ClientCaregiverCompetencies from './ClientCaregiverCompetencies'
 import { patientFullName } from '@/lib/patient-name'
@@ -288,7 +292,7 @@ export default function ClientDetailContent({ client, representatives = [], care
   canManageNotes = false,
   agencyId,
   canSchedule = false,
-  convertedLeadDocuments = [], branchesEnabled = false, canEditBranch = false }: ClientDetailContentProps) {
+  branchesEnabled = false, canEditBranch = false }: ClientDetailContentProps) {
   const initialSkilledSchedules = skilledSchedulesProp ?? EMPTY_SKILLED_SCHEDULES
   const router = useRouter()
   const searchParams = useSearchParams()
@@ -318,14 +322,8 @@ export default function ClientDetailContent({ client, representatives = [], care
   const [repToDelete, setRepToDelete] = useState<PatientRepresentative | null>(null)
   const [adlToDelete, setAdlToDelete] = useState<string | null>(null)
   const [pendingAdlDeletes, setPendingAdlDeletes] = useState<string[]>([])
-  const [docToDelete, setDocToDelete] = useState<PatientDocument | null>(null)
   const [repListError, setRepListError] = useState<string | null>(null)
   const [localRepresentatives, setLocalRepresentatives] = useState<PatientRepresentative[]>(representatives)
-  const [documentUploadError, setDocumentUploadError] = useState<string | null>(null)
-  const [isUploadingDocument, setIsUploadingDocument] = useState(false)
-  const [isDeletingDocId, setIsDeletingDocId] = useState<string | null>(null)
-  const [downloadingDocId, setDownloadingDocId] = useState<string | null>(null)
-  const documentFileInputRef = useRef<HTMLInputElement>(null)
   const primaryDiagnosisInputRef = useRef<HTMLInputElement>(null)
 
   // --- Patient addresses ---
@@ -348,16 +346,14 @@ export default function ClientDetailContent({ client, representatives = [], care
   const [caregiverReqsModalOpen, setCaregiverReqsModalOpen] = useState(false)
   const [localIncidents, setLocalIncidents] = useState<PatientIncident[]>(initialIncidents ?? [])
   const [incidentModalOpen, setIncidentModalOpen] = useState(false)
-  const [incidentForm, setIncidentForm] = useState({
-    incident_date: '',
-    reporting_date: '',
-    primary_contact_person: '',
-    description: '',
+  const {register:registerIncident,handleSubmit:submitIncidentForm,reset:resetIncidentForm,setValue:setIncidentValue,setError:setIncidentFieldError,formState:{errors:incidentErrors}}=useForm<IncidentReportFormValues>({
+    resolver:zodResolver(incidentReportFormSchema),mode:'onBlur',defaultValues:{incident_date:'',reporting_date:'',primary_contact_person:'',description:'',fileSelected:false},
   })
   const [incidentFormFile, setIncidentFormFile] = useState<File | null>(null)
   const incidentFileInputRef = useRef<HTMLInputElement>(null)
   const [isSavingIncident, setIsSavingIncident] = useState(false)
   const [incidentFormError, setIncidentFormError] = useState<string | null>(null)
+  const [incidentSaveUnconfirmed, setIncidentSaveUnconfirmed] = useState(false)
   const [incidentListError, setIncidentListError] = useState<string | null>(null)
   const [deletingIncidentId, setDeletingIncidentId] = useState<string | null>(null)
   const [downloadingIncidentId, setDownloadingIncidentId] = useState<string | null>(null)
@@ -980,77 +976,6 @@ export default function ClientDetailContent({ client, representatives = [], care
     }
   }
 
-  const patientDocuments: PatientDocument[] = Array.isArray(localClient.documents) ? localClient.documents : []
-
-  const handleDocumentFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files
-    if (!files?.length || !localClient.id) return
-    const filesArray = Array.from(files)
-    e.target.value = ''
-    setDocumentUploadError(null)
-    setIsUploadingDocument(true)
-    try {
-      // Send file bytes through the storage API; the action receives signed metadata only.
-      for (const file of filesArray) {
-        const uploaded = await uploadStoredFile(file, 'patient-document', localClient.id)
-        try {
-          const { error, data: nextDocs } = await commitPatientDocumentUploadAction({
-            patientId: localClient.id,
-            upload: uploaded,
-            name: file.name,
-            size: file.size,
-          })
-          if (error) throw new Error(error)
-          setLocalClient((c) => ({ ...c, documents: nextDocs ?? c.documents }))
-        } catch (error) {
-          await cleanupStoredFile(uploaded)
-          throw error
-        }
-      }
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Upload failed'
-      setDocumentUploadError(message)
-    } finally {
-      setIsUploadingDocument(false)
-    }
-  }
-
-  const handleDeleteDocument = async (doc: PatientDocument) => {
-    if (!localClient.id) return
-    setIsDeletingDocId(doc.id)
-    setDocumentUploadError(null)
-    try {
-      const { error, data: nextDocs } = await deletePatientDocumentAction(localClient.id, doc.path)
-      if (error) throw new Error(error)
-      setLocalClient((c) => ({ ...c, documents: nextDocs ?? c.documents }))
-      setDocToDelete(null)
-    } catch (err: unknown) {
-      setDocumentUploadError(err instanceof Error ? err.message : 'Delete failed')
-    } finally {
-      setIsDeletingDocId(null)
-    }
-  }
-
-  const downloadPatientDocument = async (doc: PatientDocument) => {
-    if (!doc.path) return
-    setDownloadingDocId(doc.id)
-    setDocumentUploadError(null)
-    try {
-      await saveStoredFile(STORAGE_BUCKET.PATIENT, doc.path, doc.name)
-    } catch {
-      setDocumentUploadError('Could not download this document. Try again.')
-    } finally {
-      setDownloadingDocId(null)
-    }
-  }
-
-  const downloadConvertedLeadDocument = (doc: LeadDocumentRecord) => {
-    setDownloadingDocId(doc.id)
-    setDocumentUploadError(null)
-    downloadStoredFile(STORAGE_BUCKET.LEAD, doc.file_url)
-    setDownloadingDocId(null)
-  }
-
   const openCaregiverReqsModal = () => setCaregiverReqsModalOpen(true)
 
   const closeCaregiverReqsModal = () => {
@@ -1059,7 +984,8 @@ export default function ClientDetailContent({ client, representatives = [], care
 
   const openReportIncidentModal = () => {
     const today = toLocalDateString(new Date())
-    setIncidentForm({
+    resetIncidentForm({
+      fileSelected: false,
       incident_date: today,
       reporting_date: today,
       primary_contact_person: '',
@@ -1068,6 +994,7 @@ export default function ClientDetailContent({ client, representatives = [], care
     setIncidentFormFile(null)
     if (incidentFileInputRef.current) incidentFileInputRef.current.value = ''
     setIncidentFormError(null)
+    setIncidentSaveUnconfirmed(false)
     setIncidentModalOpen(true)
   }
 
@@ -1075,72 +1002,67 @@ export default function ClientDetailContent({ client, representatives = [], care
     if (!isSavingIncident) {
       setIncidentModalOpen(false)
       setIncidentFormError(null)
+      if (incidentSaveUnconfirmed) router.refresh()
     }
   }
 
   const ACCEPTED_INCIDENT_FILE_TYPES = '.pdf,.doc,.docx,.png,.jpg'
 
-  const handleSaveIncident = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!incidentForm.incident_date.trim()) {
-      setIncidentFormError('Incident date is required.')
-      return
-    }
-    if (!incidentForm.reporting_date.trim()) {
-      setIncidentFormError('Reporting date is required.')
-      return
-    }
-    if (!incidentForm.primary_contact_person.trim()) {
-      setIncidentFormError('Primary contact person is required.')
-      return
-    }
-    if (!incidentForm.description.trim()) {
-      setIncidentFormError('Description of incident is required.')
-      return
-    }
+  const handleSaveIncident = submitIncidentForm(async incidentForm => {
+    if (incidentSaveUnconfirmed) return
     if (!incidentFormFile) {
-      setIncidentFormError('Please attach the incident report file.')
+      setIncidentFieldError('fileSelected',{message:'Please attach the incident report file.'})
       return
     }
     setIsSavingIncident(true)
     setIncidentFormError(null)
+    let createdIncidentId: string | null = null
+    let insertAttempted = false
+    let uploaded: Awaited<ReturnType<typeof uploadStoredFile>> | undefined
     try {
-      const { data: inserted, error } = await q.insertIncident({
+      insertAttempted = true
+      const insertion = await q.insertIncident({
         patient_id: localClient.id,
         incident_date: incidentForm.incident_date,
         reporting_date: incidentForm.reporting_date,
         primary_contact_person: incidentForm.primary_contact_person.trim(),
         description: incidentForm.description.trim(),
       })
+      const {data:inserted,error}=insertion
+      if('fieldErrors' in insertion&&insertion.fieldErrors){for(const [key,messages] of Object.entries(insertion.fieldErrors))if(['incident_date','reporting_date','primary_contact_person','description'].includes(key))setIncidentFieldError(key as keyof IncidentReportFormValues,{message:messages[0]})}
       if (error) throw error
       if (!inserted) throw new Error('Insert failed')
+      createdIncidentId = inserted.id
       let file_path: string | null = null
       let file_name: string | null = null
-      let uploaded
-      try {
-        uploaded = await uploadStoredFile(incidentFormFile, 'patient-incident', inserted.id)
-      } catch (uploadError) {
-        await q.deleteIncident(inserted.id)
-        throw uploadError
-      }
+      uploaded = await uploadStoredFile(incidentFormFile, 'patient-incident', inserted.id)
       file_path = uploaded.path
       file_name = incidentFormFile.name
-      const { data: updated, error: updateError } = await q.updateIncident(inserted.id, { file_path, file_name })
-      if (updateError) {
-        await cleanupStoredFile(uploaded)
-        await q.deleteIncident(inserted.id)
-        throw updateError
+      const committed = await commitClientDocumentAction({ patientId: localClient.id, incidentId: inserted.id, upload: uploaded, name: file_name, size: incidentFormFile.size })
+      if (!committed.success) {
+        throw new Error(committed.error)
       }
-      const row = updated ?? { ...inserted, file_path, file_name }
+      const row = { ...inserted, file_path, file_name }
       setLocalIncidents((prev) => [row, ...prev])
       setIncidentModalOpen(false)
       router.refresh()
     } catch (err: unknown) {
-      setIncidentFormError(err instanceof Error ? err.message : 'Failed to save incident.')
+      if (uploaded) await cleanupStoredFile(uploaded)
+      let unconfirmed = insertAttempted && !createdIncidentId
+      if (createdIncidentId) {
+        try {
+          const discarded = await discardIncidentUploadAction(localClient.id, createdIncidentId)
+          unconfirmed = !discarded.success || !discarded.discarded
+        } catch { unconfirmed = true }
+      }
+      setIncidentSaveUnconfirmed(unconfirmed)
+      setIncidentFormError(unconfirmed
+        ? 'The report may already be saved. Close this window to refresh incidents before adding another report.'
+        : err instanceof Error ? err.message : 'Failed to save incident.')
     } finally {
       setIsSavingIncident(false)
     }
-  }
+  })
 
   const formatIncidentDate = (dateString: string) => {
     return new Date(dateString).toLocaleDateString('en-US', {
@@ -1168,7 +1090,7 @@ export default function ClientDetailContent({ client, representatives = [], care
     try {
       await saveStoredFile(STORAGE_BUCKET.PATIENT, incident.file_path, displayName)
     } catch {
-      setIncidentListError('Could not download this file. Try again or open it in a new tab.')
+      setIncidentListError('Could not download this file. Retry or contact your administrator if the problem continues.')
     } finally {
       setDownloadingIncidentId(null)
     }
@@ -1934,6 +1856,7 @@ export default function ClientDetailContent({ client, representatives = [], care
             }}
             className="shrink-0 rounded border-gray-300"
           />
+              {incidentErrors.primary_contact_person&&<p id="incident-primary_contact_person-error" role="alert" className="text-xs text-red-600">{incidentErrors.primary_contact_person.message}</p>}
           <span className="min-w-0 flex-1 truncate font-medium text-gray-900" title={info.name}>{info.name}</span>
           {assigned && <span className="sr-only">Already assigned to another visit on this date.</span>}
           <span className={`inline-flex shrink-0 items-center rounded px-1.5 py-0.5 text-xs ${info.group === 'ADL' ? 'bg-blue-500 text-white' : 'bg-red-500 text-white'}`}>
@@ -3550,7 +3473,7 @@ export default function ClientDetailContent({ client, representatives = [], care
             </div>
           )}
 
-          {activeTab === 'contracts' && <ClientServiceContracts patientId={localClient.id} />}
+          {activeTab === 'contracts' && <ClientServiceContracts patientId={localClient.id} initialContractId={searchParams.get('contract') ?? undefined} />}
 
           {activeTab === 'medical' && (
             <div className="space-y-6">
@@ -3752,131 +3675,7 @@ export default function ClientDetailContent({ client, representatives = [], care
             </div>
           )}
 
-          {activeTab === 'documents' && (
-            <div className="w-full">
-              <div className="text-center mb-8">
-                <FileText className="w-12 h-12 text-gray-400 mx-auto mb-3" />
-                <h3 className="text-lg font-semibold text-gray-900 mb-1">Document Management</h3>
-                <p className="text-sm text-gray-500 mb-6">Upload and manage client documents and files. You can select multiple files at once.</p>
-                {documentUploadError && (
-                  <div className="mb-4 p-3 bg-yellow-50 border border-yellow-200 text-yellow-700 rounded-lg text-sm">
-                    {documentUploadError}
-                  </div>
-                )}
-                <input
-                  ref={documentFileInputRef}
-                  type="file"
-                  className="hidden"
-                  accept=".pdf,.doc,.docx,.txt,.png,.jpg,.jpeg"
-                  multiple
-                  onChange={handleDocumentFileChange}
-                />
-                <Button
-                  variant="primary"
-                  type="button"
-                  onClick={() => documentFileInputRef.current?.click()}
-                  disabled={isUploadingDocument}
-                  loading={isUploadingDocument}
-                  icon={Plus}
-                >
-                  Upload Documents
-                </Button>
-                      </div>
-              {patientDocuments.length > 0 ? (
-                <ul className="border border-gray-200 rounded-lg divide-y divide-gray-200">
-                  {patientDocuments.map((doc) => (
-                    <li key={doc.id} className="flex items-center justify-between gap-4 px-4 py-3 bg-white hover:bg-gray-50">
-                      <div className="flex items-center gap-3 min-w-0 flex-1">
-                        <FileText className="w-5 h-5 text-gray-400 shrink-0" />
-                        <div className="min-w-0">
-                          <p className="text-sm font-medium text-gray-900 truncate">{doc.name}</p>
-                          {doc.uploaded_at && (
-                            <p className="text-xs text-gray-500">
-                              {new Date(doc.uploaded_at).toLocaleDateString()}
-                            </p>
-                          )}
-                    </div>
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        {doc.path && (
-                          <button
-                            type="button"
-                            onClick={() => downloadPatientDocument(doc)}
-                            disabled={downloadingDocId === doc.id}
-                            className="p-2 text-gray-500 hover:text-blue-600 hover:bg-gray-100 rounded-lg transition-colors disabled:opacity-50"
-                            aria-label={`Download ${doc.name}`}
-                          >
-                            {downloadingDocId === doc.id ? (
-                              <Loader2 className="w-4 h-4 animate-spin" />
-                            ) : (
-                              <Download className="w-4 h-4" />
-                            )}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setDocumentUploadError(null)
-                            setDocToDelete(doc)
-                          }}
-                          disabled={isDeletingDocId === doc.id}
-                          className="p-2 text-gray-500 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors disabled:opacity-50"
-                          aria-label="Delete document"
-                        >
-                          {isDeletingDocId === doc.id ? (
-                            <Loader2 className="w-4 h-4 animate-spin" />
-                          ) : (
-                            <Trash2 className="w-4 h-4" />
-                          )}
-                        </button>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
-              ) : ''}
-              {convertedLeadDocuments.length > 0 && (
-                <div className={patientDocuments.length > 0 ? 'mt-4' : ''}>
-                  <p className="mb-2 text-xs font-medium uppercase tracking-wide text-gray-500">
-                    Documents from lead
-                  </p>
-                  <ul className="divide-y divide-gray-200 rounded-lg border border-gray-200">
-                    {convertedLeadDocuments.map((doc) => (
-                      <li key={doc.id} className="flex items-center justify-between gap-4 bg-white px-4 py-3 hover:bg-gray-50">
-                        <div className="flex min-w-0 flex-1 items-center gap-3">
-                          <FileText className="h-5 w-5 shrink-0 text-gray-400" />
-                          <div className="min-w-0">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <p className="truncate text-sm font-medium text-gray-900">{doc.document_name}</p>
-                              <span className="rounded-full bg-gray-100 px-2 py-0.5 text-xs text-gray-600">From lead</span>
-                            </div>
-                            <p className="text-xs text-gray-500">
-                              {doc.document_type ? `${doc.document_type} · ` : ''}
-                              {new Date(doc.created_at).toLocaleDateString()}
-                            </p>
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => downloadConvertedLeadDocument(doc)}
-                          disabled={downloadingDocId === doc.id}
-                          className="rounded-lg p-2 text-gray-500 transition-colors hover:bg-gray-100 hover:text-blue-600 disabled:opacity-50"
-                          aria-label={`Download ${doc.document_name}`}
-                        >
-                          {downloadingDocId === doc.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-              {patientDocuments.length === 0 && convertedLeadDocuments.length === 0 && (
-                <p className="mt-2 text-center text-sm text-gray-500">No documents yet.</p>
-              )}
-            </div>
-          )}
-
-          {activeTab === 'caregiver-requirements' && <ClientCaregiverCompetencies
-            required={requiredCaregiverSkillSelections} preferred={preferredCaregiverSkillSelections} onEdit={openCaregiverReqsModal} />}
+          {activeTab === 'documents' && <ClientDocumentLibrary patientId={localClient.id} />}
 
           {activeTab === 'incidents' && (
             <div className="w-full space-y-4">
@@ -5091,15 +4890,14 @@ export default function ClientDetailContent({ client, representatives = [], care
         </form>
       </Modal>
 
-      {/* Delete confirmation (Representative, ADL, or Document) */}
+      {/* Delete confirmation (Representative or ADL) */}
       <Modal
-        isOpen={!!repToDelete || !!adlToDelete || !!docToDelete}
+        isOpen={!!repToDelete || !!adlToDelete}
         onClose={() => {
           setRepToDelete(null)
           setAdlToDelete(null)
-          setDocToDelete(null)
         }}
-        title={repToDelete ? 'Delete Representative?' : adlToDelete ? 'Remove ADL?' : docToDelete ? 'Delete Document?' : ''}
+        title={repToDelete ? 'Delete Representative?' : adlToDelete ? 'Remove ADL?' : ''}
         size="sm"
       >
         <div className="space-y-4">
@@ -5115,16 +4913,10 @@ export default function ClientDetailContent({ client, representatives = [], care
               <strong>{adlLists.find((a) => a.name === adlToDelete)?.name ?? adlToDelete}</strong>
               {' '}from this client&apos;s ADL plan? This cannot be undone.
             </p>
-          ) : docToDelete ? (
-            <p className="text-gray-600">
-              Are you sure you want to delete the document{' '}
-              <strong>{docToDelete.name || 'this file'}</strong>
-              ? This cannot be undone.
-            </p>
           ) : null}
-          {(repToDelete && repListError) || (adlToDelete && adlPlanError) || (docToDelete && documentUploadError) ? (
+          {(repToDelete && repListError) || (adlToDelete && adlPlanError) ? (
             <p className="text-sm text-red-600 bg-red-50 p-2 rounded-lg">
-              {repToDelete ? repListError : adlToDelete ? adlPlanError : documentUploadError}
+              {repToDelete ? repListError : adlToDelete ? adlPlanError : null}
             </p>
           ) : null}
           <div className="flex justify-end gap-2">
@@ -5134,8 +4926,7 @@ export default function ClientDetailContent({ client, representatives = [], care
               onClick={() => {
                 setRepToDelete(null)
                 setAdlToDelete(null)
-                setDocToDelete(null)
-              }}
+                  }}
             >
               Cancel
             </Button>
@@ -5147,12 +4938,10 @@ export default function ClientDetailContent({ client, representatives = [], care
                   handleDeleteRep()
                 } else if (adlToDelete) {
                   handleDeleteAdl(adlToDelete)
-                } else if (docToDelete) {
-                  handleDeleteDocument(docToDelete)
                 }
               }}
-              disabled={(!!repToDelete && deletingRepId === repToDelete.id) || (!!adlToDelete && deletingAdlCode === adlToDelete) || (!!docToDelete && isDeletingDocId === docToDelete.id)}
-              loading={(!!repToDelete && deletingRepId === repToDelete.id) || (!!adlToDelete && deletingAdlCode === adlToDelete) || (!!docToDelete && isDeletingDocId === docToDelete.id)}
+              disabled={(!!repToDelete && deletingRepId === repToDelete.id) || (!!adlToDelete && deletingAdlCode === adlToDelete)}
+              loading={(!!repToDelete && deletingRepId === repToDelete.id) || (!!adlToDelete && deletingAdlCode === adlToDelete)}
             >
               Delete
             </Button>
@@ -5182,8 +4971,9 @@ export default function ClientDetailContent({ client, representatives = [], care
         title={`File Incident Report — ${patientFullName(localClient)}`}
         size="md"
       >
-        <form onSubmit={handleSaveIncident} className="space-y-4">
+        <form onSubmit={handleSaveIncident} noValidate className="space-y-4">
           <p className="text-sm text-gray-600">Complete all fields and attach the incident report file.</p>
+          {incidentErrors.fileSelected&&<p id="incident-file-error" role="alert" className="text-sm text-red-600">{incidentErrors.fileSelected.message}</p>}
 
           <div className="rounded-lg border border-amber-400 bg-[#FFF8E5] px-4 py-3 flex items-start gap-3">
             <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" aria-hidden />
@@ -5193,7 +4983,7 @@ export default function ClientDetailContent({ client, representatives = [], care
           </div>
 
           {incidentFormError && (
-            <div className="bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-lg text-sm">
+            <div role="alert" className="bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-lg text-sm">
               {incidentFormError}
             </div>
           )}
@@ -5207,11 +4997,12 @@ export default function ClientDetailContent({ client, representatives = [], care
                 <input
                   id="incident-incident_date"
                   type="date"
-                  value={incidentForm.incident_date}
-                  onChange={(e) => setIncidentForm((p) => ({ ...p, incident_date: e.target.value }))}
+                  {...registerIncident('incident_date')}
+                  aria-invalid={!!incidentErrors.incident_date} aria-describedby={incidentErrors.incident_date?'incident-incident_date-error':undefined}
                   className="block w-full px-4 py-2 pr-10 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
                   disabled={isSavingIncident}
                 />
+              {incidentErrors.incident_date&&<p id="incident-incident_date-error" role="alert" className="text-xs text-red-600">{incidentErrors.incident_date.message}</p>}
                 <Calendar className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400 pointer-events-none" />
               </div>
             </div>
@@ -5223,11 +5014,12 @@ export default function ClientDetailContent({ client, representatives = [], care
                 <input
                   id="incident-reporting_date"
                   type="date"
-                  value={incidentForm.reporting_date}
-                  onChange={(e) => setIncidentForm((p) => ({ ...p, reporting_date: e.target.value }))}
+                  {...registerIncident('reporting_date')}
+                  aria-invalid={!!incidentErrors.reporting_date} aria-describedby={incidentErrors.reporting_date?'incident-reporting_date-error':undefined}
                   className="block w-full px-4 py-2 pr-10 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
                   disabled={isSavingIncident}
                 />
+              {incidentErrors.reporting_date&&<p id="incident-reporting_date-error" role="alert" className="text-xs text-red-600">{incidentErrors.reporting_date.message}</p>}
                 <Calendar className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400 pointer-events-none" />
               </div>
             </div>
@@ -5240,8 +5032,8 @@ export default function ClientDetailContent({ client, representatives = [], care
             <input
               id="incident-primary_contact"
               type="text"
-              value={incidentForm.primary_contact_person}
-              onChange={(e) => setIncidentForm((p) => ({ ...p, primary_contact_person: e.target.value }))}
+                  {...registerIncident('primary_contact_person')}
+                  aria-invalid={!!incidentErrors.primary_contact_person} aria-describedby={incidentErrors.primary_contact_person?'incident-primary_contact_person-error':undefined}
               className="block w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
               disabled={isSavingIncident}
               placeholder="Full name of primary contact for this incident"
@@ -5255,12 +5047,13 @@ export default function ClientDetailContent({ client, representatives = [], care
             <textarea
               id="incident-description"
               rows={4}
-              value={incidentForm.description}
-              onChange={(e) => setIncidentForm((p) => ({ ...p, description: e.target.value }))}
+                  {...registerIncident('description')}
+                  aria-invalid={!!incidentErrors.description} aria-describedby={incidentErrors.description?'incident-description-error':undefined}
               className="block w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
               disabled={isSavingIncident}
               placeholder="Describe what occurred, when, where, and who was involved..."
             />
+              {incidentErrors.description&&<p id="incident-description-error" role="alert" className="text-xs text-red-600">{incidentErrors.description.message}</p>}
           </div>
 
           <div>
@@ -5274,6 +5067,7 @@ export default function ClientDetailContent({ client, representatives = [], care
               onChange={(e) => {
                 const file = e.target.files?.[0]
                 setIncidentFormFile(file ?? null)
+                setIncidentValue('fileSelected',!!file,{shouldValidate:true})
               }}
               className="hidden"
             />
@@ -5298,6 +5092,7 @@ export default function ClientDetailContent({ client, representatives = [], care
                   type="button"
                   onClick={() => {
                     setIncidentFormFile(null)
+                    setIncidentValue('fileSelected',false,{shouldValidate:true})
                     if (incidentFileInputRef.current) incidentFileInputRef.current.value = ''
                   }}
                   disabled={isSavingIncident}
@@ -5321,7 +5116,7 @@ export default function ClientDetailContent({ client, representatives = [], care
             </Button>
             <button
               type="submit"
-              disabled={isSavingIncident}
+              disabled={isSavingIncident || incidentSaveUnconfirmed}
               className="inline-flex items-center gap-2 px-4 py-2 bg-amber-500 text-white rounded-lg text-sm font-medium hover:bg-amber-600 disabled:opacity-50"
             >
               {isSavingIncident ? (

@@ -9,6 +9,7 @@ import { STORAGE_UPLOAD_FILE_EXTENSIONS, STORAGE_UPLOAD_MAX_BYTES, type UploadPu
 import { STORAGE_BUCKET } from '@/lib/storage/contracts'
 import { findAgencyDocumentUpload, lockAgencyDocumentUpload } from '@/lib/repositories/agency-documents'
 import { cleanupLicenseUpload, LicenseUploadCleanupError } from '@/lib/storage/license-upload-cleanup'
+import { lockClientDocumentUpload, registeredClientDocumentUpload } from '@/lib/repositories/client-documents'
 
 const MAX_MULTIPART_REQUEST_BYTES = STORAGE_UPLOAD_MAX_BYTES + 256 * 1024
 const PURPOSES = new Set<UploadPurpose>([
@@ -16,6 +17,7 @@ const PURPOSES = new Set<UploadPurpose>([
   'lead-document',
   'agency-document',
   'patient-document',
+  'client-contract-document',
   'caregiver-certification',
   'license-document',
   'license-requirement-template',
@@ -113,6 +115,21 @@ export async function DELETE(request: Request) {
       return Response.json({ error: error instanceof LicenseUploadCleanupError ? error.message : 'File cleanup failed' },
         { status: error instanceof LicenseUploadCleanupError ? error.status : 500 })
     }
+  }
+
+  if (claim.bucket === STORAGE_BUCKET.PATIENT || claim.bucket === STORAGE_BUCKET.LEAD) {
+    const bucket = claim.bucket
+    const purpose=claim.bucket===STORAGE_BUCKET.LEAD?(claim.tableName==='leads'?'lead-document':null):claim.tableName==='patient_service_contracts'?'client-contract-document':claim.tableName==='patient_incidents'?'patient-incident':claim.tableName==='patients'?'patient-document':null
+    if(!purpose)return Response.json({error:'Not found'},{status:404})
+    try{return await withUserContext(session.user.id,session.profile?.role??'',session.profile?.agency_id??null,async()=>{
+      const authorized=await authorizeStorageUpload(purpose,claim.recordId)
+      if(!authorized||authorized.agencyId!==claim.agencyId||!claim.path.startsWith(authorized.pathPrefix))return Response.json({error:'Not found'},{status:404})
+      await lockClientDocumentUpload(claim.path)
+      if(await registeredClientDocumentUpload(claim.path,bucket))return Response.json({error:'This file is already attached to a saved document'},{status:409})
+      await auditStoredObjectAccess(session.user.id,claim,'DELETE')
+      const result=await removeFiles(claim.bucket,[claim.path],{strict:true});if(result.error)throw result.error
+      return Response.json({success:true})
+    })}catch(error){reportUploadFailure('upload-cleanup',error);return Response.json({error:'File cleanup failed'},{status:500})}
   }
 
   if (claim.bucket === STORAGE_BUCKET.AGENCY) {

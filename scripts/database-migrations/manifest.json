@@ -375,6 +375,25 @@
         "production",
         "environment-base"
       ]
+    },
+    {
+      "id": "057",
+      "name": "client-document-library",
+      "file": "057-client-document-library.sql",
+      "verifier": "057-verify-client-document-library.sql",
+      "checksumSha256": "d9cfb46b7479ca18de9c6957882ac00cacdb4bb86b5fe2a0e7f2d14d65b678ad",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": []
+      },
+      "environments": [
+        "development",
+        "uat",
+        "production-staging",
+        "production",
+        "environment-base"
+      ]
     }
   ]
 }

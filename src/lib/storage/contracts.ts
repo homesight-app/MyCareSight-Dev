@@ -15,6 +15,7 @@ export type UploadPurpose =
   | 'lead-document'
   | 'agency-document'
   | 'patient-document'
+  | 'client-contract-document'
   | 'caregiver-certification'
   | 'license-document'
   | 'license-creation-document'

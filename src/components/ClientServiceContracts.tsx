@@ -1,10 +1,13 @@
 'use client'
 
 import { useEffect, useRef, useState, useCallback } from 'react'
-import { Pencil, Trash2 } from 'lucide-react'
+import { Download, Pencil, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import DataTable, { type DataTableColumn } from '@/components/ui/DataTable'
 import ClientContractEditor from '@/components/ClientContractEditor'
+import ClientDocumentLibrary from '@/components/ClientDocumentLibrary'
+import Modal from '@/components/Modal'
+import Button from '@/components/ui/PrimaryButton'
 import { listClientContractsAction, readContractEditorAction, changeClientContractAction } from '@/app/actions/client-contracts'
 import type { ContractListPage, ContractListRow } from '@/lib/repositories/client-contract-list'
 import type { PatientServiceContractRow } from '@/lib/repositories/patient-service-contracts'
@@ -27,8 +30,10 @@ export default function ClientServiceContracts({patientId,onChanged,onInteractio
   const [data,setData]=useState<ContractListPage>({rows:[],totalCount:0,summary:[]})
   const [loading,setLoading]=useState(true), [error,setError]=useState<string|null>(null), [busy,setBusy]=useState(false)
   const [editor,setEditor]=useState<{contract:PatientServiceContractRow|null}|null>(null)
+  const [documents,setDocuments]=useState<ContractListRow|null>(null)
+  const [documentsLocked,setDocumentsLocked]=useState(false)
   const request=useRef<{key:string;promise:ReturnType<typeof listClientContractsAction>}|null>(null)
-  useEffect(()=>{onInteractionLockChange?.(busy||!!editor);return()=>onInteractionLockChange?.(false)},[busy,editor,onInteractionLockChange])
+  useEffect(()=>{onInteractionLockChange?.(busy||!!editor||!!documents);return()=>onInteractionLockChange?.(false)},[busy,editor,documents,onInteractionLockChange])
   useEffect(()=>{const timer=setTimeout(()=>setQuery(p=>p.search===search?p:{...p,search,page:0}),400);return()=>clearTimeout(timer)},[search])
   useEffect(()=>{
     let current=true
@@ -78,7 +83,11 @@ export default function ClientServiceContracts({patientId,onChanged,onInteractio
   return <section className="space-y-4" aria-label="Service Contracts">
     <div><h2 className="text-lg font-semibold">Service Contracts</h2><p className="text-sm text-gray-500">Manage billing contracts, weekly hours and contract history.</p></div>
     <p className="text-sm text-gray-500">Contracts may overlap. Weekly hours apply separately to each contract; any overall client cap still applies.</p>
-    <DataTable label="Client service contracts" entityLabel="contracts" rows={data.rows} columns={columns} getRowKey={r=>r.id} getRowLabel={name}
+    <DataTable label="Client service contracts" entityLabel="contracts" rows={data.rows} columns={[...columns, {
+      key:'documents',label:'Documents',className:'whitespace-nowrap',render:row=><Button type="button" variant="secondary" size="sm" icon={Download}
+        aria-label={`Download documents for ${name(row)}`} disabled={busy||!!editor||!!documents}
+        onClick={()=>setDocuments(row)}>Download documents</Button>,
+    }]} getRowKey={r=>r.id} getRowLabel={name}
       pagination={{page:query.page,pageSize:25,totalCount:data.totalCount,onPageChange:page=>setQuery(p=>p.page===page?p:{...p,page})}}
       search={{value:search,onChange:setSearch,label:'Search contracts',placeholder:'Search contracts…'}}
       filters={[
@@ -93,7 +102,10 @@ export default function ClientServiceContracts({patientId,onChanged,onInteractio
         {label:'Set Active',hidden:row.status==='active',onClick:()=>void mutate(row,'active')},
         {label:'Set Inactive',hidden:row.status==='inactive',onClick:()=>void mutate(row,'inactive')},
         {label:'Delete Contract',icon:Trash2,destructive:true,onClick:()=>void mutate(row,'delete')},
-      ]} loading={loading} error={error} onRetry={()=>setRefresh(v=>v+1)} disabled={busy||!!editor} emptyMessage="No contracts match these filters."/>
+      ]} loading={loading} error={error} onRetry={()=>setRefresh(v=>v+1)} disabled={busy||!!editor||!!documents} emptyMessage="No contracts match these filters."/>
+    {documents&&<Modal isOpen title="Download contract documents" subtitle={name(documents)} size="xl" lockBodyScroll={!nested} closeOnEscape={!documentsLocked} onClose={()=>{if(!documentsLocked)setDocuments(null)}}>
+      <ClientDocumentLibrary key={documents.id} patientId={patientId} contractId={documents.id} allowUpload={false} nested onInteractionLockChange={setDocumentsLocked} />
+    </Modal>}
     {editor&&<ClientContractEditor key={editor.contract?.id??'new'} patientId={patientId} contract={editor.contract} nested={nested} onClose={()=>{setEditor(null);setRefresh(v=>v+1)}} onSaved={row=>{setEditor(null);void changed(editor.contract?undefined:row)}}/>}
   </section>
 }

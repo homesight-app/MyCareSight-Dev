@@ -1,5 +1,5 @@
 'use client'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import Link from 'next/link'
 import { Download, Trash2, ExternalLink } from 'lucide-react'
 import DataTable, { type DataTableColumn } from '@/components/ui/DataTable'
@@ -34,6 +34,7 @@ export default function ClientDocumentLibrary({
   draftContract = false,
   onFilesSelected,
   disabled = false,
+  onInteractionLockChange,
 }: {
   patientId: string
   contractId?: string
@@ -43,6 +44,7 @@ export default function ClientDocumentLibrary({
   draftContract?: boolean
   onFilesSelected?: (files: File[]) => void
   disabled?: boolean
+  onInteractionLockChange?: (locked: boolean) => void
 }) {
   const isContract = !!contractId || draftContract
   const [query, setQuery] = useState<ClientDocumentListInput>({
@@ -64,6 +66,10 @@ export default function ClientDocumentLibrary({
     [actionError, setActionError] = useState<string | null>(null)
   const [selected, setSelected] = useState<ClientDocumentRow | null>(null),
     [remove, setRemove] = useState<ClientDocumentRow | null>(null)
+  useLayoutEffect(() => {
+    onInteractionLockChange?.(busy || !!selected || !!remove)
+    return () => onInteractionLockChange?.(false)
+  }, [busy, selected, remove, onInteractionLockChange])
   const picker = useRef<HTMLInputElement>(null),
     request = useRef<{ key: string; promise: ReturnType<typeof listClientDocumentsAction> } | null>(
       null
@@ -150,7 +156,7 @@ export default function ClientDocumentLibrary({
       key: 'name',
       label: 'Document',
       sortable: true,
-      className: 'max-w-xs break-all',
+      className: 'min-w-48 max-w-xs break-all',
       render: (r) => r.file_name,
     },
     { key: 'type', label: 'Type', sortable: true, render: (r) => r.document_type || 'Other' },
@@ -185,6 +191,24 @@ export default function ClientDocumentLibrary({
       label: 'Uploaded',
       sortable: true,
       render: (r) => displayDate(r.uploaded_at),
+    },
+    {
+      key: 'download',
+      label: 'Download',
+      className: 'whitespace-nowrap',
+      render: (row) => (
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          icon={Download}
+          aria-label={`Download ${row.file_name}`}
+          disabled={disabled || busy || !!remove || !!selected}
+          onClick={() => void download(row)}
+        >
+          Download
+        </Button>
+      ),
     },
   ]
   return (

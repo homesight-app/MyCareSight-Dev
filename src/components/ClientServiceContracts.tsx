@@ -84,9 +84,10 @@ export default function ClientServiceContracts({patientId,onChanged,onInteractio
     <div><h2 className="text-lg font-semibold">Service Contracts</h2><p className="text-sm text-gray-500">Manage billing contracts, weekly hours and contract history.</p></div>
     <p className="text-sm text-gray-500">Contracts may overlap. Weekly hours apply separately to each contract; any overall client cap still applies.</p>
     <DataTable label="Client service contracts" entityLabel="contracts" rows={data.rows} columns={[...columns, {
-      key:'documents',label:'Documents',className:'whitespace-nowrap',render:row=><Button type="button" variant="secondary" size="sm" icon={Download}
+      key:'documents',label:'Download',className:'w-12 text-right whitespace-nowrap',render:row=><Button type="button" variant="ghost" size="sm" icon={Download} iconOnly
+        className="hover:text-info hover:bg-info-subtle" title="Download contract documents"
         aria-label={`Download documents for ${name(row)}`} disabled={busy||!!editor||!!documents}
-        onClick={()=>setDocuments(row)}>Download documents</Button>,
+        onClick={()=>setDocuments(row)} />,
     }]} getRowKey={r=>r.id} getRowLabel={name}
       pagination={{page:query.page,pageSize:25,totalCount:data.totalCount,onPageChange:page=>setQuery(p=>p.page===page?p:{...p,page})}}
       search={{value:search,onChange:setSearch,label:'Search contracts',placeholder:'Search contracts…'}}

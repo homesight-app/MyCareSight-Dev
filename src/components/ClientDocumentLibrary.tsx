@@ -195,19 +195,20 @@ export default function ClientDocumentLibrary({
     {
       key: 'download',
       label: 'Download',
-      className: 'whitespace-nowrap',
+      className: 'w-12 text-right whitespace-nowrap',
       render: (row) => (
         <Button
           type="button"
-          variant="secondary"
+          variant="ghost"
           size="sm"
           icon={Download}
+          iconOnly
+          className="hover:text-info hover:bg-info-subtle"
           aria-label={`Download ${row.file_name}`}
+          title="Download"
           disabled={disabled || busy || !!remove || !!selected}
           onClick={() => void download(row)}
-        >
-          Download
-        </Button>
+        />
       ),
     },
   ]

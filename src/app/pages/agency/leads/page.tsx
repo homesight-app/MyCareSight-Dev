@@ -1,4 +1,5 @@
 import { withAuthorizedAgencyLeadListRead } from '@/lib/repositories/agency-lead-reads'
+import { ensureAgencyLeadPipeline } from '@/lib/repositories/agency-lead-pipeline'
 import { z } from 'zod'
 import { agencyBranchesEnabled } from '@/lib/agency-branches'
 ﻿import { redirect } from 'next/navigation'
@@ -66,7 +67,7 @@ export default async function AgencyLeadsPage({
           timing.measure('counts', () => q.getLeadStageCounts({ leadType: 'patient', agencyId, search, serviceType, source, owner, branchId })),
           timing.measure('sources', () => q.getLeadDistinctSources({ leadType: 'patient', agencyId })),
           timing.measure('owners', () => q.getLeadOwnerOptions({ leadType: 'patient', agencyId })),
-          timing.measure('stages', () => q.getAgencyLeadStages(agencyId)),
+          timing.measure('stages', () => ensureAgencyLeadPipeline(agencyId, session!.user.id)),
         ])
 
         const leads = (leadsResult.data ?? []) as Parameters<typeof LeadsContent>[0]['leads']

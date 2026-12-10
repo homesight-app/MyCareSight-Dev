@@ -207,6 +207,7 @@ export default function AddLeadModal({
   const [detailsError, setDetailsError] = useState<string | null>(null);
   const [stagesLoading, setStagesLoading] = useState(false);
   const [stagesError, setStagesError] = useState<string | null>(null);
+  const [stageRetry, setStageRetry] = useState(0);
   const [ownersLoading, setOwnersLoading] = useState(false);
   const [ownersError, setOwnersError] = useState<string | null>(null);
 
@@ -342,14 +343,14 @@ export default function AddLeadModal({
     setStagesLoading(true); setStagesError(null);
     getAgencyLeadStagesAction(context.agencyId).then(({ data }) => {
       if (cancelled) return;
-      if (!data?.length) { setStagesError('Unable to load stages. Close and reopen the editor to retry.'); return; }
+      if (!data?.length) { setStagesError('Unable to load stages. Try again.'); return; }
       setPatientStages(data as AgencyLeadStage[]);
       setValue('stage', getValues('stage'));
     }).catch(() => {
-      if (!cancelled) setStagesError('Unable to load stages. Close and reopen the editor to retry.');
+      if (!cancelled) setStagesError('Unable to load stages. Try again.');
     }).finally(() => { if (!cancelled) setStagesLoading(false); });
     return () => { cancelled = true; };
-  }, [isOpen, context.leadType, context.agencyId, initialStages, getValues, setValue]);
+  }, [isOpen, context.leadType, context.agencyId, initialStages, getValues, setValue, stageRetry]);
 
   useEffect(() => {
     if (contactMode !== "existing" || agencies.length > 0) return;
@@ -562,7 +563,9 @@ export default function AddLeadModal({
         {detailsLoading && <p role="status">Loading lead contact details...</p>}
         {detailsError && <p role="alert" className="text-sm text-red-600">{detailsError}</p>}
         {stagesLoading && <p role="status">Loading stages...</p>}
-        {stagesError && <p role="alert" className="text-sm text-red-600">{stagesError}</p>}
+        {stagesError && <div role="alert" className="flex items-center gap-3 text-sm text-red-600">{stagesError}
+          <Button type="button" variant="secondary" size="sm" onClick={() => setStageRetry(value => value + 1)}>Retry stages</Button>
+        </div>}
         {ownersLoading && <p role="status">Loading lead owners...</p>}
         {ownersError && <p role="alert" className="text-sm text-red-600">{ownersError}</p>}
         <fieldset disabled={isSubmitting || detailsLoading || !!detailsError || stagesLoading || !!stagesError || ownersLoading || !!ownersError} className="space-y-5 min-w-0">

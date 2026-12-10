@@ -207,6 +207,21 @@ const seededStages = [
   { id: 'signed', key: 'closed_signed', label: 'Closed \u2013 Signed', color: '', sort_order: 90, is_entry: false, is_won: true, is_lost: false },
 ]
 
+test('stage retry stays in the editor, preserves the saved choice and never uses the Admin pipeline',async()=>{
+  jest.mocked(getAgencyLeadStagesAction).mockResolvedValueOnce({success:false,error:'Synthetic unavailable',data:null})
+    .mockResolvedValueOnce({success:true,error:null,data:seededStages})
+  render(<AddLeadModal isOpen onClose={jest.fn()} onSuccess={jest.fn()} context={{...AGENCY_LEAD_CONTEXT,agencyId:main}}
+    editLead={{...lead,stage:'closed_signed'}} editDetails={null} initialOwners={[]} />)
+  await screen.findByRole('button',{name:'Retry stages'})
+  expect(screen.getByRole('button',{name:'Save Changes'})).toBeDisabled()
+  expect(screen.getByLabelText('Stage')).toHaveValue('closed_signed')
+  expect(screen.queryByRole('option',{name:'Pricing Sent'})).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button',{name:'Retry stages'}))
+  await waitFor(()=>expect(screen.getByRole('button',{name:'Save Changes'})).toBeEnabled())
+  expect(screen.getByLabelText('Stage')).toHaveValue('closed_signed')
+  expect(getAgencyLeadStagesAction).toHaveBeenCalledTimes(2)
+})
+
 test('a preloaded editor shows the stored stage with no redundant stage, contact or owner action', () => {
   render(<AddLeadModal isOpen onClose={jest.fn()} onSuccess={jest.fn()} context={{...AGENCY_LEAD_CONTEXT,agencyId:main}}
     editLead={{...lead,stage:'closed_signed'}} editDetails={null} initialStages={seededStages} initialOwners={[]} />)

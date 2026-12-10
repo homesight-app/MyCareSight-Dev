@@ -166,13 +166,13 @@ export default function LeadsContent({
     localStorage.setItem(`leads-view-${context.leadType}`, viewMode);
   }, [viewMode, context.leadType]);
 
-  // Use agency-configured stages when available (agency context), fall back to admin hardcoded stages
+  // Agency patient pipelines never fall back to the platform sales pipeline.
   const activeStages = useMemo(
     () =>
       stages && stages.length > 0
         ? stages
-        : (LEAD_STAGES as unknown as AgencyLeadStage[]),
-    [stages],
+        : context.leadType === 'patient' ? [] : (LEAD_STAGES as unknown as AgencyLeadStage[]),
+    [stages, context.leadType],
   );
 
   const stageColorMap = useMemo(
@@ -356,6 +356,10 @@ export default function LeadsContent({
   return (
     <AgencyBranchOptionsProvider value={branchOptions}>
       <div className="bg-white rounded-xl shadow-md border border-gray-100 overflow-hidden">
+        {context.leadType==='patient'&&activeStages.length===0&&viewMode==='list'&&<div role="alert" className="flex flex-wrap items-center gap-3 p-4 text-sm text-red-600">
+          Agency stages are unavailable.
+          <Button type="button" variant="secondary" size="sm" onClick={()=>router.refresh()}>Retry stages</Button>
+        </div>}
         {/* Header */}
         <div className="px-4 py-4 sm:px-6 border-b border-gray-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
           <h2 className="text-lg font-semibold text-gray-900"></h2>

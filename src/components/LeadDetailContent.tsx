@@ -1,6 +1,7 @@
 'use client'
 
-import { useState, useTransition } from 'react'
+import { useEffect, useRef, useState, useTransition } from 'react'
+import { getAgencyLeadStagesAction } from '@/app/actions/agency-lead-stages'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { ArrowLeft, CheckSquare, Square, Trash2, ExternalLink, Pencil, Plus, ChevronDown } from 'lucide-react'
 import Button from '@/components/ui/PrimaryButton'
@@ -12,7 +13,7 @@ import { showValidationToast } from '@/lib/form-validation-toast'
 import LeadSignedModal from './LeadSignedModal'
 import LeadCollectRetainerModal from './LeadCollectRetainerModal'
 import ConvertToAgencyPromptModal from './ConvertToAgencyPromptModal'
-import { type LeadContext, LEAD_STAGES, NOTE_TYPES, type AgencyLeadStage } from '@/lib/constants/lead-configs'
+import { type LeadContext, LEAD_STAGES, NOTE_TYPES, AGENCY_LEAD_OUTCOME_LABELS, type AgencyLeadStage } from '@/lib/constants/lead-configs'
 import type { PatientLeadDetails } from '@/lib/supabase/query/leads'
 import {
   convertStoredPatientLeadToClientAction,
@@ -164,6 +165,40 @@ export default function LeadDetailContent({ lead, notes, tasks, documents, conte
   const [tab, setTab] = useState<'overview' | 'notes' | 'tasks' | 'documents'>(initialTab)
   const [unlinking, setUnlinking] = useState(false)
   const [editOpen, setEditOpen] = useState(false)
+  const [recoveredStages, setRecoveredStages] = useState<{ scope: string; data: AgencyLeadStage[] } | null>(null)
+  const [stagesLoading, setStagesLoading] = useState(false)
+  const [stageReadError, setStageReadError] = useState<string | null>(null)
+  const stageScope = `${context.agencyId ?? ''}:${lead.id}`
+  const stageRequest = useRef({ version: 0 })
+  const currentStageScope = useRef(stageScope)
+  currentStageScope.current = stageScope
+  useEffect(() => {
+    setStagesLoading(false)
+    setStageReadError(null)
+    setRecoveredStages(null)
+    const request = stageRequest.current
+    return () => { ++request.version }
+  }, [stageScope])
+  const retryStages = async () => {
+    if (!context.agencyId || stagesLoading) return
+    const version = ++stageRequest.current.version
+    const scope = stageScope
+    setStagesLoading(true)
+    setStageReadError(null)
+    try {
+      const result = await getAgencyLeadStagesAction(context.agencyId)
+      if (version !== stageRequest.current.version || currentStageScope.current !== scope) return
+      if (!result.success || !result.data?.length) {
+        setStageReadError('Unable to load agency stages. Try again.')
+        return
+      }
+      setRecoveredStages({ scope, data: result.data })
+    } catch {
+      if (version === stageRequest.current.version) setStageReadError('Unable to load agency stages. Try again.')
+    } finally {
+      if (version === stageRequest.current.version) setStagesLoading(false)
+    }
+  }
   const [isPending, startTransition] = useTransition()
 
   // Notes state
@@ -223,7 +258,14 @@ export default function LeadDetailContent({ lead, notes, tasks, documents, conte
     ? [assignedLeadOwner, ...owners]
     : owners
 
-  const activeStages = stages && stages.length > 0 ? stages : (LEAD_STAGES as unknown as AgencyLeadStage[])
+  const agencyStages = stages?.length ? stages : recoveredStages?.scope === stageScope ? recoveredStages.data : []
+  const activeStages = agencyStages.length ? agencyStages : context.leadType === 'patient' ? [] : (LEAD_STAGES as unknown as AgencyLeadStage[])
+  const stagesUnavailable = context.leadType === 'patient' && activeStages.length === 0
+  const currentStageLabel = activeStages.find(stage => stage.key === lead.stage)?.label
+    ?? (context.leadType === 'patient'
+      ? lead.stage === 'closed_signed' ? AGENCY_LEAD_OUTCOME_LABELS.signed
+        : lead.stage === 'closed_not_signed' ? AGENCY_LEAD_OUTCOME_LABELS.notSigned : 'Saved stage (choices unavailable)'
+      : lead.stage)
   const stageColorMap = Object.fromEntries(activeStages.map(s => [s.key, s.color]))
   const serviceTypeLabel = (key: string | null) =>
     key ? context.serviceTypes.find(s => s.key === key)?.label ?? key : '—'
@@ -573,13 +615,18 @@ export default function LeadDetailContent({ lead, notes, tasks, documents, conte
               {/* Stage */}
               <div className="bg-white rounded-xl border border-gray-200 p-5">
                 <h3 className="text-sm font-semibold text-gray-900 mb-3">Stage</h3>
+                {stagesUnavailable&&<div role="alert" className="mb-3 flex flex-wrap items-center gap-3 text-sm text-red-600">
+                  {stageReadError ?? 'Agency stages are unavailable.'}
+                  <Button type="button" variant="secondary" size="sm" loading={stagesLoading} onClick={()=>void retryStages()}>Retry stages</Button>
+                </div>}
                 <div className="relative">
                   <select
                     value={lead.stage}
                     onChange={e => handleStageChange(e.target.value)}
-                    disabled={isPending || isConverted}
+                    disabled={isPending || isConverted || stagesUnavailable || stagesLoading}
                     className="w-full appearance-none pl-3 pr-8 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 outline-none disabled:opacity-50"
                   >
+                    {stagesUnavailable&&<option value={lead.stage}>{currentStageLabel}</option>}
                     {activeStages.map(s => (
                       <option key={s.key} value={s.key}>{s.label}</option>
                     ))}
@@ -588,7 +635,7 @@ export default function LeadDetailContent({ lead, notes, tasks, documents, conte
                 </div>
                 <div className="mt-3 flex items-center gap-2 flex-wrap">
                   <span className={`inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium ${stageColorMap[lead.stage] ?? 'bg-gray-100 text-gray-600'}`}>
-                    {activeStages.find(s => s.key === lead.stage)?.label ?? lead.stage}
+                    {currentStageLabel}
                   </span>
                   {lead.stage === 'retainer' && !isConverted && (
                     <button
@@ -1125,7 +1172,7 @@ export default function LeadDetailContent({ lead, notes, tasks, documents, conte
         context={context}
         editLead={lead}
         editDetails={patientDetails}
-        initialStages={stages}
+        initialStages={activeStages}
         initialOwners={platformStaff.length ? platformStaff : undefined}
         branchesEnabled={branchesEnabled}
         canEditBranch={canEditBranch}

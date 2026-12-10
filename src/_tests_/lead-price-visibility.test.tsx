@@ -7,6 +7,9 @@ import { AGENCY_LEAD_CONTEXT, ADMIN_LEAD_CONTEXT } from '@/lib/constants/lead-co
 const router={push:jest.fn(),refresh:jest.fn()}
 jest.mock('next/navigation',()=>({useRouter:()=>router,useSearchParams:()=>new URLSearchParams()}))
 jest.mock('@/app/actions/leads',()=>({convertStoredPatientLeadToClientAction:jest.fn(),archiveLead:jest.fn()}))
+// This is a client-component test; stage recovery belongs to the mocked server
+// boundary rather than importing Next's cache/auth/database runtime into jsdom.
+jest.mock('@/app/actions/agency-lead-stages',()=>({getAgencyLeadStagesAction:jest.fn()}))
 jest.mock('@/components/AddLeadModal',()=>()=>null)
 jest.mock('@/components/AddNewClientModal',()=>()=>null)
 jest.mock('@/components/LeadSignedModal',()=>()=>null)

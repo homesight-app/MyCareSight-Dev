@@ -1,5 +1,10 @@
 # HIPAA Compliance Log
 
+### Correct the lead UI test boundary after the GitHub CI failure - 2026-12-09
+
+- Reproduced the supplied CI failure in `lead-price-visibility.test.tsx`: importing `LeadDetailContent` loaded the real newly referenced agency-stage server action, which imported Next's cache/server stream code into jsdom and failed before any of the suite's assertions ran (`TextEncoder is not defined`). The UI suite already mocked its other server actions; adding the missing agency-stage action mock restores that existing isolation pattern. No assertions were removed, runtime guard bypassed, global polyfill introduced, application permission changed or database operation performed. Existing server-action/repository tests continue to exercise the actual authorization implementation separately.
+- Validation: the previously failing suite passes all six tests; the complete `npm.cmd run test:ci -- --runInBand` run passes all 198 suites and 1,542 tests. TypeScript, targeted lint and whitespace checks passed. Production build/browser acceptance was not repeated for this test-only patch; prior application build and browser evidence remains unchanged. Files: `src/_tests_/lead-price-visibility.test.tsx` and this log. Safeguard evidence context: 45 CFR 164.312(a)(1), (b) and (c)(1); no safeguard behavior or PHI handling changed. A new commit/push is required for GitHub to exercise this correction; rerunning the older failed SHA cannot include local changes. No migration, deployment or hosted data access occurred.
+
 ### Pre-push review of the address/audit hardening batch - 2026-12-09
 
 - Rechecked the complete batch and remaining address entry points, new-client/lead-conversion server-bound inserts, fresh role/membership checks, explicit child ownership predicates, transaction/audit rollback, parent-before-child locks, editor lifecycle, blank-contact representation and migration compatibility. No additional release-blocking runtime defect was identified in the reviewed paths. No runtime behavior or deployed data was changed by this follow-up review.

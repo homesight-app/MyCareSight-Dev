@@ -14,6 +14,7 @@ import {updatePersonalProfile} from '@/app/actions/users'
 import { zodErrorToFieldErrors } from '@/lib/validation'
 import { createPatientIncidentSchema } from '@/lib/schemas/patient-incidents'
 import { reportDatabaseDiagnostic } from '@/lib/observability/database-diagnostics'
+import { addPatientAddressAction } from './patient-addresses'
 
 export type {
   PatientAdlDayScheduleUpsert,
@@ -461,7 +462,11 @@ export async function insertPatient(...args: Parameters<typeof q.insertPatient>)
 }
 
 export async function insertPatientAddress(...args: Parameters<typeof q.insertPatientAddress>) {
-  return ctx(() => q.insertPatientAddress(...args), { allowedRoles: PLATFORM_OR_AGENCY_MANAGER_ROLES })
+  // Legacy entry points share the profile editor's ownership and audit boundary.
+  const result = await addPatientAddressAction(args[0]?.patient_id, args[0])
+  return { data: result.address ?? null, error: result.error
+    ? { message: result.error, code: '', details: '', hint: '', name: 'Error' }
+    : null }
 }
 
 export async function insertPatientContractedHours(...args: Parameters<typeof q.insertPatientContractedHours>) {

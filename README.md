@@ -175,6 +175,7 @@ When users check "Remember me" during login, their session is extended for a lon
 | `DATABASE_URL` | Server-only Neon runtime connection | Yes |
 | `AUTH_SECRET` | Auth.js signing/encryption secret | Yes |
 | `AUTH_URL` | Canonical application origin, read at runtime for password-reset links; HTTPS required in production | Yes |
+| `SESSION_IDLE_TIMEOUT_MINUTES` | Server-only inactivity limit, whole minutes from 10 to 480; defaults to 120. Change in App Service settings and restart; valid sessions adopt it on their next activity, expired sessions remain expired. Five-minute warning and eight-hour maximum are unchanged. | No |
 | `AZURE_STORAGE_ACCOUNT_NAME` | Azure Blob Storage account name | Yes |
 | `SENSITIVE_DATA_KEY_PROVIDER` | `azure-key-vault` for deployed Azure environments; `environment` for local development and tests | When storing restricted identifiers |
 | `SENSITIVE_DATA_ENVIRONMENT` | Stable environment name bound into authenticated encryption, such as `development`, `uat`, or `production` | When storing restricted identifiers |

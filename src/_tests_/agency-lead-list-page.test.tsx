@@ -6,6 +6,7 @@ import { agencyBranchesEnabled } from '@/lib/agency-branches'
 import { requireAgencyCapability } from '@/lib/feature-access'
 
 jest.mock('server-only', () => ({}), { virtual: true })
+jest.mock('@/lib/repositories/agency-lead-pipeline',()=>({ensureAgencyLeadPipeline:jest.fn(async()=>({data:[],error:null}))}))
 jest.mock('@/app/actions/agency-branches', () => ({ branchOptionsAction: jest.fn(async () => ({ success: true, data: [] })) }))
 
 const agency = '73000000-0000-4000-8000-000000000002'

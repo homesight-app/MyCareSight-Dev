@@ -1,6 +1,8 @@
 'use client'
 
 import { useState } from 'react'
+import { useForm } from 'react-hook-form'
+import { zodResolver } from '@hookform/resolvers/zod'
 import { Lock, Trash2, ChevronUp, ChevronDown, Plus } from 'lucide-react'
 import {
   createAgencyLeadStageAction,
@@ -9,6 +11,7 @@ import {
   reorderAgencyLeadStagesAction,
 } from '@/app/actions/agency-lead-stages'
 import { agencyLeadStageLabel, type AgencyLeadStage } from '@/lib/constants/lead-configs'
+import { agencyStageRenameSchema } from '@/lib/schemas/agency-lead-stage'
 
 const COLOR_PRESETS = [
   { label: 'Gray',   value: 'bg-gray-100 text-gray-600',    swatch: 'bg-gray-400' },
@@ -29,40 +32,38 @@ interface Props {
 export default function AgencyLeadStageSettings({ agencyId, initialStages }: Props) {
   const [stages, setStages] = useState<AgencyLeadStage[]>(() => initialStages.map(stage => ({ ...stage, label: agencyLeadStageLabel(stage) })))
   const [editingId, setEditingId] = useState<string | null>(null)
-  const [editLabel, setEditLabel] = useState('')
-  const [labelError, setLabelError] = useState('')
+  const { register, reset, handleSubmit, setError: setFieldError, formState: { errors } } = useForm<{ label: string }>({
+    resolver: zodResolver(agencyStageRenameSchema), mode: 'onBlur', defaultValues: { label: '' },
+  })
   const [colorPickerId, setColorPickerId] = useState<string | null>(null)
   const [saving, setSaving] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   const customStages = stages.filter(s => !s.is_entry && !s.is_won && !s.is_lost)
-  const lockedStages = stages.filter(s => s.is_entry || s.is_won || s.is_lost)
-
   const startEdit = (stage: AgencyLeadStage) => {
     setEditingId(stage.id)
-    setEditLabel(stage.label)
-    setLabelError('')
+    reset({ label: stage.label })
   }
 
   const cancelEdit = () => {
     setEditingId(null)
-    setEditLabel('')
-    setLabelError('')
+    reset({ label: '' })
   }
 
-  const saveLabel = async (stage: AgencyLeadStage) => {
-    if (!editLabel.trim()) {
-      setLabelError('Label is required')
-      return
-    }
+  const saveLabel = async (stage: AgencyLeadStage, values: { label: string }) => {
+    if (saving) return
     setSaving(stage.id)
-    const result = await updateAgencyLeadStageAction(agencyId, stage.id, { label: editLabel.trim() })
+    const result = await updateAgencyLeadStageAction(agencyId, stage.id, { label: values.label })
     setSaving(null)
     if (!result.success) {
+      if ('fieldErrors' in result && result.fieldErrors?.label?.[0]) {
+        setFieldError('label', { message: result.fieldErrors.label[0] })
+        return
+      }
       setError(result.error ?? 'Failed to save')
       return
     }
-    setStages(prev => prev.map(s => s.id === stage.id ? { ...s, label: editLabel.trim() } : s))
+    setStages(prev => prev.map(s => s.id === stage.id ? { ...s, label: result.data?.label ?? values.label } : s))
     setEditingId(null)
   }
 
@@ -79,7 +80,7 @@ export default function AgencyLeadStageSettings({ agencyId, initialStages }: Pro
   }
 
   const deleteStage = async (stageId: string) => {
-    if (!confirm('Delete this stage? Leads currently at this stage will retain the raw stage key.')) return
+    if (!confirm('Delete this stage? It can only be deleted if no leads are assigned to it.')) return
     setSaving(stageId)
     const result = await deleteAgencyLeadStageAction(agencyId, stageId)
     setSaving(null)
@@ -110,7 +111,10 @@ export default function AgencyLeadStageSettings({ agencyId, initialStages }: Pro
 
     const orderedIds = newFullOrder.map(s => s.id)
     const result = await reorderAgencyLeadStagesAction(agencyId, orderedIds)
-    if (!result.success) setError(result.error ?? 'Failed to reorder')
+    if (!result.success) {
+      setStages(stages)
+      setError(result.error ?? 'Failed to reorder')
+    }
   }
 
   const addStage = async () => {
@@ -151,7 +155,7 @@ export default function AgencyLeadStageSettings({ agencyId, initialStages }: Pro
   return (
     <div className="space-y-3">
       {error && (
-        <div className="px-3 py-2 bg-red-50 border border-red-200 rounded-lg text-sm text-red-700">
+        <div role="alert" className="px-3 py-2 bg-red-50 border border-red-200 rounded-lg text-sm text-red-700">
           {error}
           <button className="ml-2 underline text-xs" onClick={() => setError(null)}>Dismiss</button>
         </div>
@@ -226,23 +230,23 @@ export default function AgencyLeadStageSettings({ agencyId, initialStages }: Pro
               {/* Label */}
               <div className="flex-1 min-w-0">
                 {isEditing ? (
-                  <div>
+                  <form noValidate onSubmit={handleSubmit(values => saveLabel(stage, values))}>
                     <input
                       type="text"
-                      value={editLabel}
-                      onChange={e => { setEditLabel(e.target.value); if (e.target.value.trim()) setLabelError('') }}
-                      onBlur={() => saveLabel(stage)}
+                      aria-label="Stage name"
+                      aria-invalid={!!errors.label}
+                      aria-describedby={errors.label ? `stage-name-error-${stage.id}` : undefined}
+                      {...register('label', { onBlur: () => { void handleSubmit(values => saveLabel(stage, values))() } })}
                       onKeyDown={e => {
-                        if (e.key === 'Enter') { e.preventDefault(); saveLabel(stage) }
-                        if (e.key === 'Escape') cancelEdit()
+                        if (e.key === 'Escape') { e.preventDefault(); cancelEdit() }
                       }}
                       autoFocus
                       className="w-full px-2 py-0.5 text-sm border border-blue-400 rounded focus:outline-none focus:ring-1 focus:ring-blue-500"
                     />
-                    {labelError && (
-                      <p className="mt-0.5 text-xs text-red-600">{labelError}</p>
+                    {errors.label && (
+                      <p id={`stage-name-error-${stage.id}`} role="alert" className="mt-0.5 text-xs text-red-600">{errors.label.message}</p>
                     )}
-                  </div>
+                  </form>
                 ) : (
                   <button
                     type="button"
@@ -264,6 +268,7 @@ export default function AgencyLeadStageSettings({ agencyId, initialStages }: Pro
                 ) : (
                   <button
                     type="button"
+                    aria-label={`Delete ${stage.label}`}
                     disabled={isSaving}
                     onClick={() => deleteStage(stage.id)}
                     className="text-gray-300 hover:text-red-500 transition-colors disabled:opacity-40"

@@ -536,7 +536,7 @@ export async function getAgencyLeadStages(agencyId: string) {
       SELECT id, agency_id, key, label, color, sort_order, is_entry, is_won, is_lost, created_at
       FROM agency_lead_stages
       WHERE agency_id = ${agencyId}
-      ORDER BY sort_order ASC
+      ORDER BY sort_order ASC, id ASC
     `
     return { data: rows.map(stage => ({ ...stage, label: agencyLeadStageLabel(stage) })), error: null }
   } catch (err) {

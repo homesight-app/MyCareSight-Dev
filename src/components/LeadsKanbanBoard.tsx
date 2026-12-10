@@ -15,6 +15,7 @@ import { useDraggable, useDroppable } from '@dnd-kit/core'
 import { CSS } from '@dnd-kit/utilities'
 import { LEAD_STAGES, type LeadContext, type AgencyLeadStage } from '@/lib/constants/lead-configs'
 import { updateLeadStage } from '@/app/actions/leads'
+import Button from '@/components/ui/PrimaryButton'
 
 interface Lead {
   id: string
@@ -199,26 +200,26 @@ export default function LeadsKanbanBoard({ leads: initialLeads, context, search,
   const activeStageKeys = useMemo(() =>
     stages && stages.length > 0
       ? stages.filter(s => !s.is_won && !s.is_lost).map(s => s.key)
-      : ACTIVE_STAGE_KEYS,
-    [stages]
+      : context.leadType === 'patient' ? [] : ACTIVE_STAGE_KEYS,
+    [stages, context.leadType]
   )
   const terminalStageKeys = useMemo(() =>
     stages && stages.length > 0
       ? stages.filter(s => s.is_won || s.is_lost).map(s => s.key)
-      : TERMINAL_STAGE_KEYS,
-    [stages]
+      : context.leadType === 'patient' ? [] : TERMINAL_STAGE_KEYS,
+    [stages, context.leadType]
   )
   const dynamicLabelMap = useMemo(() =>
     stages && stages.length > 0
       ? Object.fromEntries(stages.map(s => [s.key, s.label]))
-      : stageLabelMap,
-    [stages]
+      : context.leadType === 'patient' ? {} : stageLabelMap,
+    [stages, context.leadType]
   )
   const dynamicBgMap = useMemo(() =>
     stages && stages.length > 0
       ? Object.fromEntries(stages.map(s => [s.key, `bg-${s.color.split(' ')[0].replace('bg-', '')}`]))
-      : STAGE_HEADER_BG,
-    [stages]
+      : context.leadType === 'patient' ? {} : STAGE_HEADER_BG,
+    [stages, context.leadType]
   )
 
   const filteredLeads = useMemo(() => {
@@ -274,6 +275,11 @@ export default function LeadsKanbanBoard({ leads: initialLeads, context, search,
   const handleNavigate = useCallback((id: string) => {
     router.push(`${context.detailPath}/${id}`)
   }, [router, context.detailPath])
+
+  if(context.leadType==='patient'&&!stages?.length)return <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-red-600">
+    Agency stages are unavailable.
+    <Button type="button" variant="secondary" size="sm" onClick={()=>router.refresh()}>Retry stages</Button>
+  </div>
 
   return (
     <div>

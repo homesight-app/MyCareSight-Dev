@@ -25,6 +25,19 @@ const stalled = (_url: unknown, init: RequestInit) => new Promise<Response>((_re
   init.signal?.addEventListener('abort', () => reject(new DOMException('synthetic private failure', 'AbortError')), { once: true })
 })
 
+test('a two-hour server deadline warns after 115 idle minutes without healthy polling',async()=>{
+  const start=Date.now(), value={serverNow:start,expiresAt:start+120*60_000,absoluteExpiresAt:start+8*60*60_000}
+  fetchMock.mockResolvedValue({ok:true,status:200,json:async()=>({...value,serverNow:Date.now()})})
+  await mount()
+  await act(async()=>{jest.advanceTimersByTime(115*60_000-1000)})
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  expect(fetchMock).toHaveBeenCalledTimes(1)
+  await act(async()=>{jest.advanceTimersByTime(1000)})
+  expect(screen.getByRole('heading',{name:'Your session is about to end'})).toBeVisible()
+  expect(screen.getByRole('status')).toHaveTextContent('5 minutes')
+  expect(fetchMock).toHaveBeenCalledTimes(2)
+})
+
 test('a ten-second timeout emits only a safe classification and recovers with one automatic GET', async () => {
   fetchMock.mockImplementationOnce(stalled)
   await mount()

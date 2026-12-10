@@ -53,7 +53,8 @@ import { expandSeriesOccurrences, recurrenceDateDefaults } from '@/lib/recurrenc
 import * as q from '@/app/actions/query-bridge'
 import type { PatientAddress } from '@/lib/supabase/query/patient-addresses'
 import { markScheduleMissedAction, markScheduleCancelledAction, markScheduleOnHoldAction, reinstateScheduleAction } from '@/app/actions/schedule-assignment-requests'
-import { addPatientAddressAction, updatePatientAddressAction, deletePatientAddressAction, setPrimaryPatientAddressAction } from '@/app/actions/patient-addresses'
+import { deletePatientAddressAction, setPrimaryPatientAddressAction } from '@/app/actions/patient-addresses'
+import ClientAddressModal from './ClientAddressModal'
 import type { PatientRepresentative } from '@/lib/supabase/query/patients-representatives'
 import type { PatientDocument } from '@/lib/supabase/query/patients'
 import type { LeadDocumentRecord } from '@/lib/repositories/lead-documents'
@@ -81,8 +82,6 @@ import ClientDocumentLibrary from '@/components/ClientDocumentLibrary'
 import ClientRecordNavigation from './ClientRecordNavigation'
 import ClientCaregiverCompetencies from './ClientCaregiverCompetencies'
 import { patientFullName } from '@/lib/patient-name'
-import { normalizeUSState } from '@/lib/constants'
-import StateSelect from '@/components/ui/StateSelect'
 import { encodeVisitAnytimeOccurrence, extractVisitTaskToken, isVisitTaskAssigned, visitTaskAnytimeFrequency, visitTaskAnytimeOccurrence, visitTaskAssignmentKey } from '@/lib/visit-task-codes'
 import { allCarePlanDaysEnabled, toggleCarePlanWeek } from '@/lib/care-plan-days'
 import { suggestedVisitTaskTokens } from '@/lib/visit-task-prefill'
@@ -330,9 +329,6 @@ export default function ClientDetailContent({ client, representatives = [], care
   const [addresses, setAddresses] = useState<PatientAddress[]>(initialAddresses)
   const [addressModalOpen, setAddressModalOpen] = useState(false)
   const [editingAddress, setEditingAddress] = useState<PatientAddress | null>(null)
-  const [addressForm, setAddressForm] = useState({ label: 'Home', street_address: '', city: '', state: '', zip_code: '', is_primary: false })
-  const [isSavingAddress, setIsSavingAddress] = useState(false)
-  const [addressError, setAddressError] = useState<string | null>(null)
   const [caregiverRequirements, setCaregiverRequirements] = useState<string[]>(initialCaregiverRequirements?.skill_codes ?? [])
   const [preferredCaregiverSkills, setPreferredCaregiverSkills] = useState<string[]>(
     initialCaregiverRequirements?.preferred_skill_codes ?? []
@@ -3377,8 +3373,6 @@ export default function ClientDetailContent({ client, representatives = [], care
                   <button
                     onClick={() => {
                       setEditingAddress(null)
-                      setAddressForm({ label: 'Home', street_address: '', city: '', state: '', zip_code: '', is_primary: addresses.length === 0 })
-                      setAddressError(null)
                       setAddressModalOpen(true)
                     }}
                     className="flex items-center gap-1 text-sm font-medium text-blue-700 hover:underline"
@@ -3421,8 +3415,6 @@ export default function ClientDetailContent({ client, representatives = [], care
                             title="Edit address"
                             onClick={() => {
                               setEditingAddress(addr)
-                              setAddressForm({ label: addr.label, street_address: addr.street_address, city: addr.city, state: normalizeUSState(addr.state ?? ''), zip_code: addr.zip_code, is_primary: addr.is_primary })
-                              setAddressError(null)
                               setAddressModalOpen(true)
                             }}
                             className="p-1.5 hover:bg-gray-100 rounded"
@@ -6499,149 +6491,21 @@ export default function ClientDetailContent({ client, representatives = [], care
         <div className="mt-4 flex justify-end"><Button type="button" variant="secondary" disabled={contractManagerBusy} onClick={() => setServiceContractsModalOpen(false)}>Done</Button></div>
       </Modal>}
 
-      {/* Address Add / Edit Modal */}
-      {addressModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <div className="bg-white rounded-xl shadow-2xl w-full max-w-lg">
-            <div className="sticky top-0 bg-white border-b border-gray-200 px-6 py-4 flex items-center justify-between rounded-t-xl">
-              <h2 className="text-lg font-bold text-gray-900">{editingAddress ? 'Edit Address' : 'Add Address'}</h2>
-              <button onClick={() => setAddressModalOpen(false)} className="p-2 hover:bg-gray-100 rounded-lg">
-                <X className="w-4 h-4 text-gray-500" />
-              </button>
-            </div>
-            <div className="p-6 space-y-4">
-              {addressError && (
-                <div className="p-3 bg-red-50 border border-red-200 text-red-700 rounded-lg text-sm">{addressError}</div>
-              )}
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Label</label>
-                <select
-                  value={addressForm.label}
-                  onChange={(e) => setAddressForm(f => ({ ...f, label: e.target.value }))}
-                  className="w-full rounded border border-gray-300 px-3 py-2 text-sm bg-white"
-                >
-                  <option>Home</option>
-                  <option>Work</option>
-                  <option>Facility</option>
-                  <option>Other</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Street Address *</label>
-                <input
-                  type="text"
-                  value={addressForm.street_address}
-                  onChange={(e) => setAddressForm(f => ({ ...f, street_address: e.target.value }))}
-                  className="w-full rounded border border-gray-300 px-3 py-2 text-sm"
-                  placeholder="123 Main Street"
-                />
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">City *</label>
-                  <input
-                    type="text"
-                    value={addressForm.city}
-                    onChange={(e) => setAddressForm(f => ({ ...f, city: e.target.value }))}
-                    className="w-full rounded border border-gray-300 px-3 py-2 text-sm"
-                    placeholder="Austin"
-                  />
-                </div>
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">ZIP Code *</label>
-                  <input
-                    type="text"
-                    value={addressForm.zip_code}
-                    onChange={(e) => setAddressForm(f => ({ ...f, zip_code: e.target.value }))}
-                    className="w-full rounded border border-gray-300 px-3 py-2 text-sm"
-                    placeholder="78701"
-                  />
-                </div>
-              </div>
-              <div>
-                <label htmlFor="client-address-state" className="block text-sm font-medium text-gray-700 mb-1">State *</label>
-                <StateSelect
-                  id="client-address-state"
-                  currentValue={addressForm.state}
-                  value={addressForm.state}
-                  onChange={(e) => setAddressForm(f => ({ ...f, state: e.target.value }))}
-                  className="w-full rounded border border-gray-300 px-3 py-2 text-sm bg-white"
-                />
-              </div>
-              <div className="flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  id="addr-is-primary"
-                  checked={addressForm.is_primary}
-                  disabled={editingAddress?.is_primary || addresses.length === 0}
-                  onChange={(e) => setAddressForm(f => ({ ...f, is_primary: e.target.checked }))}
-                  className="h-4 w-4 rounded border-gray-300 text-blue-600"
-                />
-                <label htmlFor="addr-is-primary" className="text-sm text-gray-700">Set as primary address</label>
-              </div>
-            </div>
-            <div className="px-6 pb-6 flex justify-end gap-3">
-              <Button
-                variant="secondary"
-                type="button"
-                onClick={() => setAddressModalOpen(false)}
-              >
-                Cancel
-              </Button>
-              <Button
-                variant="primary"
-                type="button"
-                disabled={isSavingAddress}
-                loading={isSavingAddress}
-                onClick={async () => {
-                  if (!addressForm.street_address.trim() || !addressForm.city.trim() || !addressForm.state || !addressForm.zip_code.trim()) {
-                    setAddressError('Street address, city, state, and ZIP code are required.')
-                    return
-                  }
-                  setIsSavingAddress(true)
-                  setAddressError(null)
-                  if (editingAddress) {
-                    const prev = addresses
-                    const updated = addresses.map(a => a.id === editingAddress.id
-                      ? { ...a, ...addressForm }
-                      : addressForm.is_primary ? { ...a, is_primary: false } : a)
-                    setAddresses(updated)
-                    const { error } = await updatePatientAddressAction(editingAddress.id, localClient.id, addressForm)
-                    if (error) { setAddresses(prev); setAddressError(error) }
-                    else setAddressModalOpen(false)
-                  } else {
-                    const { error, id } = await addPatientAddressAction(localClient.id, {
-                      patient_id: localClient.id,
-                      ...addressForm,
-                    })
-                    if (error) { setAddressError(error) }
-                    else {
-                      // Optimistically append the new address (server action revalidated path)
-                      const newAddr: PatientAddress = {
-                        id: id ?? crypto.randomUUID(),
-                        patient_id: localClient.id,
-                        agency_id: '',
-                        ...addressForm,
-                        created_at: new Date().toISOString(),
-                        updated_at: new Date().toISOString(),
-                      }
-                      setAddresses(prev =>
-                        addressForm.is_primary
-                          ? [...prev.map(a => ({ ...a, is_primary: false })), newAddr]
-                          : [...prev, newAddr]
-                      )
-                      setAddressModalOpen(false)
-                    }
-                  }
-                  setIsSavingAddress(false)
-                }}
-              >
-                {editingAddress ? 'Save Changes' : 'Add Address'}
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Address editor reuses the shared validated form and modal. */}
+      {addressModalOpen && <ClientAddressModal
+        key={localClient.id + ':' + (editingAddress?.id ?? 'new')}
+        patientId={localClient.id} address={editingAddress} firstAddress={addresses.length === 0}
+        onClose={() => setAddressModalOpen(false)}
+        onSaved={saved => {
+          setAddresses(previous => {
+            const next = previous.some(address => address.id === saved.id)
+              ? previous.map(address => address.id === saved.id ? saved : address)
+              : [...previous, saved]
+            return saved.is_primary ? next.map(address => address.id === saved.id ? address : { ...address, is_primary: false }) : next
+          })
+          setAddressModalOpen(false)
+        }}
+      />}
 
       <UpgradePromptModal open={upgradeOpen} onClose={() => setUpgradeOpen(false)} />
     </div>

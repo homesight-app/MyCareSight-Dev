@@ -266,6 +266,16 @@ npm.cmd run db:migrations:validate
 
 `--runInBand` limits local test concurrency; it does not narrow test selection. These checks use synthetic fixtures/offline migration validation, do not apply migrations to Neon and do not change a ledger. A failed PR check requires committing/pushing the corrected test/configuration files so GitHub tests the new commit; rerunning an unchanged failing commit does not include local fixes. Reverting this test-only correction requires no application or database rollback.
 
+## Audit history protection: migration 059
+
+Managed **059 — append-only audit history** leaves existing audit rows, table ownership, RLS policies/flags and application SELECT/INSERT access unchanged. It removes application/jobs/PUBLIC UPDATE (including column grants), DELETE, TRUNCATE and TRIGGER privileges and adds an ALWAYS statement guard against historical UPDATE/DELETE/TRUNCATE. No row backfill, manual ledger entry or standalone grant script is required.
+
+Use the normal target-verified Development status/apply/status and deployment workflow gates. The migration requires the isolated schema owner, the expected audit-table owner, existing application read/insert grants, and runtime roles that cannot assume schema ownership. Unexpected inherited mutation privileges or verifier failures abort and roll back the migration. Inspect the underlying ownership/grant discrepancy before retrying; do not weaken the verifier or grant ownership to the runtime. These checks execute on each actual deployment target; local synthetic tests do not establish Production parity.
+
+After Development/UAT application, verify one client address create/edit/primary change, one contact save with blank optional phone/email, and normal status/note/document actions that append audit events. Use synthetic records. An authenticated runtime must retain its authorized audit reads and inserts, while direct audit UPDATE/DELETE/TRUNCATE are denied. The migration's verifier tests privileges/guard metadata without changing history. Audit-read tenant scoping remains a separate review item; 059 deliberately does not blanket-enable RLS.
+
+On application rollback, retain 059's guard and restricted grants: existing audit writers append with INSERT. Do not disable the guard or restore runtime mutation privileges to resolve an application error. Retention, repair, restore or an exceptional purge needs a separately reviewed owner-controlled procedure; schema owners remain able to alter DDL, so this is not an independent WORM/administrator-proof archive. The address ownership fix should be corrected forward rather than rolled back to its vulnerable action.
+
 ## GitHub enablement gate
 
 Do not extend `db:migrations:apply` to protected staging or production jobs until:
@@ -280,3 +290,5 @@ Do not extend `db:migrations:apply` to protected staging or production jobs unti
 8. production reviewer controls are revisited after cutover.
 
 The intended promotion policy remains automatic UAT migration after merge, manual environment-gated staging migration, and protected manual production migration. Database migration must complete and verify before the matching application SHA is deployed.
+
+Managed **058 — session idle deadlines** adds a persisted idle-expiration column and compatibility guard to `auth_sessions`. Existing rows retain their effective previous 45-minute deadline, including expired rows; defaults created by older application instances remain compatible. The new runtime must start only after this migration verifies successfully. Use the normal target-verified Development runner and the existing environment deployment migration gates, not an ad hoc SQL script or a manual ledger insert. Future changes to the App Service setting `SESSION_IDLE_TIMEOUT_MINUTES` require only an app restart; they do not require another migration/deployment. See `docs/operations/production-deployment.md` for adoption and rollback semantics. This session prepared and tested the migration using synthetic PostgreSQL fixtures; it did not apply it to a live database.

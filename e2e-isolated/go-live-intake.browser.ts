@@ -39,7 +39,7 @@ test.beforeAll(async () => {
     export async function fetchLeadEditDetailsAction(){window.intakeReview.editorReads.contact++;return {success:true,error:null,data:{poc_name:'Synthetic Representative',poc_phone:'',poc_relationship:'child',poc_email:'representative@example.test',start_date:'2026-12-10'}}}
     export async function getLeadCollaboratorOptionsAction(){window.intakeReview.editorReads.owners++;return {data:[],currentUserId:null}}
     export async function getActiveAgencyOptionsAction(){return {data:[]}}
-    export async function getAgencyLeadStagesAction(){window.intakeReview.editorReads.stages++;return {data:[{key:'new',label:'New'},{key:'closed_signed',label:'Closed ? Signed',is_won:true}]}}
+    export async function getAgencyLeadStagesAction(){window.intakeReview.editorReads.stages++;if(window.intakeReview.stageFailure)return {success:false,error:'Synthetic stage failure',data:null};return {success:true,data:[{key:'new',label:'New'},{key:'closed_signed',label:'Closed – Signed',is_won:true}]}}
     export async function updateCertificationDetails(recordId,agencyId,data){window.intakeReview.writes.push({kind:'certification',data});return {success:true}}
     export async function deleteLicenseDocument(){return {success:true}}
     export async function linkProgramToCertification(){return {success:true}}
@@ -50,8 +50,8 @@ test.beforeAll(async () => {
     export async function getPeopleForAgency(){return {keyStaff:[]}}
     export async function branchOptionsAction(){window.intakeReview.options++;return {success:true,data:[{id:id(1),name:'Main',status:'active',is_default:true},...(window.intakeReview.singleBranch?[]:[{id:id(2),name:'West',status:'active',is_default:false}])]}}
     export async function createAgencyLeadStageAction(){return {success:false,error:'Synthetic unused action'}}
-    export async function updateAgencyLeadStageAction(){return {success:true}}
-    export async function deleteAgencyLeadStageAction(){return {success:true}}
+    export async function updateAgencyLeadStageAction(agencyId,stageId,updates){window.intakeReview.writes.push({kind:'stage-edit',stageId,updates});return {success:true,data:updates}}
+    export async function deleteAgencyLeadStageAction(){return window.intakeReview.stageInUse?{success:false,error:'This stage is used by existing leads. Rename it instead, or reassign editable leads before deleting it.'}:{success:true}}
     export async function reorderAgencyLeadStagesAction(agencyId,ids){window.intakeReview.orders.push(ids);return {success:true}}
   `)
   fs.writeFileSync(entry, `
@@ -213,6 +213,51 @@ test('synthetic before/after client form retains field order and removes optiona
   await page.screenshot({ path: testInfo.outputPath('synthetic-client-after.png'), fullPage: true })
 })
 
+test('stage settings rename in place and retain used stages after an actionable deletion error', async ({ page }, testInfo) => {
+  await page.setContent(`<style>${css}</style><main id="root" style="padding:24px;max-width:740px;margin:auto"></main>`)
+  await page.addScriptTag({ content: bundle })
+  await page.evaluate(() => { (window as any).intakeReview.stageInUse = true; (window as any).mountIntake('stages') })
+  await page.getByRole('button', { name: 'Quoted', exact: true }).click()
+  const name = page.getByRole('textbox', { name: 'Stage name' })
+  await expect(name).toBeFocused()
+  await name.fill('   ')
+  await name.press('Enter')
+  await expect(name).toHaveAttribute('aria-invalid', 'true')
+  await expect(page.getByRole('alert')).toContainText('Label is required')
+  await name.fill('Synthetic quote follow-up')
+  await name.press('Enter')
+  await expect(page.getByRole('button', { name: 'Synthetic quote follow-up', exact: true })).toBeVisible()
+  expect(await page.evaluate(() => (window as any).intakeReview.writes)).toEqual([
+    { kind: 'stage-edit', stageId: 'quoted', updates: { label: 'Synthetic quote follow-up' } },
+  ])
+  await page.getByRole('button', { name: 'Contacted', exact: true }).click()
+  await name.fill('Synthetic canceled change')
+  await name.press('Escape')
+  await expect(page.getByRole('button', { name: 'Contacted', exact: true })).toBeVisible()
+  expect(await page.evaluate(() => (window as any).intakeReview.writes)).toHaveLength(1)
+  await page.getByRole('button', { name: 'Contacted', exact: true }).click()
+  await name.fill('Synthetic contact follow-up')
+  await name.blur()
+  await expect(page.getByRole('button', { name: 'Synthetic contact follow-up', exact: true })).toBeVisible()
+  expect(await page.evaluate(() => (window as any).intakeReview.writes)).toHaveLength(2)
+  page.once('dialog', dialog => { expect(dialog.message()).toContain('no leads'); return dialog.accept() })
+  const remove = page.getByRole('button', { name: 'Delete Synthetic quote follow-up', exact: true })
+  await remove.focus()
+  await remove.press('Enter')
+  await expect(page.getByRole('alert')).toContainText('Rename it instead')
+  await expect(remove).toBeVisible()
+  await page.screenshot({ path: testInfo.outputPath('synthetic-used-stage-delete.png') })
+  await page.setViewportSize({ width: 375, height: 812 })
+  await expect(remove).toBeVisible()
+  await page.screenshot({ path: testInfo.outputPath('synthetic-used-stage-delete-mobile.png') })
+  await page.getByRole('button', { name: 'Dismiss', exact: true }).click()
+  await page.evaluate(() => { (window as any).intakeReview.stageInUse = false })
+  page.once('dialog', dialog => dialog.accept())
+  await remove.click()
+  await expect(remove).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'New', exact: true })).toBeDisabled()
+})
+
 test('stage reorder arrows use visible blue, darker hover and keyboard activation with unchanged locked stages', async ({ page }, testInfo) => {
   await page.evaluate(() => (window as any).mountIntake('stages-baseline'))
   await expect(page.getByRole('button', { name: 'Closed \u2013 Signed', exact: true })).toBeVisible()
@@ -335,6 +380,29 @@ test('the consolidated lead editor remains scrollable and saveable on a narrow s
   expect(await page.evaluate(()=>(window as any).intakeReview.writes[0].data.patientDetails.pocName)).toBe('Mobile Synthetic Representative')
 })
 
+
+test('agency stage recovery stays local and passes the recovered choices to Edit without a duplicate read',async({page},testInfo)=>{
+  await page.evaluate(()=>{(window as any).intakeReview.stageFailure=true;(window as any).mountLeadDetail()})
+  await expect(page.getByRole('option',{name:'Pricing Sent',exact:true})).toHaveCount(0)
+  const retry=page.getByRole('button',{name:'Retry stages',exact:true})
+  await expect(retry).toBeVisible()
+  expect(await page.evaluate(()=>(window as any).intakeReview.editorReads.stages)).toBe(0)
+  await page.screenshot({path:testInfo.outputPath('synthetic-missing-pipeline-details.png'),fullPage:true})
+  await retry.click()
+  await expect(page.getByRole('alert')).toContainText('Unable to load agency stages. Try again.')
+  await page.evaluate(()=>(window as any).intakeReview.stageFailure=false)
+  await retry.focus();await page.keyboard.press('Enter')
+  await expect(retry).toHaveCount(0)
+  await expect(page.getByRole('option',{name:'Pricing Sent',exact:true})).toHaveCount(0)
+  expect(await page.evaluate(()=>(window as any).intakeReview.editorReads.stages)).toBe(2)
+  await page.getByRole('button',{name:'Edit',exact:true}).click()
+  await expect(page.getByLabel('Stage',{exact:true})).toHaveValue('closed_signed')
+  await expect(page.getByRole('button',{name:'Save Changes',exact:true})).toBeEnabled()
+  expect(await page.evaluate(()=>(window as any).intakeReview.editorReads.stages)).toBe(2)
+  await page.screenshot({path:testInfo.outputPath('synthetic-recovered-pipeline-editor.png'),fullPage:true})
+  await page.setViewportSize({width:390,height:844})
+  await page.screenshot({path:testInfo.outputPath('synthetic-recovered-pipeline-editor-mobile.png'),fullPage:true})
+})
 
 test('detail Edit reuses loaded stages, owners and an empty contact result on every opening',async({page},testInfo)=>{
   await page.evaluate(()=>(window as any).mountLeadDetail(true))

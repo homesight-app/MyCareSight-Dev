@@ -1,42 +1,57 @@
 'use server'
 
-import { revalidateTag } from 'next/cache'
-import { getSession } from '@/lib/auth'
-import sql from '@/db'
-import * as q from '@/lib/supabase/query'
+import { revalidatePath, revalidateTag } from 'next/cache'
+import { withUserContext } from '@/db'
+import { z } from 'zod'
+import { ensureAgencyLeadPipeline } from '@/lib/repositories/agency-lead-pipeline'
+import { BranchError } from '@/lib/repositories/agency-branches'
+import { createAgencyStage, updateAgencyStage, deleteAgencyStage, reorderAgencyStages } from '@/lib/repositories/agency-lead-stage-settings'
+import { createAgencyStageSchema, updateAgencyStageSchema, agencyStageOrderSchema } from '@/lib/schemas/agency-lead-stage'
 import { CACHE_TAG_AGENCY_LEAD_STAGES } from '@/lib/cache-tags'
 import { requirePlatformStaffOrAgencyRole } from '@/lib/permissions'
+import { zodErrorToFieldErrors } from '@/lib/validation'
 
-async function requireAgencyOwner(agencyId: string) {
-  const session = await getSession()
-  if (!session) return { error: 'Not authenticated', session: null }
-  const role = session.profile?.role
-  if (role !== 'company_owner') return { error: 'Forbidden', session: null }
-  if (session.profile?.agency_id !== agencyId) return { error: 'Forbidden', session: null }
-  return { error: null, session }
+function refreshStages() {
+  // A cache failure must not misreport a committed mutation as a failed save.
+  try {
+    revalidateTag(CACHE_TAG_AGENCY_LEAD_STAGES)
+    revalidatePath('/pages/agency/leads', 'layout')
+    revalidatePath('/pages/agency/reports/lead-pipeline')
+    revalidatePath('/pages/agency/configuration')
+  } catch { /* Refreshing the screen still reads the committed stage. */ }
+}
+
+function mutationError(error: unknown) {
+  return error instanceof BranchError ? error.message : 'Unable to save stages. Try again.'
 }
 
 export async function getAgencyLeadStagesAction(agencyId: string) {
-  const { error } = await requirePlatformStaffOrAgencyRole(agencyId)
-  if (error) return { success: false as const, error, data: null }
-  const { data, error: dbErr } = await q.getAgencyLeadStages(agencyId)
-  if (dbErr) return { success: false as const, error: dbErr.message, data: null }
-  return { success: true as const, error: null, data }
+  if (!z.uuid().safeParse(agencyId).success) return { success: false as const, error: 'Invalid agency.', data: null }
+  try {
+    const { error, session } = await requirePlatformStaffOrAgencyRole(agencyId)
+    if (error || !session) return { success: false as const, error: error ?? 'Not authenticated', data: null }
+    const { data } = await withUserContext(session.user.id, session.profile?.role ?? '', agencyId,
+      () => ensureAgencyLeadPipeline(agencyId, session.user.id))
+    return { success: true as const, error: null, data }
+  } catch {
+    return { success: false as const, error: 'Unable to load stages. Try again.', data: null }
+  }
 }
 
 export async function createAgencyLeadStageAction(
   agencyId: string,
   stageData: { label: string; color: string }
 ) {
-  if (!stageData.label.trim()) {
-    return { success: false as const, error: 'Label is required', data: null }
+  const parsed = createAgencyStageSchema.safeParse(stageData)
+  if (!z.uuid().safeParse(agencyId).success || !parsed.success) {
+    return { success: false as const, error: 'Check the stage label and color.', data: null,
+      ...(!parsed.success ? { fieldErrors: zodErrorToFieldErrors(parsed.error) } : {}) }
   }
-  const { error } = await requireAgencyOwner(agencyId)
-  if (error) return { success: false as const, error, data: null }
-  const { data, error: dbErr } = await q.createAgencyLeadStage(agencyId, stageData)
-  if (dbErr) return { success: false as const, error: dbErr.message, data: null }
-  revalidateTag(CACHE_TAG_AGENCY_LEAD_STAGES)
-  return { success: true as const, error: null, data }
+  try {
+    const data = await createAgencyStage(agencyId, parsed.data)
+    refreshStages()
+    return { success: true as const, error: null, data }
+  } catch (error) { return { success: false as const, error: mutationError(error), data: null } }
 }
 
 export async function updateAgencyLeadStageAction(
@@ -44,42 +59,35 @@ export async function updateAgencyLeadStageAction(
   stageId: string,
   updates: { label?: string; color?: string; sort_order?: number }
 ) {
-  if (updates.label !== undefined && !updates.label.trim()) {
-    return { success: false as const, error: 'Label is required', data: null }
+  const parsed = updateAgencyStageSchema.safeParse(updates)
+  if (!z.uuid().safeParse(agencyId).success || !z.uuid().safeParse(stageId).success || !parsed.success) {
+    return { success: false as const, error: 'Check the stage changes.', data: null,
+      ...(!parsed.success ? { fieldErrors: zodErrorToFieldErrors(parsed.error) } : {}) }
   }
-  const { error } = await requireAgencyOwner(agencyId)
-  if (error) return { success: false as const, error, data: null }
-  const { data, error: dbErr } = await q.updateAgencyLeadStage(stageId, updates)
-  if (dbErr) return { success: false as const, error: dbErr.message, data: null }
-  revalidateTag(CACHE_TAG_AGENCY_LEAD_STAGES)
-  return { success: true as const, error: null, data }
+  try {
+    const data = await updateAgencyStage(agencyId, stageId, parsed.data)
+    refreshStages()
+    return { success: true as const, error: null, data }
+  } catch (error) { return { success: false as const, error: mutationError(error), data: null } }
 }
 
 export async function deleteAgencyLeadStageAction(agencyId: string, stageId: string) {
-  const { error } = await requireAgencyOwner(agencyId)
-  if (error) return { success: false as const, error }
-  // Verify the stage is not locked before deleting
-  const [stage] = await sql<{ is_entry: boolean; is_won: boolean; is_lost: boolean }[]>`
-    SELECT is_entry, is_won, is_lost
-    FROM agency_lead_stages
-    WHERE id = ${stageId} AND agency_id = ${agencyId}
-    LIMIT 1
-  `
-  if (!stage) return { success: false as const, error: 'Stage not found' }
-  if (stage.is_entry || stage.is_won || stage.is_lost) {
-    return { success: false as const, error: 'This stage is locked and cannot be deleted' }
+  if (!z.uuid().safeParse(agencyId).success || !z.uuid().safeParse(stageId).success) {
+    return { success: false as const, error: 'Invalid stage.' }
   }
-  const { error: dbErr } = await q.deleteAgencyLeadStage(stageId)
-  if (dbErr) return { success: false as const, error: dbErr.message }
-  revalidateTag(CACHE_TAG_AGENCY_LEAD_STAGES)
-  return { success: true as const, error: null }
+  try {
+    await deleteAgencyStage(agencyId, stageId)
+    refreshStages()
+    return { success: true as const, error: null }
+  } catch (error) { return { success: false as const, error: mutationError(error) } }
 }
 
 export async function reorderAgencyLeadStagesAction(agencyId: string, orderedIds: string[]) {
-  const { error } = await requireAgencyOwner(agencyId)
-  if (error) return { success: false as const, error }
-  const { error: dbErr } = await q.reorderAgencyLeadStages(agencyId, orderedIds)
-  if (dbErr) return { success: false as const, error: (dbErr as { message?: string }).message ?? 'Reorder failed' }
-  revalidateTag(CACHE_TAG_AGENCY_LEAD_STAGES)
-  return { success: true as const, error: null }
+  const parsed = agencyStageOrderSchema.safeParse(orderedIds)
+  if (!z.uuid().safeParse(agencyId).success || !parsed.success) return { success: false as const, error: 'Invalid stage order.' }
+  try {
+    await reorderAgencyStages(agencyId, parsed.data)
+    refreshStages()
+    return { success: true as const, error: null }
+  } catch (error) { return { success: false as const, error: mutationError(error) } }
 }

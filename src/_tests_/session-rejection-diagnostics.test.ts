@@ -19,6 +19,7 @@ let sessionValidityReads = 0
 let activityWrites = 0
 let warning: jest.SpyInstance
 const priorSecret = process.env.AUTH_SECRET
+const priorIdle = process.env.SESSION_IDLE_TIMEOUT_MINUTES
 jest.mock('@/db', () => ({ __esModule: true, default: Object.assign((parts: TemplateStringsArray, ...values: unknown[]) => {
   const query = parts.reduce((text, part, index) => text + part + (index < values.length ? '$' + (index + 1) : ''), '')
   if (query.includes('UPDATE auth_sessions SET last_seen_at')) activityWrites++
@@ -52,12 +53,13 @@ beforeAll(async () => {
   await db.exec(`
     CREATE TABLE user_profiles(id uuid PRIMARY KEY, email text, role text, agency_id uuid, full_name text, is_active boolean, password_hash text DEFAULT 'synthetic', last_login_at timestamptz);
     CREATE TABLE user_agency_roles(user_id uuid, agency_id uuid, role text, status text);
-    CREATE TABLE auth_sessions(user_id uuid, token_hash text UNIQUE, expires_at timestamptz, revoked_at timestamptz, last_seen_at timestamptz DEFAULT now(), created_ip_hash text, user_agent_hash text, revoke_reason text);
+    CREATE TABLE auth_sessions(user_id uuid, token_hash text UNIQUE, expires_at timestamptz, idle_expires_at timestamptz DEFAULT now()+interval '35 minutes', revoked_at timestamptz, last_seen_at timestamptz DEFAULT now(), created_ip_hash text, user_agent_hash text, revoke_reason text);
     CREATE TABLE auth_rate_limit_events(scope text, subject_hash text, succeeded boolean, created_at timestamptz DEFAULT now());
     CREATE TABLE audit_log(agency_id uuid, table_name text, record_id uuid, action text, performed_by_user_id uuid, details jsonb);
   `)
 }, 60000)
 beforeEach(async () => {
+  delete process.env.SESSION_IDLE_TIMEOUT_MINUTES
   failDiagnostic = false; failTelemetry = false
   revokeBeforeActivity = false
   initialReadFailures = 0; failSessionInsert = false; loginRateReads = 0
@@ -71,6 +73,7 @@ afterEach(() => { warning.mockRestore() })
 afterAll(async () => {
   await db.close()
   if (priorSecret === undefined) delete process.env.AUTH_SECRET; else process.env.AUTH_SECRET = priorSecret
+  if (priorIdle === undefined) delete process.env.SESSION_IDLE_TIMEOUT_MINUTES; else process.env.SESSION_IDLE_TIMEOUT_MINUTES = priorIdle
 })
 
 test('valid sessions still authenticate without rejection logs', async () => {
@@ -78,16 +81,16 @@ test('valid sessions still authenticate without rejection logs', async () => {
   expect(warning).not.toHaveBeenCalled()
 })
 
-test.each([20,30,44])('a session idle for %s minutes remains valid under the 45-minute policy',async minutes=>{
-  await db.query("UPDATE auth_sessions SET last_seen_at=now()-($1 * interval '1 minute')",[minutes])
+test.each([20,45,90,119])('a session idle for %s minutes remains valid under its 120-minute deadline',async minutes=>{
+  await db.query("UPDATE auth_sessions SET last_seen_at=now()-($1 * interval '1 minute'), idle_expires_at=now()+((120-$1) * interval '1 minute')",[minutes])
   const before=await db.query('SELECT last_seen_at FROM auth_sessions')
   expect(await readOpaqueSession(token)).toMatchObject({userId,sessionToken:token})
   expect(await db.query('SELECT last_seen_at FROM auth_sessions')).toEqual(before)
   expect(warning).not.toHaveBeenCalled()
 })
 
-test('at 45 idle minutes reads reject and activity cannot renew the session',async()=>{
-  await db.exec("UPDATE auth_sessions SET last_seen_at=now()-interval '45 minutes'")
+test('at its 120-minute deadline reads reject and activity cannot renew the session',async()=>{
+  await db.exec("UPDATE auth_sessions SET last_seen_at=now()-interval '120 minutes', idle_expires_at=now()")
   const before=await db.query('SELECT last_seen_at FROM auth_sessions')
   expect(await readOpaqueSession(token)).toBeNull()
   expect(await recordOpaqueSessionActivity(token)).toBeNull()
@@ -120,7 +123,7 @@ test.each([
   ['not-found', 'DELETE FROM auth_sessions'],
   ['revoked', 'UPDATE auth_sessions SET revoked_at=now()'],
   ['expired', "UPDATE auth_sessions SET expires_at=now()-interval '1 minute'"],
-  ['idle-expired', "UPDATE auth_sessions SET last_seen_at=now()-interval '45 minutes'"],
+  ['idle-expired', "UPDATE auth_sessions SET idle_expires_at=now()"],
   ['profile-inactive', 'UPDATE user_profiles SET is_active=false'],
   ['profile-unavailable', 'DELETE FROM user_profiles'],
 ])('keeps %s sessions rejected and logs only the reason enum', async (reason, sql) => {
@@ -165,7 +168,7 @@ test('explicit activity extends idle expiry but preserves the absolute cap', asy
 })
 
 test.each([
-  "UPDATE auth_sessions SET last_seen_at=now()-interval '46 minutes'",
+  "UPDATE auth_sessions SET idle_expires_at=now()-interval '1 second'",
   "UPDATE auth_sessions SET expires_at=now()-interval '1 second'",
   'UPDATE auth_sessions SET revoked_at=now()',
   'UPDATE user_profiles SET is_active=false',
@@ -182,16 +185,29 @@ test('activity write failure propagates rather than claiming a renewal', async (
   expect(activityWrites).toBe(1)
 })
 
-test('new credentials sessions have an eight-hour fixed cap and a forty-five-minute effective idle deadline', async () => {
+test('new credentials sessions have an eight-hour fixed cap and a two-hour effective idle deadline', async () => {
   jest.mocked(verifyPassword).mockResolvedValue({ valid: true, needsRehash: false })
   const before = Date.now()
   const identity = await authenticateCredentials({ email: 'synthetic@example.test', password: 'synthetic-only' })
   expect(identity!.expiresAt.getTime() - before).toBeGreaterThanOrEqual(8 * 60 * 60 * 1000)
   expect(identity!.expiresAt.getTime() - before).toBeLessThan(8 * 60 * 60 * 1000 + 5000)
   const confirmed = await readOpaqueSession(identity!.sessionToken)
-  expect(confirmed!.expiresAt.getTime() - before).toBeGreaterThan(44 * 60 * 1000)
-  expect(confirmed!.expiresAt.getTime() - before).toBeLessThan(46 * 60 * 1000)
+  expect(confirmed!.expiresAt.getTime() - before).toBeGreaterThan(119 * 60 * 1000)
+  expect(confirmed!.expiresAt.getTime() - before).toBeLessThan(121 * 60 * 1000)
   expect(confirmed!.absoluteExpiresAt).toEqual(identity!.expiresAt)
+})
+
+test('runtime policy changes affect valid activity without reviving an expired stored deadline',async()=>{
+  process.env.SESSION_IDLE_TIMEOUT_MINUTES='180'
+  await db.exec("UPDATE auth_sessions SET expires_at=now()+interval '8 hours'")
+  const before=Date.now()
+  const renewed=await recordOpaqueSessionActivity(token)
+  expect(renewed!.expiresAt.getTime()-before).toBeGreaterThan(179*60000)
+  expect(renewed!.expiresAt.getTime()-before).toBeLessThan(181*60000)
+  await db.exec("UPDATE auth_sessions SET idle_expires_at=now()-interval '1 second'")
+  process.env.SESSION_IDLE_TIMEOUT_MINUTES='240'
+  expect(await readOpaqueSession(token)).toBeNull()
+  expect(await recordOpaqueSessionActivity(token)).toBeNull()
 })
 
 test('initial connection retry checks the password and writes the session, rate event and audit only once', async () => {

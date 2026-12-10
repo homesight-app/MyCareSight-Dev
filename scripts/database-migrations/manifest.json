@@ -394,6 +394,44 @@
         "production",
         "environment-base"
       ]
+    },
+    {
+      "id": "058",
+      "name": "session-idle-deadlines",
+      "file": "058-session-idle-deadlines.sql",
+      "verifier": "058-verify-session-idle-deadlines.sql",
+      "checksumSha256": "f3fd3ccc7ae61a565af1b62be900ce556fed67566bfac4a58140655a9fed9935",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": []
+      },
+      "environments": [
+        "development",
+        "uat",
+        "production-staging",
+        "production",
+        "environment-base"
+      ]
+    },
+    {
+      "id": "059",
+      "name": "append-only-audit-history",
+      "file": "059-append-only-audit-history.sql",
+      "verifier": "059-verify-append-only-audit-history.sql",
+      "checksumSha256": "8eef6bb7aa927995446a9bf1fdd8cf0c37225d05d276374415d50d4c151dc4f5",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": []
+      },
+      "environments": [
+        "development",
+        "uat",
+        "production-staging",
+        "production",
+        "environment-base"
+      ]
     }
   ]
 }

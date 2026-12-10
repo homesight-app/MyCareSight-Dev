@@ -4,6 +4,8 @@ The production application is released manually from the GitHub Actions workflow
 
 ## Release boundary
 
+This security batch includes managed migration **059** for append-only audit history. The existing migration step must apply/verify it against the selected environment before deploying the matching release SHA. It preserves audit inserts/reads and existing RLS, and fails closed on unexpected runtime ownership/inherited mutation privileges. See [migration 059 rollout and rollback](database-migration-control.md#audit-history-protection-migration-059). No manual ledger edit is required. Production parity is established by the target's checks during rollout, not by local test results.
+
 - Source repository: `homesight-app/MyCareSight-Dev`
 - Allowed branch: `main`
 - GitHub environment: `Production`
@@ -14,6 +16,10 @@ The production application is released manually from the GitHub Actions workflow
 The workflow rebuilds the approved commit with Production environment values. It does not swap the staging artifact into production because Next.js public environment values are embedded during the build.
 
 ## Required environment configuration
+
+Runtime inactivity policy is configured separately on the correct App Service/slot under **Settings → Environment variables → App settings**. Set `SESSION_IDLE_TIMEOUT_MINUTES` to `120` for two hours, or leave it absent for that default. Values must be whole minutes from 10 through 480; the five-minute warning and eight-hour absolute session limit remain fixed. Saving an App Service setting restarts the app; no new code deployment or migration is needed for subsequent timeout-value changes. Keep each environment/slot's intended value explicit and review Azure activity evidence when changing this security setting. This value is not a secret or a browser setting.
+
+The first release requires managed migration 058 before starting the new application. It stores the previous 45-minute deadlines for existing sessions, preventing an increased policy from reviving an already-expired token. New logins use the configured policy; existing valid sessions adopt it on their next explicit activity/Stay signed in. An idle session does not silently gain extra time, and shortening the policy does not retroactively shorten a stored deadline until that session records activity. All renewals remain capped by the original eight-hour expiration. Invalid configured values fail login/renewal rather than silently selecting a different limit. Migration 058 includes a guarded 45-minute compatibility path for an old application instance's activity writes during the initial two-hour rollout. Keep the new deadline column/guard if reverting UI changes. Authentication rollback must retain a reader that enforces stored idle deadlines; do not return to a pre-058 reader after introducing configurable limits (especially limits below 45 minutes). Use a forward-compatible authentication fix and change policy only after all instances run the new runtime.
 
 Keep these values in the GitHub `Production` environment.
 

@@ -8,7 +8,7 @@ import { normalizeDatabaseRow } from '@/lib/database-date-contract'
 export async function validateLeadStage(leadType: 'agency' | 'patient', agencyId: string | null, stage: string) {
   const valid = leadType === 'patient'
     ? (await sql`SELECT key FROM public.agency_lead_stages
-        WHERE agency_id = ${agencyId}::uuid AND key = ${stage} LIMIT 1`).length === 1
+        WHERE agency_id = ${agencyId}::uuid AND key = ${stage} LIMIT 1 FOR KEY SHARE`).length === 1
     : LEAD_STAGES.some(option => option.key === stage)
   if (!valid) throw new Error('INVALID_STAGE')
 }

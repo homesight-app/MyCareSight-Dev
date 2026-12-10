@@ -5,7 +5,8 @@ import sql from '@/db'
 import type { AgencyRole, UserRole } from '@/types/auth'
 import { hashPassword, verifyPassword } from '@/lib/auth/password'
 import { reportSessionRejection, type SessionRejectionReason } from '@/lib/auth/session-diagnostics'
-import { SESSION_IDLE_SECONDS, SESSION_MAX_AGE_SECONDS } from '@/lib/auth/session-policy'
+import { SESSION_MAX_AGE_SECONDS } from '@/lib/auth/session-policy'
+import { configuredSessionIdleSeconds } from '@/lib/auth/session-policy.server'
 import { withLoginConnectionRetry } from '@/lib/auth/login-connection'
 import { withSessionConnectionRetry } from '@/lib/auth/session-connection'
 
@@ -175,15 +176,17 @@ export async function authenticateCredentials(input: {
 
   const sessionToken = randomBytes(32).toString('base64url')
   const expiresAt = new Date(Date.now() + SESSION_MAX_AGE_SECONDS * 1000)
+  const idleSeconds = configuredSessionIdleSeconds()
   await sql`
     INSERT INTO auth_sessions (
-      user_id, token_hash, expires_at, created_ip_hash, user_agent_hash
+      user_id, token_hash, expires_at, created_ip_hash, user_agent_hash, idle_expires_at
     ) VALUES (
       ${profile.id},
       ${sha256(sessionToken)},
       ${expiresAt.toISOString()},
       ${ipAddress ? authFingerprint(`ip:${ipAddress}`) : null},
-      ${input.userAgent ? authFingerprint(`ua:${input.userAgent}`) : null}
+      ${input.userAgent ? authFingerprint(`ua:${input.userAgent}`) : null},
+      LEAST(${expiresAt.toISOString()}::timestamptz, now() + (${idleSeconds} * interval '1 second'))
     )
   `
   await sql`
@@ -226,7 +229,7 @@ export async function readOpaqueSession(sessionToken: string): Promise<OpaqueSes
       profile.agency_id,
       profile.full_name,
       session.expires_at,
-      session.last_seen_at + (${SESSION_IDLE_SECONDS} * interval '1 second') AS idle_expires_at,
+      session.idle_expires_at,
       now() AS server_now,
       CASE
         WHEN profile.role IN ('admin', 'expert') THEN true
@@ -243,7 +246,7 @@ export async function readOpaqueSession(sessionToken: string): Promise<OpaqueSes
     WHERE session.token_hash = ${sha256(sessionToken)}
       AND session.revoked_at IS NULL
       AND session.expires_at > now()
-      AND session.last_seen_at > now() - (${SESSION_IDLE_SECONDS} * interval '1 second')
+      AND session.idle_expires_at > now()
       AND profile.is_active = true
     LIMIT 1
   `)
@@ -258,7 +261,7 @@ export async function readOpaqueSession(sessionToken: string): Promise<OpaqueSes
             WHEN rejected.token_hash IS NULL THEN 'not-found'
             WHEN rejected.revoked_at IS NOT NULL THEN 'revoked'
             WHEN rejected.expires_at <= now() THEN 'expired'
-            WHEN rejected.last_seen_at <= now() - (${SESSION_IDLE_SECONDS} * interval '1 second') THEN 'idle-expired'
+            WHEN rejected.idle_expires_at <= now() THEN 'idle-expired'
             WHEN profile.id IS NULL THEN 'profile-unavailable'
             WHEN profile.is_active IS DISTINCT FROM true THEN 'profile-inactive'
             ELSE 'unclassified'
@@ -292,20 +295,22 @@ export async function readOpaqueSession(sessionToken: string): Promise<OpaqueSes
 
 /** Only the explicit, same-origin user-activity endpoint calls this. Never on reads. */
 export async function recordOpaqueSessionActivity(sessionToken: string): Promise<OpaqueSessionIdentity | null> {
+  const idleSeconds = configuredSessionIdleSeconds()
   const identity = await readOpaqueSession(sessionToken)
   if (!identity) return null
-  const [row] = await sql<{ expires_at: Date; last_seen_at: Date; server_now: Date }[]>`
-    UPDATE auth_sessions SET last_seen_at = now()
+  const [row] = await sql<{ expires_at: Date; idle_expires_at: Date; server_now: Date }[]>`
+    UPDATE auth_sessions SET last_seen_at = now(),
+      idle_expires_at = LEAST(expires_at, now() + (${idleSeconds} * interval '1 second'))
     WHERE token_hash = ${sha256(sessionToken)}
       AND revoked_at IS NULL AND expires_at > now()
-      AND last_seen_at > now() - (${SESSION_IDLE_SECONDS} * interval '1 second')
-    RETURNING expires_at, last_seen_at, now() AS server_now
+      AND idle_expires_at > now()
+    RETURNING expires_at, idle_expires_at, now() AS server_now
   `
   // A concurrent expiration/revocation cannot be resurrected by a delayed heartbeat.
   if (!row) return null
   return {
     ...identity,
-    expiresAt: new Date(Math.min(new Date(row.expires_at).getTime(), new Date(row.last_seen_at).getTime() + SESSION_IDLE_SECONDS * 1000)),
+    expiresAt: new Date(Math.min(new Date(row.expires_at).getTime(), new Date(row.idle_expires_at).getTime())),
     absoluteExpiresAt: new Date(row.expires_at),
     serverNow: new Date(row.server_now),
   }

@@ -8,6 +8,7 @@ import { AGENCY_LEAD_CONTEXT, type LeadContext } from '@/lib/constants/lead-conf
 import type { ComponentProps } from 'react'
 import { withUserContext } from '@/db'
 import { getLeadCollaboratorOptionsAction } from '@/app/actions/leads'
+import { ensureAgencyLeadPipeline } from '@/lib/repositories/agency-lead-pipeline'
 
 type LeadDetailProps = ComponentProps<typeof LeadDetailContent>
 
@@ -33,7 +34,7 @@ export default async function AgencyLeadDetailPage({
       q.getLeadNotes(id),
       q.getLeadTasks(id),
       q.getLeadDocuments(id),
-      q.getAgencyLeadStages(agencyId),
+      ensureAgencyLeadPipeline(agencyId, session!.user.id),
       q.getPatientLeadDetails(id),
     ]))
 

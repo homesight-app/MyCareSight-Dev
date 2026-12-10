@@ -28,10 +28,12 @@ const pgError = (err: unknown) => ({
 export async function getPatientAddresses(patientId: string) {
   try {
     const rows = await sql`
-      SELECT id, patient_id, agency_id, label, street_address, city, state, zip_code, is_primary, created_at, updated_at
-      FROM patient_addresses
-      WHERE patient_id = ${patientId}
-      ORDER BY is_primary DESC, created_at ASC
+      SELECT address.id, address.patient_id, address.agency_id, address.label, address.street_address,
+        address.city, address.state, address.zip_code, address.is_primary, address.created_at, address.updated_at
+      FROM public.patient_addresses address
+      JOIN public.patients patient ON patient.id = address.patient_id AND patient.agency_id = address.agency_id
+      WHERE address.patient_id = ${patientId}
+      ORDER BY address.is_primary DESC, address.created_at ASC, address.id ASC
     `
     return { data: rows as unknown as PatientAddress[], error: null }
   } catch (err) {

@@ -1,177 +1,66 @@
 'use server'
 
-import { revalidatePath } from 'next/cache'
-import { getSession } from '@/lib/auth'
-import { withUserContext } from '@/db'
-import sql from '@/db'
-import * as q from '@/lib/supabase/query'
-import type { PatientAddressInsert, PatientAddressUpdate } from '@/lib/supabase/query/patient-addresses'
+import { revalidatePath, revalidateTag } from 'next/cache'
+import { z } from 'zod'
+import { BranchError } from '@/lib/repositories/agency-branches'
+import * as addresses from '@/lib/repositories/patient-addresses'
+import { patientAddressCreateSchema, patientAddressUpdateSchema } from '@/lib/schemas/patient-address'
+import { zodErrorToFieldErrors } from '@/lib/validation'
+import { CACHE_TAG_AGENCY_CLIENT_DETAIL } from '@/lib/cache-tags'
+import type { PatientAddress } from '@/lib/supabase/query/patient-addresses'
 
+type Result = { success: boolean; error: string | null; id?: string; address?: PatientAddress; fieldErrors?: Record<string, string[]> }
+const invalid = (): Result => ({ success: false, error: 'Invalid address request.' })
+function failed(error: unknown): Result {
+  return { success: false, error: error instanceof BranchError ? error.message : 'Unable to save address. Refresh before retrying.' }
+}
 function revalidateClientPaths(patientId: string) {
-  revalidatePath(`/pages/agency/clients/${patientId}`)
-  revalidatePath(`/pages/admin/clients/${patientId}`)
+  try {
+    revalidateTag(CACHE_TAG_AGENCY_CLIENT_DETAIL)
+    revalidatePath('/pages/agency/clients')
+    revalidatePath(`/pages/agency/clients/${patientId}`)
+    revalidatePath(`/pages/admin/clients/${patientId}`)
+  } catch { /* A cache failure does not undo a committed save. */ }
 }
 
-export async function addPatientAddressAction(
-  patientId: string,
-  payload: Omit<PatientAddressInsert, 'agency_id'>
-): Promise<{ error: string | null; id?: string }> {
-  const session = await getSession()
-  if (!session) return { error: 'Not authenticated' }
-  const role = session.profile?.role ?? ''
-  const agencyId = session.profile?.agency_id ?? null
-
-  return withUserContext(session.user.id, role, agencyId, async () => {
-    const [patient] = await sql<{ agency_id: string }[]>`
-      SELECT agency_id FROM patients WHERE id = ${patientId} LIMIT 1
-    `
-    if (!patient?.agency_id) return { error: 'Patient not found or not authorized' }
-
-    if (payload.is_primary) {
-      await sql`UPDATE patient_addresses SET is_primary = false WHERE patient_id = ${patientId}`
-    }
-
-    const { data, error } = await q.insertPatientAddress({ ...payload, agency_id: patient.agency_id })
-    if (error) return { error: 'Failed to save address. Please try again.' }
-
-    // HIPAA § 164.312(b): addresses are PHI — log every write
-    const { error: auditAddErr } = await q.insertAuditLog({
-      agency_id: patient.agency_id,
-      table_name: 'patient_addresses',
-      record_id: data?.id ?? null,
-      action: 'INSERT',
-      performed_by_user_id: session.user.id,
-      details: { patient_id: patientId, is_primary: payload.is_primary ?? false },
-    })
-    if (auditAddErr) console.error('[patient-addresses/add] Audit log INSERT failed. patientId=%s err=%s', patientId, auditAddErr.message)
-
+export async function addPatientAddressAction(patientId: string, input: unknown): Promise<Result> {
+  if (!z.uuid().safeParse(patientId).success) return invalid()
+  const parsed = patientAddressCreateSchema.safeParse(input)
+  if (!parsed.success) return { success: false, error: 'Check the highlighted fields.', fieldErrors: zodErrorToFieldErrors(parsed.error) }
+  const { patient_id: legacyPatientId, agency_id: legacyAgencyId, ...editable } = parsed.data
+  if (legacyPatientId !== undefined && legacyPatientId !== patientId) return invalid()
+  try {
+    const address = await addresses.createPatientAddress(patientId, editable, legacyAgencyId)
     revalidateClientPaths(patientId)
-    return { error: null, id: data?.id }
-  })
+    return { success: true, error: null, id: address.id, address }
+  } catch (error) { return failed(error) }
 }
 
-export async function updatePatientAddressAction(
-  id: string,
-  patientId: string,
-  payload: PatientAddressUpdate
-): Promise<{ error: string | null }> {
-  const session = await getSession()
-  if (!session) return { error: 'Not authenticated' }
-  const role = session.profile?.role ?? ''
-  const agencyId = session.profile?.agency_id ?? null
-
-  return withUserContext(session.user.id, role, agencyId, async () => {
-    // Verify address belongs to this patient (prevents cross-patient address edits)
-    const [addrRow] = await sql<{ patient_id: string; agency_id: string }[]>`
-      SELECT pa.patient_id, p.agency_id
-      FROM patient_addresses pa
-      JOIN patients p ON p.id = pa.patient_id
-      WHERE pa.id = ${id}
-      LIMIT 1
-    `
-    if (!addrRow || addrRow.patient_id !== patientId) {
-      return { error: 'Address not found or not authorized' }
-    }
-
-    if (payload.is_primary) {
-      await sql`UPDATE patient_addresses SET is_primary = false WHERE patient_id = ${patientId} AND id != ${id}`
-    }
-
-    const { error } = await q.updatePatientAddress(id, payload)
-    if (error) return { error: 'Failed to update address. Please try again.' }
-
-    // Audit: log field-level metadata only — never spread payload (PHI)
-    const { error: auditUpdateErr } = await q.insertAuditLog({
-      table_name: 'patient_addresses',
-      record_id: id,
-      action: 'UPDATE',
-      performed_by_user_id: session.user.id,
-      details: { patient_id: patientId, is_primary: payload.is_primary ?? false },
-    })
-    if (auditUpdateErr) console.error('[patient-addresses/update] Audit log UPDATE failed. addressId=%s err=%s', id, auditUpdateErr.message)
-
+export async function updatePatientAddressAction(id: string, patientId: string, input: unknown): Promise<Result> {
+  if (!z.uuid().safeParse(patientId).success || !z.uuid().safeParse(id).success) return invalid()
+  const parsed = patientAddressUpdateSchema.safeParse(input)
+  if (!parsed.success) return { success: false, error: 'Check the highlighted fields.', fieldErrors: zodErrorToFieldErrors(parsed.error) }
+  try {
+    const address = await addresses.updatePatientAddress(patientId, id, parsed.data)
     revalidateClientPaths(patientId)
-    return { error: null }
-  })
+    return { success: true, error: null, id: address.id, address }
+  } catch (error) { return failed(error) }
 }
 
-export async function deletePatientAddressAction(
-  id: string,
-  patientId: string
-): Promise<{ error: string | null }> {
-  const session = await getSession()
-  if (!session) return { error: 'Not authenticated' }
-  const role = session.profile?.role ?? ''
-  const agencyId = session.profile?.agency_id ?? null
-
-  return withUserContext(session.user.id, role, agencyId, async () => {
-    const [patient] = await sql<{ agency_id: string }[]>`
-      SELECT agency_id FROM patients WHERE id = ${patientId} LIMIT 1
-    `
-    if (!patient?.agency_id) return { error: 'Patient not found or not authorized' }
-
-    const { data: existing } = await q.getPatientAddresses(patientId)
-    if (!existing || existing.length <= 1) {
-      return { error: 'Cannot delete the only address. Add another address first.' }
-    }
-    const target = existing.find((a) => a.id === id)
-    if (!target) return { error: 'Address not found or not authorized' }
-    if (target.is_primary) {
-      return { error: 'Cannot delete the primary address. Set another address as primary first.' }
-    }
-
-    const { error } = await q.deletePatientAddress(id)
-    if (error) return { error: 'Failed to delete address. Please try again.' }
-
-    // Log deletion with patient_id for HIPAA audit trail
-    const { error: auditDeleteErr } = await q.insertAuditLog({
-      table_name: 'patient_addresses',
-      record_id: id,
-      action: 'DELETE',
-      performed_by_user_id: session.user.id,
-      details: { patient_id: patientId },
-    })
-    if (auditDeleteErr) console.error('[patient-addresses/delete] Audit log DELETE failed. addressId=%s err=%s', id, auditDeleteErr.message)
-
+export async function deletePatientAddressAction(id: string, patientId: string): Promise<Result> {
+  if (!z.uuid().safeParse(patientId).success || !z.uuid().safeParse(id).success) return invalid()
+  try {
+    await addresses.deletePatientAddress(patientId, id)
     revalidateClientPaths(patientId)
-    return { error: null }
-  })
+    return { success: true, error: null }
+  } catch (error) { return failed(error) }
 }
 
-export async function setPrimaryPatientAddressAction(
-  patientId: string,
-  addressId: string
-): Promise<{ error: string | null }> {
-  const session = await getSession()
-  if (!session) return { error: 'Not authenticated' }
-  const role = session.profile?.role ?? ''
-  const agencyId = session.profile?.agency_id ?? null
-
-  return withUserContext(session.user.id, role, agencyId, async () => {
-    const [addrRow] = await sql<{ patient_id: string }[]>`
-      SELECT pa.patient_id
-      FROM patient_addresses pa
-      JOIN patients p ON p.id = pa.patient_id
-      WHERE pa.id = ${addressId}
-      LIMIT 1
-    `
-    if (!addrRow || addrRow.patient_id !== patientId) {
-      return { error: 'Address not found or not authorized' }
-    }
-
-    const { error } = await q.setPrimaryPatientAddress(patientId, addressId)
-    if (error) return { error: 'Failed to update primary address. Please try again.' }
-
-    const { error: auditPrimaryErr } = await q.insertAuditLog({
-      table_name: 'patient_addresses',
-      record_id: addressId,
-      action: 'UPDATE',
-      performed_by_user_id: session.user.id,
-      details: { patient_id: patientId, is_primary: true },
-    })
-    if (auditPrimaryErr) console.error('[patient-addresses/setPrimary] Audit log UPDATE failed. addressId=%s err=%s', addressId, auditPrimaryErr.message)
-
+export async function setPrimaryPatientAddressAction(patientId: string, addressId: string): Promise<Result> {
+  if (!z.uuid().safeParse(patientId).success || !z.uuid().safeParse(addressId).success) return invalid()
+  try {
+    const address = await addresses.promotePatientAddress(patientId, addressId)
     revalidateClientPaths(patientId)
-    return { error: null }
-  })
+    return { success: true, error: null, id: address.id, address }
+  } catch (error) { return failed(error) }
 }

@@ -113,7 +113,7 @@ beforeAll(async () => {
       ADD COLUMN lead_owner_id uuid, ADD COLUMN contact_first_name text, ADD COLUMN contact_last_name text,
       ADD COLUMN company_name text, ADD COLUMN contact_email text;
     ALTER TABLE leads ADD COLUMN converted_client_id uuid, ADD COLUMN converted_agency_id uuid;
-    ALTER TABLE patients ADD COLUMN first_name text DEFAULT '', ADD COLUMN last_name text DEFAULT '', ADD COLUMN email_address text, ADD COLUMN phone_number text;
+    ALTER TABLE patients ADD COLUMN first_name text DEFAULT '', ADD COLUMN last_name text DEFAULT '', ADD COLUMN email_address text NOT NULL DEFAULT '', ADD COLUMN phone_number text NOT NULL DEFAULT '';
     ALTER TABLE patients ADD COLUMN gender text, ADD COLUMN class text, ADD COLUMN date_of_birth date, ADD COLUMN documents jsonb;
     ALTER TABLE user_profiles ADD COLUMN full_name text;
     ALTER TABLE leads ADD COLUMN contact_phone text, ADD COLUMN price numeric, ADD COLUMN retainer_amount numeric,
@@ -135,6 +135,7 @@ beforeAll(async () => {
     CREATE TABLE patient_lead_details(lead_id uuid, poc_name text, poc_phone text, poc_relationship text, poc_email text);
     CREATE TABLE lead_documents(lead_id uuid);
     GRANT SELECT ON agency_lead_stages, patient_lead_details, lead_documents TO mycaresight_app;
+    GRANT UPDATE ON agency_lead_stages TO mycaresight_app;
     CREATE TABLE patients_representatives(id uuid, patient_id uuid, name text, relationship text, phone_number text, email_address text, display_order integer);
     ALTER TABLE applications ADD COLUMN application_name text DEFAULT 'Synthetic Program', ADD COLUMN state text DEFAULT 'CA',
       ADD COLUMN status text DEFAULT 'requested', ADD COLUMN assigned_expert_id uuid, ADD COLUMN playbook_id uuid DEFAULT gen_random_uuid(), ADD COLUMN created_at timestamptz DEFAULT now();
@@ -754,7 +755,7 @@ test('contact edits share the authorized profile transaction and metadata-only a
   const audit = await db.query<{ details: unknown }>(`SELECT details FROM audit_log WHERE record_id=$1 AND action='UPDATE'`, [CLIENT])
   expect(audit.rows).toEqual([{ details: { operation: 'update_personal_info' } }, { details: { operation: 'update_personal_info' } }])
   await saveClientPersonalInfo(CLIENT, { ...personal, phone_number: '', email_address: '' })
-  expect((await getPatientByIdAndAgencyId(CLIENT, AGENCY)).data).toMatchObject({ phone_number: null, email_address: null })
+  expect((await getPatientByIdAndAgencyId(CLIENT, AGENCY)).data).toMatchObject({ phone_number: '', email_address: '' })
   login(FOREIGN)
   await expect(saveClientPersonalInfo(CLIENT, { ...personal, ...contact })).rejects.toThrow('not authorized')
 })

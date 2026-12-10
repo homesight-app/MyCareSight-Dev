@@ -18,19 +18,23 @@ test.beforeAll(async () => {
     priorSources[path.resolve('src/components', file)] = execFileSync('git', ['show', 'HEAD:src/components/' + file], { encoding: 'utf8' })
   }
   fs.writeFileSync(loader, `const ts=require(${JSON.stringify(require.resolve('typescript'))});const prior=${JSON.stringify(priorSources)};module.exports=function(source){return ts.transpileModule(prior[this.resourcePath]??source,{fileName:this.resourcePath,compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2020}}).outputText}`)
-  fs.writeFileSync(adapter, `window.profileReview={saves:[],statusSaves:[],fail:false,lastEnd:null};
+  fs.writeFileSync(adapter, `window.profileReview={saves:[],statusSaves:[],addressSaves:[],fail:false,lastEnd:null};
     export async function saveClientPersonalInfoAction(id,input){window.profileReview.saves.push(input);return window.profileReview.fail?{success:false,error:'Synthetic unavailable'}:{success:true}}
     export async function changeClientStatusAction(input){window.profileReview.statusSaves.push(input);if(window.profileReview.fail)return {success:false,error:'Synthetic unavailable'};
       if(input.status==='active'&&['on_hold','inactive'].includes(input.expectedStatus))window.profileReview.lastEnd=null;
       if(input.endDate)window.profileReview.lastEnd=input.endDate;return {success:true,status:input.status,serviceEndDate:window.profileReview.lastEnd}}
     export async function branchOptionsAction(){throw Error('Branches must remain unloaded')}
+    const addressId='98000000-0000-4000-8000-000000000099';
+    export async function addPatientAddressAction(patientId,input){window.profileReview.addressSaves.push(input);return {success:true,error:null,address:{...input,id:addressId,patient_id:patientId,agency_id:'98000000-0000-4000-8000-000000000002',created_at:'2026-12-09T12:00:00Z',updated_at:'2026-12-09T12:00:00Z'}}}
+    export async function updatePatientAddressAction(id,patientId,input){if(window.profileReview.addressFailure)return {success:false,error:'Check the highlighted fields.',fieldErrors:{street_address:['Synthetic address validation']}};return addPatientAddressAction(patientId,input)}
     export const toast={error:()=>{},success:()=>{}};`)
   fs.writeFileSync(entry, `import React,{useState} from 'react';import {createRoot} from 'react-dom/client';
-    import Profile from '@/components/ClientPersonalInfo';import Tabs from '@/components/ClientDetailTabs';import StatusManagement from '@/components/ClientStatusManagement';import {formatDate as displayDate} from '@/lib/format-date';
+    import Profile from '@/components/ClientPersonalInfo';import Tabs from '@/components/ClientDetailTabs';import StatusManagement from '@/components/ClientStatusManagement';import AddressModal from '@/components/ClientAddressModal';import {formatDate as displayDate} from '@/lib/format-date';
+    function AddressHarness(){const [open,setOpen]=useState(false),[saved,setSaved]=useState(null);return <section><button onClick={()=>setOpen(true)}>{saved?'Edit client address':'Add client address'}</button><p data-testid="saved-address">{saved?.street_address??'No address'}</p>{open&&<AddressModal patientId="98000000-0000-4000-8000-000000000001" address={saved} firstAddress={!saved} onClose={()=>setOpen(false)} onSaved={value=>{setSaved(value);setOpen(false)}}/>}</section>}
     const tabs=[['overview','Overview'],['medical','Medical Info'],['representatives','Representatives'],['contracts','Service Contracts'],['schedule','Schedule'],['adls','Non-Skilled Tasks'],['skilled-tasks','Skilled Tasks'],['documents','Documents'],['caregiver-requirements','Caregiver Competencies'],['incidents','Incidents'],['notes','Notes']].map(([id,label])=>({id,label}));
     function App(){const [client,setClient]=useState({id:'98000000-0000-4000-8000-000000000001',first_name:'Synthetic',last_name:'Client',gender:'Other',date_of_birth:'1980-01-02',phone_number:'',email_address:'',created_at:'2026-11-01T12:00:00Z',first_visit_date:'2026-11-21',service_start_date:null,service_end_date:null,status:'active'});
       return <main className="p-6 space-y-6"><h1 className="text-xl">Synthetic client profile review</h1><Tabs tabs={tabs} activeTab="overview" canUseCareOperations={false} onLocked={()=>{}} onNavigate={()=>{}}/>
-        <div className="max-w-3xl"><Profile client={client} formatDate={value=>displayDate(value,{month:'long',day:'numeric',year:'numeric'})} dobFromAge={()=>'1980-01-02'} onSaved={data=>setClient(previous=>({...previous,...data}))}/></div><StatusManagement patientId={client.id} status={client.status} endDate={client.service_end_date} onSaved={(status,end)=>setClient(previous=>({...previous,status,service_end_date:end}))}/></main>}
+        <div className="max-w-3xl"><Profile client={client} formatDate={value=>displayDate(value,{month:'long',day:'numeric',year:'numeric'})} dobFromAge={()=>'1980-01-02'} onSaved={data=>{window.profileReview.savedClientData=data;setClient(previous=>({...previous,...data}))}}/></div><StatusManagement patientId={client.id} status={client.status} endDate={client.service_end_date} onSaved={(status,end)=>setClient(previous=>({...previous,status,service_end_date:end}))}/><AddressHarness/></main>}
     createRoot(document.getElementById('root')).render(<App/>);`)
   await new Promise<void>((resolve, reject) => {
     const compiler = webpack({
@@ -40,6 +44,7 @@ test.beforeAll(async () => {
         '@/app/actions/client-personal-info$': adapter,
         '@/app/actions/client-status$': adapter,
         '@/app/actions/agency-branches$': adapter,
+        '@/app/actions/patient-addresses$': adapter,
         'sonner$': adapter, '@': path.resolve('src'),
       } },
       module: { rules: [{ test: /\.tsx?$/, exclude: (resource: string) => resource.includes('node_modules') && !resource.startsWith(directory), use: loader }] },
@@ -60,6 +65,49 @@ test.beforeEach(async ({ page }) => {
   await page.goto('https://app.example.test/')
   await page.addStyleTag({ content: css })
   await page.addScriptTag({ content: bundle })
+})
+
+test('address editor validates inline, preserves failed drafts and saves only confirmed server values', async ({ page }, testInfo) => {
+  test.skip(baseline)
+  expect(await page.evaluate(() => (window as any).profileReview.addressSaves)).toHaveLength(0)
+  await page.getByRole('button', { name: 'Add client address', exact: true }).click()
+  await expect(page.getByLabel('Street Address')).toBeFocused()
+  await page.getByRole('button', { name: 'Add Address', exact: true }).click()
+  await expect(page.getByLabel('Street Address')).toHaveAttribute('aria-invalid', 'true')
+  expect(await page.evaluate(() => (window as any).profileReview.addressSaves)).toHaveLength(0)
+  await page.getByLabel('Street Address').fill('123 Synthetic Street')
+  await page.getByLabel(/^City/).fill('Synthetic City')
+  await page.getByLabel('ZIP Code').fill('90000')
+  await page.getByLabel(/^State/).selectOption('California')
+  await expect(page.getByLabel('Set as primary address')).toBeDisabled()
+  await page.getByRole('button', { name: 'Add Address', exact: true }).focus()
+  await page.keyboard.press('Enter')
+  await expect(page.getByRole('heading', { name: 'Add Address', exact: true })).toHaveCount(0)
+  await expect(page.getByTestId('saved-address')).toHaveText('123 Synthetic Street')
+  expect(await page.evaluate(() => (window as any).profileReview.addressSaves)).toEqual([
+    { label: 'Home', street_address: '123 Synthetic Street', city: 'Synthetic City', state: 'California', zip_code: '90000', is_primary: true },
+  ])
+  await page.getByRole('button', { name: 'Edit client address', exact: true }).click()
+  await page.getByLabel('Street Address').fill('456 Synthetic Updated Street')
+  await page.evaluate(() => { (window as any).profileReview.addressFailure = true })
+  await page.getByRole('button', { name: 'Save Changes', exact: true }).click()
+  await expect(page.getByText('Synthetic address validation')).toBeVisible()
+  await expect(page.getByLabel('Street Address')).toHaveValue('456 Synthetic Updated Street')
+  await page.screenshot({ path: testInfo.outputPath('synthetic-address-editor-desktop.png') })
+  await page.setViewportSize({ width: 375, height: 812 })
+  await page.getByRole('button', { name: 'Save Changes', exact: true }).scrollIntoViewIfNeeded()
+  await page.screenshot({ path: testInfo.outputPath('synthetic-address-editor-mobile.png') })
+  await page.evaluate(() => { (window as any).profileReview.addressFailure = false })
+  await page.getByRole('button', { name: 'Save Changes', exact: true }).click()
+  await expect(page.getByTestId('saved-address')).toHaveText('456 Synthetic Updated Street')
+})
+
+test('blank optional contact fields use the same empty representation after save', async ({ page }) => {
+  test.skip(baseline)
+  await page.getByRole('button', { name: 'Edit personal information' }).click()
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'Edit personal information' })).toBeVisible()
+  expect(await page.evaluate(() => (window as any).profileReview.savedClientData)).toMatchObject({ phone_number: '', email_address: '' })
 })
 
 test('profile presentation and uniform locked-tab icons', async ({ page }) => {

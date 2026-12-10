@@ -413,6 +413,25 @@
         "production",
         "environment-base"
       ]
+    },
+    {
+      "id": "059",
+      "name": "append-only-audit-history",
+      "file": "059-append-only-audit-history.sql",
+      "verifier": "059-verify-append-only-audit-history.sql",
+      "checksumSha256": "8eef6bb7aa927995446a9bf1fdd8cf0c37225d05d276374415d50d4c151dc4f5",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": []
+      },
+      "environments": [
+        "development",
+        "uat",
+        "production-staging",
+        "production",
+        "environment-base"
+      ]
     }
   ]
 }

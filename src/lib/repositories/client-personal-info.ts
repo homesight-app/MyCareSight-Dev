@@ -8,8 +8,8 @@ export async function saveClientPersonalInfo(patientId: string, data: ClientPers
   const write = async (actor: { id: string; agencyId: string }) => {
     const changed = await sql`UPDATE public.patients SET first_name = ${data.first_name}, last_name = ${data.last_name},
       gender = ${data.gender || null}, date_of_birth = ${data.date_of_birth || null},
-      phone_number = CASE WHEN ${data.phone_number !== undefined} THEN ${data.phone_number?.trim() || null} ELSE phone_number END,
-      email_address = CASE WHEN ${data.email_address !== undefined} THEN ${data.email_address?.trim() || null} ELSE email_address END,
+      phone_number = CASE WHEN ${data.phone_number !== undefined} THEN ${data.phone_number?.trim() || ''} ELSE phone_number END,
+      email_address = CASE WHEN ${data.email_address !== undefined} THEN ${data.email_address?.trim() || ''} ELSE email_address END,
       initial_assessment_date = CASE WHEN ${data.initial_assessment_date !== undefined} THEN ${data.initial_assessment_date || null}::date ELSE initial_assessment_date END,
       service_start_date = CASE WHEN ${data.service_start_date !== undefined} THEN ${data.service_start_date || null}::date ELSE service_start_date END,
       updated_at = now()

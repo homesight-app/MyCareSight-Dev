@@ -4,6 +4,8 @@ The production application is released manually from the GitHub Actions workflow
 
 ## Release boundary
 
+This security batch includes managed migration **059** for append-only audit history. The existing migration step must apply/verify it against the selected environment before deploying the matching release SHA. It preserves audit inserts/reads and existing RLS, and fails closed on unexpected runtime ownership/inherited mutation privileges. See [migration 059 rollout and rollback](database-migration-control.md#audit-history-protection-migration-059). No manual ledger edit is required. Production parity is established by the target's checks during rollout, not by local test results.
+
 - Source repository: `homesight-app/MyCareSight-Dev`
 - Allowed branch: `main`
 - GitHub environment: `Production`

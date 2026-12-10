@@ -40,7 +40,7 @@ export default function ClientPersonalInfo({ client, branchesEnabled = false, ca
         return
       }
       onSaved({ first_name: data.first_name, last_name: data.last_name, gender: data.gender || null, date_of_birth: data.date_of_birth,
-        phone_number: data.phone_number?.trim() || null, email_address: data.email_address?.trim() || null,
+        phone_number: data.phone_number?.trim() || '', email_address: data.email_address?.trim() || '',
         initial_assessment_date: data.initial_assessment_date || null, ...(dirtyFields.service_start_date ? { service_start_date: data.service_start_date || null } : {}),
         age: ageFromDateOfBirth(data.date_of_birth), ...(branchesEnabled && canEditBranch ? { branch_id: data.branchId, branch_name: branchName } : {}) })
       setEditing(false)

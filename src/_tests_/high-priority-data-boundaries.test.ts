@@ -118,7 +118,7 @@ jest.mock('@/db', () => {
   }
   return {
     __esModule: true,
-    default: sql,
+    default: Object.assign(sql, { json: (value: unknown) => JSON.stringify(value) }),
     withActorContext: async (_id: string, run: () => Promise<unknown>) => {
       if (inTransaction) return run()
       return db.transaction(async (tx) => {

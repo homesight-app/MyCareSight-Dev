@@ -14,6 +14,7 @@ const categories = {
   '57P01':'service_unavailable', '57P02':'service_unavailable', '57P03':'service_unavailable',
   '57014':'canceled', '55P03':'lock', '40P01':'deadlock', '40001':'serialization',
   '28000':'credentials', '28P01':'credentials', '42501':'permission', '42P01':'schema', '42703':'schema',
+  '22023':'query',
 } as const
 type KnownCode = keyof typeof categories
 type Category = typeof categories[KnownCode]
@@ -63,7 +64,7 @@ export function classifyDatabaseFailure(error: unknown): DatabaseFailureDiagnost
     ...(operations.size?{transportOperations:[...operations].sort()}:{}),}
 }
 
-type Stage = 'query-bridge' | 'lead-report-read' | 'admin-agency-shell' | 'license-document-upload' | 'license-document-delete' | 'license-document-commit'
+type Stage = 'query-bridge' | 'lead-report-read' | 'agency-lead-report-read' | 'admin-agency-shell' | 'license-document-upload' | 'license-document-delete' | 'license-document-commit'
   | 'agency-certification-create' | 'caregiver-document-access' | 'caregiver-document-upload' | 'caregiver-document-commit' | 'caregiver-document-delete'
   | 'session-validity-read' | 'current-identity-read' | 'session-context'
   | 'client-status-context' | 'client-status-capability' | 'client-status-read' | 'client-status-plan-read'

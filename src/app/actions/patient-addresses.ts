@@ -53,7 +53,12 @@ export async function deletePatientAddressAction(id: string, patientId: string):
     await addresses.deletePatientAddress(patientId, id)
     revalidateClientPaths(patientId)
     return { success: true, error: null }
-  } catch (error) { return failed(error) }
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === '23503') {
+      return { success: false, error: 'This address is used by scheduled visits. Update the address instead of deleting it.' }
+    }
+    return failed(error)
+  }
 }
 
 export async function setPrimaryPatientAddressAction(patientId: string, addressId: string): Promise<Result> {

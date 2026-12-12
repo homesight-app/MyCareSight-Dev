@@ -22,7 +22,7 @@ async function report<T>(
   return withPlatformActor(['admin'], async (actor) => {
     const result = await read()
     await sql`INSERT INTO public.audit_log(table_name,record_id,action,performed_by_user_id,details)
-      VALUES ('leads',NULL,'READ',${actor.id}::uuid,${JSON.stringify({ operation })}::jsonb)`
+      VALUES ('leads',NULL,'READ',${actor.id}::uuid,${sql.json({ operation })}::jsonb)`
     return result
   }).catch(error=>{
     reportDatabaseDiagnostic('lead-report-read','failed',error)
@@ -193,9 +193,10 @@ export async function readLeadSummary(
       FROM public.leads WHERE ${predicate} AND service_type=ANY(${AGENCY_SERVICE_TYPES.map((service) => service.key)}::text[])
       GROUP BY service_type`
     // At most seven ranges. One aggregate SQL request instead of one request per chart bucket.
+    // Bind native JSON once: Postgres.js would encode a pre-stringified value again.
     const bars = await sql<{ ordinal: number; count: number }[]>`
       SELECT bucket.ordinal,count(lead.id)::integer AS count
-      FROM jsonb_to_recordset(${JSON.stringify(range.buckets.map((bucket, ordinal) => ({ ...bucket, ordinal })))}::jsonb)
+      FROM jsonb_to_recordset(${sql.json(range.buckets.map((bucket, ordinal) => ({ ...bucket, ordinal })))}::jsonb)
         AS bucket(start timestamptz,"end" timestamptz,ordinal integer)
       LEFT JOIN public.leads lead ON lead.lead_type='agency' AND lead.created_at>=bucket.start AND lead.created_at<=bucket."end"
         AND lead.created_at>=${range.start}::timestamptz AND lead.created_at<=${range.end}::timestamptz

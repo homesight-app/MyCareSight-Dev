@@ -424,13 +424,13 @@ test('detail Edit reuses loaded stages, owners and an empty contact result on ev
 
 
 test('rule editor blocks a premature save, retains loaded rules, and supports keyboard editing',async({page},testInfo)=>{
-  await page.evaluate(()=>(window as any).mountSafeEditor('rules',true))
-  await expect(page.getByRole('button',{name:'Save Changes',exact:true})).toBeEnabled()
-  await page.screenshot({path:testInfo.outputPath('synthetic-rule-editor-before.png'),fullPage:true})
+  // HEAD already includes the loading guard; verify current behavior rather than
+  // assuming the committed component still has the original premature-save bug.
   await page.evaluate(()=>(window as any).mountSafeEditor('rules'))
   const save=page.getByRole('button',{name:'Save Changes',exact:true})
   await expect(save).toBeDisabled()
   await expect(page.getByRole('status')).toContainText('Loading saved validation rules')
+  await page.screenshot({path:testInfo.outputPath('synthetic-rule-editor-loading.png'),fullPage:true})
   await page.evaluate(()=>(window as any).finishRules())
   await expect(save).toBeEnabled()
   await expect(page.getByRole('checkbox',{name:'Synthetic validation'})).toBeChecked()

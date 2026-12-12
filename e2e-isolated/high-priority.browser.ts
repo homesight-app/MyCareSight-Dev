@@ -49,6 +49,11 @@ test.beforeAll(async () => {
     export async function updateCaregiverStatus(){return {error:null}}
     export async function addCaregiverForAgency(){return {error:null}}
     export async function updateCaregiverProfile(){return {error:null}}
+    export async function getLeadSummaryReport(input){window.high.calls.push({surface:'summary',...input});
+      if(window.high.fail)return {data:null,error:'Unable to load lead report. Please try again.'};
+      return {data:{total:12,won:4,lost:4,winRate:50,activeLeads:10,archivedLeads:2,
+        serviceTypeBreakdown:[{key:'other',label:'Other',count:12,value:1200,pct:100}],
+        bars:input.buckets.map(bucket=>({label:bucket.label,count:2}))},error:null}}
     export async function getAgencyCaregiverDirectory(agencyId,input){window.high.calls.push({surface:'caregivers',...input});
       const rows=[{id:'cg',user_id:null,first_name:'Synthetic',last_name:input?.page?'Second':'First',email:'synthetic@example.invalid',phone:null,role:'Caregiver',job_title:null,status:input?.status??'active'}];
       return input?{data:{rows,totalCount:75,inactiveCount:3,page:input.page??0,pageSize:50},error:null}:{data:{active:rows,inactive:[]},error:null}}
@@ -67,9 +72,9 @@ test.beforeAll(async () => {
   )
   fs.writeFileSync(
     entry,
-    `import React from 'react';import{createRoot}from'react-dom/client';import Agency from '@/components/AgencyDetailContent';import Caregivers from '@/components/AgencyCaregiversTab';import Revenue from '@/components/AdminRevenueReport';
+    `import React from 'react';import{createRoot}from'react-dom/client';import Agency from '@/components/AgencyDetailContent';import Caregivers from '@/components/AgencyCaregiversTab';import Revenue from '@/components/AdminRevenueReport';import Summary from '@/components/AdminLeadsSummaryReport';
     const agency={id:'82000000-0000-4000-8000-000000000002',name:'Synthetic Agency'};const view=new URLSearchParams(location.search).get('view');
-    function App(){const [revision,setRevision]=React.useState('initial');window.refreshAgency=()=>setRevision(value=>value+'x');return <main className="p-6">{view==='caregivers'?<Caregivers agencyId={agency.id}/>:view==='revenue'?<Revenue page={0} totalDeals={1200} pageSize={50} data={{totalContractValue:60000,retainerCollected:12000,installmentRevenue:12000,projectedRemaining:36000,monthlyData:[],signedDeals:[]}}/>:<Agency agency={agency} agencyAdmins={[]} licenses={[{id:'license',license_name:'Synthetic certification',status:'active',created_at:'2026-12-01'}]} programs={[]} availableAdmins={[]} certificationCategoryOptions={[]} backPath="/pages/admin/agencies" canEdit deferredAdmin serverReadRevision={revision}/>}</main>};createRoot(document.getElementById('root')).render(<App/>);`
+    function App(){const [revision,setRevision]=React.useState('initial');window.refreshAgency=()=>setRevision(value=>value+'x');return <main className="p-6">{view==='caregivers'?<Caregivers agencyId={agency.id}/>:view==='summary'?<Summary/>:view==='revenue'?<Revenue page={0} totalDeals={1200} pageSize={50} data={{totalContractValue:60000,retainerCollected:12000,installmentRevenue:12000,projectedRemaining:36000,monthlyData:[],signedDeals:[]}}/>:<Agency agency={agency} agencyAdmins={[]} licenses={[{id:'license',license_name:'Synthetic certification',status:'active',created_at:'2026-12-01'}]} programs={[]} availableAdmins={[]} certificationCategoryOptions={[]} backPath="/pages/admin/agencies" canEdit deferredAdmin serverReadRevision={revision}/>}</main>};createRoot(document.getElementById('root')).render(<App/>);`
   )
   await new Promise<void>((resolve, reject) => {
     const compiler = webpack({
@@ -294,4 +299,47 @@ test('revenue has server pagination without altering complete totals', async ({
   expect(await page.evaluate(() => (window as any).high.pushes)).toEqual([
     '/pages/admin/reports/revenue?page=1',
   ])
+})
+
+test('lead summary keeps period controls and supports keyboard retry after a local read failure', async ({ page }) => {
+  await open(page, 'summary')
+  await expect(page.getByRole('heading', { name: 'Leads Summary' })).toBeVisible()
+  await expect(page.getByText('Total Leads', { exact: true }).locator('..')).toContainText('12')
+  await page.getByRole('button', { name: 'By Week', exact: true }).click()
+  await expect.poll(() => page.evaluate(() => (window as any).high.calls.at(-1)?.buckets.length)).toBe(7)
+  await page.getByRole('button', { name: 'Custom', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'New Leads by Date Range' })).toBeVisible()
+  await expect.poll(() => page.evaluate(() => {
+    const request=(window as any).high.calls.at(-1)
+    return request?.surface==='summary' && request.buckets.length<=7
+      && Date.parse(request.end)-Date.parse(request.start)>7*86400000
+      && request.buckets[0].start===request.start && request.buckets.at(-1).end===request.end
+  })).toBe(true)
+  const count=await page.evaluate(()=>(window as any).high.calls.length)
+  const priorStart=await page.getByLabel('Report start date').inputValue()
+  await page.getByLabel('Report start date').fill('')
+  await expect(page.getByRole('alert')).toContainText('Select a valid start and end date.')
+  await expect(page.getByRole('button',{name:'Retry',exact:true})).toHaveCount(0)
+  await page.waitForTimeout(350)
+  expect(await page.evaluate(()=>(window as any).high.calls.length)).toBe(count)
+  await page.getByLabel('Report start date').fill(priorStart)
+  await expect(page.getByRole('alert')).toHaveCount(0)
+  await page.setViewportSize({width:390,height:844})
+  const chart=page.getByRole('group',{name:'New leads chart'})
+  await expect.poll(()=>chart.evaluate(element=>element.scrollWidth>element.clientWidth)).toBe(true)
+  await chart.focus()
+  await page.keyboard.press('ArrowRight')
+  await expect.poll(()=>chart.evaluate(element=>element.scrollLeft)).toBeGreaterThan(0)
+  await page.screenshot({path:path.resolve('node_modules/.cache/lead-summary-custom-narrow.png'),fullPage:true})
+  await page.setViewportSize({width:1280,height:720})
+  await page.evaluate(() => { (window as any).high.fail = true })
+  await page.getByRole('button', { name: 'By Month', exact: true }).click()
+  await expect(page.getByRole('alert')).toContainText('Unable to load lead report. Please try again.')
+  await expect(page.getByText('Total Leads', { exact: true })).not.toBeVisible()
+  await page.evaluate(() => { (window as any).high.fail = false })
+  await page.getByRole('button', { name: 'Retry', exact: true }).focus()
+  await page.keyboard.press('Enter')
+  await expect(page.getByRole('alert')).toHaveCount(0)
+  await expect(page.getByText('Total Leads', { exact: true }).locator('..')).toContainText('12')
+  await page.screenshot({ path: path.resolve('node_modules/.cache/lead-summary-report.png'), fullPage: true })
 })

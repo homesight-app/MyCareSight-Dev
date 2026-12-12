@@ -38,12 +38,13 @@ test.beforeAll(async () => {
     export async function createLead(){return {error:null}}
     export async function updatePatientLeadDetailsAction(){return {error:null}}
     export async function getLeadCollaboratorOptionsAction(){return {data:[],currentUserId:null}}
-    export async function getAgencyLeadStagesAction(){return {data:[]}}
+    export async function getAgencyLeadStagesAction(){return {success:true,data:[{key:'new',label:'New'}]}}
+    export async function fetchLeadEditDetailsAction(){return {success:true,data:null}}
     export async function getActiveAgencyOptionsAction(){return {data:[]}}
     export async function getPeopleForAgency(){return {keyStaff:[]}}
     export async function requestProgramBranchesAction(input){window.branchHarness.writes.push(input);return {success:true,id:input.requestId}}
     export async function updatePatientStatus(id,status){window.branchHarness.writes.push({id,status});window.clientRows=window.clientRows.map(row=>row.id===id?{...row,status}:row);return {error:null}}
-    export async function changeClientStatusAction(input){window.branchHarness.writes.push(input);return {success:true,status:input.status,changed:true}}
+    export async function changeClientStatusAction(input){window.branchHarness.writes.push(input);window.clientRows=window.clientRows.map(row=>row.id===input.patientId?{...row,status:input.status}:row);return {success:true,status:input.status,changed:true}}
     export async function cancelProgramRequest(id){window.branchHarness.writes.push({cancel:id});return {error:null}}
     export async function getLicenseTypes(){return {data:[],error:null}}
     export async function getStandalonePlaybooksByState(){return {data:[{id:ids.recordId,name:'Synthetic Catalog Service',state:null}],error:null}}
@@ -90,7 +91,7 @@ test.beforeAll(async () => {
     function ClientReview(){
       const [query,setQuery]=React.useState(''),[,setVersion]=React.useState(0);
       window.renderClientQuery=setQuery;window.refreshClient=()=>setVersion(value=>value+1);
-      window.clientRows??=Array.from({length:53},(_,index)=>({id:'synthetic-'+index,first_name:'Synthetic',last_name:'Client '+String(index).padStart(2,'0'),age:40,gender:'Female',class:'Private Pay',phone_number:'555-0100',emergency_contact_name:'Synthetic Contact',emergency_phone:'555-0101',patients_representatives:[{id:'rep-'+index,name:'Synthetic Representative',relationship:'Family',phone_number:'555-0102'}],status:'active',branch_id:index%2?'${west}':'${main}',branch_name:index%2?'West':'Main'}));
+      window.clientRows??=Array.from({length:53},(_,index)=>({id:'21000000-0000-4000-8000-'+String(index).padStart(12,'0'),first_name:'Synthetic',last_name:'Client '+String(index).padStart(2,'0'),age:40,gender:'Female',class:'Private Pay',phone_number:'555-0100',emergency_contact_name:'Synthetic Contact',emergency_phone:'555-0101',patients_representatives:[{id:'rep-'+index,name:'Synthetic Representative',relationship:'Family',phone_number:'555-0102'}],status:'active',branch_id:index%2?'${west}':'${main}',branch_name:index%2?'West':'Main'}));
       const params=new URLSearchParams(query),page=Number(params.get('page')||0),search=params.get('q')||'',status=params.get('status')||'active',branch=params.get('branch')||'',sortKey=params.get('sortKey')||'created_at',sortDir=params.get('sortDir')||'desc';
       const rows=window.clientRows.filter(row=>(status==='all'||row.status===status)&&(!branch||row.branch_id===branch)&&(row.first_name+' '+row.last_name).toLowerCase().includes(search.toLowerCase()));
       if(sortKey==='branch_name')rows.sort((a,b)=>(sortDir==='asc'?1:-1)*a.branch_name.localeCompare(b.branch_name)||a.id.localeCompare(b.id));
@@ -241,11 +242,11 @@ test('client table preserves paging, branch filtering, sorting and keyboard reco
   await toolbar.getByRole('textbox', { name: 'Search clients' }).fill('Client 01')
   await expect(table.getByRole('row')).toHaveCount(2)
   await page.getByRole('button', { name: 'Actions for Synthetic Client 01' }).click()
-  await expect(page.getByRole('menuitem', { name: 'View Details' })).toHaveAttribute('href', '/pages/agency/clients/synthetic-1')
+  await expect(page.getByRole('menuitem', { name: 'View Details' })).toHaveAttribute('href', '/pages/agency/clients/21000000-0000-4000-8000-000000000001')
   await page.keyboard.press('Escape')
   await table.getByRole('button', { name: 'Open Synthetic Client 01' }).focus()
   await page.keyboard.press('Enter')
-  await expect.poll(() => page.evaluate(() => (window as any).branchHarness.pushes.at(-1))).toBe('/pages/agency/clients/synthetic-1')
+  await expect.poll(() => page.evaluate(() => (window as any).branchHarness.pushes.at(-1))).toBe('/pages/agency/clients/21000000-0000-4000-8000-000000000001')
   expect(await page.evaluate(() => (window as any).branchHarness.reads)).toBe(1)
 })
 
@@ -255,11 +256,20 @@ test('client table creation and status actions refresh existing workflows withou
   await expect(page.getByRole('dialog', { name: 'Existing add client' })).toBeVisible()
   await page.getByRole('button', { name: 'Save synthetic client' }).click()
   await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'In-Progress', exact: true })).toHaveAttribute('aria-pressed', 'true')
+  await page.getByRole('button', { name: 'Active', exact: true }).click()
   await page.getByRole('button', { name: 'Actions for Synthetic Client 00' }).click()
-  await page.getByRole('menuitem', { name: 'Deactivate' }).click()
+  await page.getByRole('menuitem', { name: 'Change Status' }).click()
+  await page.getByRole('combobox', { name: /^Status/ }).selectOption('inactive')
+  await page.getByRole('button', { name: 'Save Status', exact: true }).click()
+  await expect(page.getByText('A reason is required for On Hold or Inactive.')).toBeVisible()
+  expect(await page.evaluate(() => (window as any).branchHarness.writes)).toEqual([])
+  await page.getByLabel('Reason', { exact: false }).fill('Synthetic status regression check')
+  await page.getByRole('button', { name: 'Save Status', exact: true }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Open Synthetic Client 00' })).toHaveCount(0)
-  expect(await page.evaluate(() => (window as any).branchHarness.pushes)).toEqual([])
-  expect(await page.evaluate(() => (window as any).branchHarness.refreshes)).toBe(2)
+  expect(await page.evaluate(() => (window as any).branchHarness.pushes.every((url: string) => url.startsWith('?')))).toBe(true)
+  expect(await page.evaluate(() => (window as any).branchHarness.refreshes)).toBe(1)
   await page.getByRole('button', { name: 'All', exact: true }).click()
   await expect(page.getByRole('button', { name: 'Open Synthetic Client 00' })).toBeVisible()
   await expect(page.getByRole('cell', { name: 'Inactive', exact: true })).toBeVisible()

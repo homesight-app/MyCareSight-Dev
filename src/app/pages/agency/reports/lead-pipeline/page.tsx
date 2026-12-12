@@ -2,7 +2,7 @@
 import { getSession } from '@/lib/auth'
 import { assertAgencyReportsPageAccess } from '@/lib/agency-reports-access'
 import { readAgencyLeadStageCounts } from '@/lib/repositories/agency-lead-reads'
-import * as q from '@/lib/supabase/query'
+import { getAgencyLeadStagesAction } from '@/app/actions/agency-lead-stages'
 import PageHeader from '@/components/ui/PageHeader'
 import { AGENCY_LEAD_OUTCOME_LABELS } from '@/lib/constants/lead-configs'
 
@@ -15,9 +15,26 @@ export default async function LeadPipelineReportPage() {
   if (!agencyId) redirect('/pages/agency/reports')
 
   const [stagesResult, leadsResult] = await Promise.all([
-    q.getAgencyLeadStages(agencyId),
+    getAgencyLeadStagesAction(agencyId),
     readAgencyLeadStageCounts(agencyId),
   ])
+
+  const header = <PageHeader
+    title="Lead Pipeline Report"
+    subtitle="Active patient leads by pipeline stage"
+    back={{ href: '/pages/agency/reports', label: 'Back to Reports' }}
+  />
+  if (!stagesResult.success || !stagesResult.data || leadsResult.error || !leadsResult.data) {
+    return (
+      <div className="space-y-6">
+        {header}
+        <div role="alert" className="bg-white rounded-xl border border-gray-200 p-5">
+          <p>Unable to load lead pipeline. Please try again.</p>
+          <a href="/pages/agency/reports/lead-pipeline" className="text-primary underline">Try again</a>
+        </div>
+      </div>
+    )
+  }
 
   const stages = stagesResult.data ?? []
   const leads = leadsResult.data ?? []
@@ -37,11 +54,7 @@ export default async function LeadPipelineReportPage() {
 
   return (
     <div className="space-y-6">
-      <PageHeader
-        title="Lead Pipeline Report"
-        subtitle="Active patient leads by pipeline stage"
-        back={{ href: '/pages/agency/reports', label: 'Back to Reports' }}
-      />
+      {header}
 
       <div className="grid grid-cols-3 gap-4">
         <div className="bg-white rounded-xl border border-gray-200 p-5 text-center">

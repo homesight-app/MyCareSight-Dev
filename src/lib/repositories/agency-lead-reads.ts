@@ -3,6 +3,7 @@ import 'server-only'
 import { z } from 'zod'
 import sql from '@/db'
 import { withAgencyManagerFinancialRead } from '@/lib/repositories/visit-financial-reads'
+import { reportDatabaseDiagnostic } from '@/lib/observability/database-diagnostics'
 
 class LeadReadError extends Error {}
 
@@ -69,11 +70,12 @@ export async function readAgencyLeadStageCounts(agencyId: string): Promise<{
       await sql`
         INSERT INTO public.audit_log (agency_id, table_name, record_id, action, performed_by_user_id, details)
         VALUES (${actor.agencyId}::uuid, 'leads', NULL, 'READ', ${actor.id}::uuid,
-          ${JSON.stringify({ operation: 'read_patient_lead_stage_counts' })}::jsonb)
+          ${sql.json({ operation: 'read_patient_lead_stage_counts' })}::jsonb)
       `
       return { data: rows.map(row => ({ stage: row.stage, count: Number(row.count) })), error: null }
     })
   } catch (error) {
+    reportDatabaseDiagnostic('agency-lead-report-read', 'failed', error)
     return { data: null, error: { message: error instanceof LeadReadError ? error.message : 'Unable to load lead pipeline.' } }
   }
 }

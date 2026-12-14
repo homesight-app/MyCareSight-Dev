@@ -30,6 +30,8 @@ END $test_target$;`
 
 export function buildCareFoundationPreflight(branchId) {
   validateTestBranch(branchId)
+  const checks = readFileSync(resolve(root, 'scripts/database-migrations/care-foundation-preflight.sql'), 'utf8')
+    .trim().replace(/;\s*$/, '')
   return `-- Test branch only; no record contents, identifiers or credentials are returned.
 BEGIN READ ONLY;
 SET LOCAL statement_timeout='60s';
@@ -39,7 +41,14 @@ DO $visibility$ BEGIN
     RAISE EXCEPTION 'Preflight needs an authorized read-all operator in Neon SQL Editor; do not disable RLS or grant bypass to the app';
   END IF;
 END $visibility$;
-${readFileSync(resolve(root, 'scripts/database-migrations/care-foundation-preflight.sql'), 'utf8')}
+DO $preflight_assert$ DECLARE failed_checks jsonb; BEGIN
+  SELECT coalesce(jsonb_object_agg(check_name,failures) FILTER(WHERE failures IS DISTINCT FROM 0),'{}'::jsonb)
+    INTO failed_checks FROM (${checks}) checks;
+  IF failed_checks<>'{}'::jsonb THEN
+    RAISE EXCEPTION 'Preflight failed (aggregate counts only): %',failed_checks;
+  END IF;
+END $preflight_assert$;
+${checks};
 COMMIT;\n`
 }
 
@@ -72,6 +81,7 @@ DO $baseline$ BEGIN
   END IF;
 END $baseline$;
 `
+  const committedChecks = []
   for (const m of entries) {
     const sql = readFileSync(
       resolve(root, 'scripts/migrations', m.file),
@@ -85,6 +95,7 @@ END $baseline$;
     )
       .trim()
       .replace(/;\s*$/, '')
+    committedChecks.push(`SELECT '${m.id}'::text AS migration_id,to_jsonb(checks) AS evidence FROM (${verifier}) checks`)
     bundle += `\n-- Migration ${m.id}\n${sql}\nDO $verify_${m.id}$ DECLARE evidence jsonb; BEGIN
   SELECT to_jsonb(checks) INTO STRICT evidence FROM (${verifier}) checks;
   IF evidence='{}'::jsonb OR EXISTS(SELECT 1 FROM jsonb_each(evidence) WHERE value IS DISTINCT FROM 'true'::jsonb) THEN
@@ -96,7 +107,25 @@ END $verify_${m.id}$;\n`
   return (
     bundle +
     `\nCOMMIT;
-SELECT '060-063 verified on the isolated test branch; no ledger receipts created' AS test_result;\n`
+-- Recheck committed state in the final statement itself. A constant success
+-- label can mislead when an editor continues statements after a failed apply.
+WITH committed_checks AS (
+${committedChecks.join('\nUNION ALL\n')}
+), results AS (
+  SELECT migration_id,evidence<>'{}'::jsonb AND NOT EXISTS(
+    SELECT 1 FROM jsonb_each(evidence) WHERE value IS DISTINCT FROM 'true'::jsonb
+  ) AS verified FROM committed_checks
+), summary AS (
+  SELECT count(*)=4 AND coalesce(bool_and(verified),false)
+    AND current_database()='neondb'
+    AND current_setting('neon.branch_id',true) IS NOT DISTINCT FROM '${branchId}' AS verified,
+    coalesce(jsonb_agg(migration_id ORDER BY migration_id) FILTER(WHERE verified IS DISTINCT FROM true),'[]'::jsonb) AS failed_migrations
+  FROM results
+)
+SELECT verified,failed_migrations,CASE WHEN verified
+  THEN '060-063 verified on the isolated test branch; no ledger receipts created'
+  ELSE 'NOT VERIFIED: inspect the target and failed migrations; do not promote or stamp receipts'
+END AS test_result FROM summary;\n`
   )
 }
 

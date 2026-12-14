@@ -85,15 +85,21 @@ to describe the test branch.
    operator role (normally `neondb_owner`). Open and execute the entire generated
    `node_modules/.cache/care-foundation-preflight.sql`. Its READ ONLY transaction
    requires verified read-all visibility; it refuses to return misleading partial
-   counts under runtime RLS. It returns check names/counts only. Every `failures`
-   value must be zero. If not, stop and share only check names and counts.
+   counts under runtime RLS. It returns check names/counts only and now raises an
+   error with aggregate check names/counts if any failure is nonzero. Successful
+   query execution alone was not evidence that the older count-only preflight
+   passed. Every `failures` value must be zero.
 4. When preflight is clean, execute the entire generated
    `node_modules/.cache/care-foundation-test.sql` in that test SQL Editor. It checks
    the actual branch/database, assumes the isolated schema owner, runs 060–063 and
    all four verifiers in one transaction, and commits only if every assertion
-   passes. Expected final result: `060-063 verified on the isolated test branch;
-   no ledger receipts created`. After an error, issue `ROLLBACK;` before another
-   command if the editor has retained the failed transaction.
+   passes. The final statement now reruns all four verifiers against committed
+   state: require `verified=true`, `failed_migrations=[]` and the message
+   `060-063 verified on the isolated test branch; no ledger receipts created`.
+   The older unconditional message alone was not live verifier evidence. A false
+   result or any SQL error is not acceptance; missing required schema objects can
+   make the final verifier query fail explicitly. After an error, issue
+   `ROLLBACK;` before another command if the editor retained a failed transaction.
 5. Restart the local application and exercise the acceptance checklist below.
    Do not run the normal migration `apply` against this manually migrated clone:
    its test changes intentionally have no receipts, so the runner would try to
@@ -105,12 +111,27 @@ No manual ledger stamping or database-branch merge is involved.
 
 ### Front-end rehearsal on the isolated Neon branch
 
+Latest operator checkpoint, December 14: fresh branch `br-lively-unit-akteec0u`
+returned `verified=true`, `failed_migrations=[]` and the expected committed test
+result. Schema rehearsal is accepted on that clone; actual front-end acceptance
+and regular Development application/ledger receipts remain pending.
+
 Use this checklist after the guarded test SQL has completed successfully. A clean
 preflight alone does not apply 060-063. Keep both database URLs pointed at the
 isolated test branch, restart the local app so the new settings take effect, and
 use only synthetic accounts, records and files. Do not enable a worker until its
 separate database target has also been verified. No shared-environment setting
 needs to change for this rehearsal.
+
+For this front-end test, set `.env.local` `DATABASE_URL` to the new clone using
+`mycaresight_app`, retaining its restricted runtime role; do not use the SQL Editor
+owner role for application testing. Point `DATABASE_MIGRATION_URL` at the same
+clone using its separate `mycaresight_migrator` role, but do not run normal apply
+on a manually migrated clone. Keep the ordinary Development settings privately
+available for switching back after acceptance. Restart Next.js after changing
+settings and use a fresh private browser session. Keep the worker stopped unless
+its separate `JOBS_DATABASE_URL` is also verified against the new test clone with
+the job role. Do not change Azure/GitHub/Production settings for this rehearsal.
 
 ```powershell
 Set-Location 'C:\Dev\MyCareSight-Dev'
@@ -198,6 +219,136 @@ review. RLS adds database authorization work per statement/row; do not infer a
 latency improvement from successful index creation alone.
 
 ## Promotion and rollback
+
+December 14 release checkpoint: the operator accepted fresh-clone application
+testing except an agency Edit Person ownership error explicitly deferred to a
+separate branch. No user-editor runtime changes are included in this release.
+The full release check passed 203 suites / 1,648 tests, TypeScript, lint (11
+existing warnings), manifest/checksums, whitespace and an isolated production
+build generating 78 pages. Both local connection roles independently identified
+regular Development; normal status showed only 060-063 pending with 22 ledger
+rows and no drift. A committed-SHA normal apply is the next Development action.
+UAT still requires its own aggregate preflight/recovery check and authenticated
+GitHub workflow access; preparing local SQL does not establish those gates passed.
+
+### Development validation failure at foundation_visit_task_visit
+
+#### Executable next steps for the confirmed Development orphans
+
+Operator checkpoint, December 14: supplied recovery branch ID
+`br-flat-art-ak46vi0l` and apply result `repair_committed=true`, `audit_events=4`,
+`remaining_failed_checks=0`, `foundation_ledger_rows=0`. The cleanup is reported
+committed; do not repeat it. A separate preview result was not supplied. This is
+operator evidence rather than an independent live check by the agent. Continue
+at step 5 below: a fresh full-data test clone and complete migration rehearsal.
+
+1. Stop the local app and local workers so Development is quiet during this
+   operator repair. In Neon create a **new full-data recovery branch from regular
+   `development`**, using Current data, named
+   `development-before-task-cleanup-2026-12-14`. Confirm the parent is regular
+   Development (`br-orange-king-ak6x0qwa`), not the partial test branch. Retain this
+   recovery branch through acceptance; turn off automatic deletion. Copy its new
+   branch ID. Do not change application URLs to the recovery branch.
+2. Prepare the guarded SQL offline. The backup ID is an operator assertion;
+   neither this tool nor SQL against Development can verify another branch's
+   existence, parent or contents. Confirm them in Neon before applying.
+
+   ```powershell
+   Set-Location 'C:\Dev\MyCareSight-Dev'
+   $recoveryBranchId = Read-Host 'Paste the new Development recovery branch ID'
+   node scripts/database-migrations/prepare-development-task-repair.mjs --backup-branch-id $recoveryBranchId
+   if ($LASTEXITCODE -ne 0) { throw 'Cleanup SQL preparation failed.' }
+   ```
+
+3. In Neon SQL Editor select **regular Development**, database `neondb`, using
+   the existing authorized operator role (normally `neondb_owner`). Execute all
+   of `node_modules/.cache/development-orphan-tasks-preview.sql`. Expect
+   `preview_deleted_tasks=4`, `preview_audit_events=4`, and ROLLBACK. This exercises
+   the real delete/audit transaction but retains all rows and rolls back audit
+   inserts. Stop on any error; do not skip a guard or continue selected statements.
+4. With the recovery branch verified and a clean preview, execute all of
+   `node_modules/.cache/development-orphan-tasks-apply.sql` against that same regular
+   Development target. It requires exactly the reviewed four orphans/two missing
+   visits and no other preflight anomalies; locks parent/task/evidence writers;
+   rejects completion, task notes, visit/task-subject notes and related time,
+   approvals, financials or corrections; then removes those tasks and inserts one
+   non-content audit event per task atomically. Audit failure rolls back removal.
+   Expect `repair_committed=true`, `audit_events=4`, `remaining_failed_checks=0`,
+   `foundation_ledger_rows=0`. A lock timeout is a stop, not permission to increase
+   timeouts or remove locks. If an error leaves an open transaction, issue
+   `ROLLBACK;` before another command.
+5. Preserve the existing partial test branch for diagnosis. Create a **fresh**
+   full-data test clone from repaired Development, generate the manual test files
+   with that new branch ID, and run the entire preflight and migration bundle.
+   Require the final `verified=true` and `failed_migrations=[]`, then do the local
+   front-end rehearsal against that new test target. Do not apply the full bundle
+   over the partial 060 state in the old clone.
+6. After acceptance, switch both application and migrator URLs back to regular
+   Development, commit the reviewed feature revision, and rerun the same
+   target-verified migration runner used earlier with that revision's SHA. It
+   should apply 060-063 and record them normally. This one-off **data repair** is
+   not a schema migration and deliberately creates no adoption/ledger receipts;
+   it is not automatically applied to UAT/staging/Production. Those targets need
+   their own preflight. Never run this Development-bound cleanup against them.
+
+The repair SQL contains no persistent archive table, application permission/RLS
+changes or migration edits. Recovery relies on the retained Neon recovery branch,
+not audit data: audit details contain only operation/resource IDs, SQL session and
+execution roles, repair ID, backup branch ID and a fixed reason code. The database
+operator is recorded explicitly; no application user ID is impersonated. Recovery
+after commit requires reviewing the backup records and current parent/FK state;
+do not restore the whole Development database automatically over later writes.
+
+Subsequent operator results on December 14 establish four missing-parent tasks
+on regular Development, spanning two missing visits, with no completion timestamps,
+task notes or related time/approval/financial/correction/visit-note records found
+by the aggregate diagnostic. Its 060-063 ledger count is zero and the FK is absent,
+consistent with full runner rollback. The isolated test branch independently has
+262 tasks, four missing-parent tasks and a present but unvalidated FK. Counts do
+not establish that the individual task IDs are identical, or exactly which manual
+statements ran. This test branch is not a successful fully validated rehearsal;
+partial statement execution or later DDL remains possible. Do not attribute the
+failure solely to changes occurring after the branch copy.
+
+The generated manual wrapper had reporting weaknesses: preflight returned counts
+without asserting zero, and the post-COMMIT result was a constant success label.
+It now raises on nonzero preflight counts and computes its final result from all
+four live verifiers plus target identity. An editor that continues statements
+after an aborted apply can no longer get a success label from that final query.
+Preserved the prior generated SQL under the ignored local cache before generating
+the updated versions. No immutable migration/checksum, live schema, task or ledger
+receipt was changed. All 64 migration tests passed, including successful final
+evidence, unvalidated-FK rejection, rolled-back/missing-schema rejection and clean/
+failed aggregate preflight. The partial test branch must not receive a blind
+rerun of 060; preserve it for diagnosis and use a fresh clone for a complete
+rehearsal after the data repair has been reviewed.
+
+If normal runner apply fails at this 060 constraint, keep the batch pending and
+inspect regular Development independently of the disposable clone. The FK binds
+`scheduled_visit_tasks(agency_id,scheduled_visit_id)` to
+`scheduled_visits(agency_id,id)`. A missing visit or a different agency on the
+existing parent reproduces PostgreSQL 23503 during validation. A successful
+preflight on a different branch or an earlier snapshot is not proof of a clean
+current Development target. If authorized aggregate checks find no violations,
+investigate actual-role validation visibility/definition differences instead of
+changing rows speculatively.
+
+The runner wraps the pending migrations and their receipts in one transaction;
+this failure should roll back 060-063 and temporary owner validation policies.
+Verify the resulting ledger/schema state before retrying. Do not stamp receipts,
+skip validation, remove the tenant key or delete/reassign historical tasks to
+clear the error. Any data repair needs a reviewed explanation, preservation of
+completed-task/time/financial evidence and the normal authorized audit boundary.
+Before another shared-target application, run its authorized aggregate preflight
+against that actual target, not the test-only branch-bound wrapper. Stop on
+anomalies and review them first.
+
+On December 12, two synthetic regression cases reproduced the exact constraint
+error with existing forced-RLS parent policies. Both confirm that preflight sees
+the violation, failed 060 leaves the task intact, and foundation constraints and
+temporary validation policies roll back. All 60 cases in the migration suite
+passed. No live Development connection or repair was performed; its actual
+aggregate counts and any remediation remain pending.
 
 After test acceptance, switch local runtime/migrator URLs back to ordinary
 Development and verify its actual branch identity. Commit the reviewed feature

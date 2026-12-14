@@ -118,6 +118,25 @@ test('all four managed migrations/verifiers run with existing rows and the actua
 })
 
 test.each([
+  ['missing parent visit', A, uuid(999)],
+  ['different parent agency', B, VISIT],
+])('060 rejects an existing task with %s and rolls back without removing history', async (_reason, agency, visit) => {
+  await db.exec(`INSERT INTO scheduled_visit_tasks(agency_id,scheduled_visit_id) VALUES('${agency}','${visit}')`)
+  await db.exec(readFileSync('src/_tests_/fixtures/care-foundation-parent-policies.sql', 'utf8'))
+  await db.exec('RESET ROLE')
+  const preflight = await db.query<{ check_name: string; failures: number }>(
+    readFileSync('scripts/database-migrations/care-foundation-preflight.sql', 'utf8'),
+  )
+  expect(Number(preflight.rows.find(row => row.check_name === 'foundation_visit_task_visit')?.failures)).toBe(1)
+  await asOwner()
+  await expect(apply(migrations[0])).rejects.toMatchObject({ code: '23503', constraint: 'foundation_visit_task_visit' })
+  await db.exec('RESET ROLE')
+  expect((await db.query("SELECT conname FROM pg_constraint WHERE conname LIKE 'foundation_%'")).rows).toEqual([])
+  expect((await db.query("SELECT polname FROM pg_policy WHERE polname='foundation_validation_owner'")).rows).toEqual([])
+  expect(Number((await db.query<{ count: number }>('SELECT count(*) FROM scheduled_visit_tasks')).rows[0].count)).toBe(1)
+})
+
+test.each([
   `UPDATE patient_addresses SET agency_id='${B}' WHERE id='${ADDRESS}'`,
   `UPDATE patient_service_contracts SET patient_id='${Q}' WHERE id='${CONTRACT}'`,
   `UPDATE visit_series SET primary_caregiver_member_id='${D}' WHERE id='${S}'`,
@@ -527,12 +546,16 @@ test('the generated manual-test bundle verifies the original managed SQL and nev
   ).rows
   // PGlite's fixed database name is different; leave the branch/role/ledger and
   // verifier guards intact while executing all unmodified managed migrations.
-  await db.exec(
+  const executed = await db.exec(
     bundle.replace(
       "current_database()<>'neondb'",
       `current_database()<>'${database}'`,
-    ),
+    ).replace("current_database()='neondb'", `current_database()='${database}'`),
   )
+  expect(executed.at(-1)?.rows).toEqual([{
+    verified: true, failed_migrations: [],
+    test_result: '060-063 verified on the isolated test branch; no ledger receipts created',
+  }])
   expect(
     (
       await db.query(
@@ -551,6 +574,61 @@ test('the generated manual-test bundle verifies the original managed SQL and nev
       )
     ).rows,
   ).toEqual([{ n: 0 }])
+})
+
+test('the final manual summary cannot report success for an unvalidated visit-task FK with historical orphans', async () => {
+  await apply('059-append-only-audit-history')
+  await through()
+  await db.exec(`RESET ROLE;
+    ALTER TABLE scheduled_visit_tasks DROP CONSTRAINT foundation_visit_task_visit;
+    INSERT INTO scheduled_visit_tasks(agency_id,scheduled_visit_id) VALUES('${A}','${uuid(999)}');
+    ALTER TABLE scheduled_visit_tasks ADD CONSTRAINT foundation_visit_task_visit
+      FOREIGN KEY(agency_id,scheduled_visit_id) REFERENCES scheduled_visits(agency_id,id) ON DELETE CASCADE NOT VALID;
+    SELECT set_config('neon.branch_id','br-synthetic-care',false)`)
+  const [{ database }] = (await db.query<{ database: string }>('SELECT current_database() AS database')).rows
+  const bundle = build('buildCareFoundationTestBundle', 'br-synthetic-care')
+  const summary = bundle.slice(bundle.lastIndexOf('WITH committed_checks AS ('))
+    .replace("current_database()='neondb'", `current_database()='${database}'`)
+  const result = await db.query<{ verified: boolean; failed_migrations: string[]; test_result: string }>(summary)
+  expect(result.rows).toEqual([{
+    verified: false, failed_migrations: ['060'],
+    test_result: 'NOT VERIFIED: inspect the target and failed migrations; do not promote or stamp receipts',
+  }])
+})
+
+test('running the final manual summary after a rolled-back 060 cannot report success', async () => {
+  await db.exec(`INSERT INTO scheduled_visit_tasks(agency_id,scheduled_visit_id) VALUES('${A}','${uuid(999)}')`)
+  await expect(apply(migrations[0])).rejects.toMatchObject({ code: '23503' })
+  await db.exec("RESET ROLE;SELECT set_config('neon.branch_id','br-synthetic-care',false)")
+  const [{ database }] = (await db.query<{ database: string }>('SELECT current_database() AS database')).rows
+  const bundle = build('buildCareFoundationTestBundle', 'br-synthetic-care')
+  const summary = bundle.slice(bundle.lastIndexOf('WITH committed_checks AS ('))
+    .replace("current_database()='neondb'", `current_database()='${database}'`)
+  // The retained live verifier raises on missing required functions. An error
+  // is fail-closed too: it must never fall through to a constant success label.
+  await expect(db.query(summary)).rejects.toThrow('protect_care_evidence')
+})
+
+test('the generated read-only preflight raises on an orphan count instead of implying success', async () => {
+  await db.exec(`INSERT INTO scheduled_visit_tasks(agency_id,scheduled_visit_id) VALUES('${A}','${uuid(999)}');
+    RESET ROLE;SELECT set_config('neon.branch_id','br-synthetic-care',false)`)
+  const [{ database }] = (await db.query<{ database: string }>('SELECT current_database() AS database')).rows
+  const preflight = build('buildCareFoundationPreflight', 'br-synthetic-care')
+    .replace("current_database()<>'neondb'", `current_database()<>'${database}'`)
+  await expect(db.exec(preflight)).rejects.toThrow(/Preflight failed.*foundation_visit_task_visit.*1/)
+  await db.exec('ROLLBACK')
+  expect(Number((await db.query<{ count: number }>('SELECT count(*) FROM scheduled_visit_tasks')).rows[0].count)).toBe(1)
+})
+
+test('the generated read-only preflight succeeds with zero-count evidence on a consistent target', async () => {
+  await db.exec("RESET ROLE;SELECT set_config('neon.branch_id','br-synthetic-care',false)")
+  const [{ database }] = (await db.query<{ database: string }>('SELECT current_database() AS database')).rows
+  const preflight = build('buildCareFoundationPreflight', 'br-synthetic-care')
+    .replace("current_database()<>'neondb'", `current_database()<>'${database}'`)
+  const results = await db.exec(preflight)
+  const counts = results.flatMap(result => result.rows).filter(row => 'check_name' in row)
+  expect(counts.length).toBeGreaterThan(0)
+  expect(counts.every(row => Number(row.failures) === 0)).toBe(true)
 })
 
 test('wrong-target manual SQL aborts before changing schema or ledger', async () => {

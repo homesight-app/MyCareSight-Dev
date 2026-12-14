@@ -220,6 +220,17 @@ latency improvement from successful index creation alone.
 
 ## Promotion and rollback
 
+**Regular Development completed, December 14:** the normal runner applied
+060-063 at release `111ce51b3db0d61190f97858df9c2d4079d1bbbe`. Independent read-only
+receipt verification matched all four IDs, environment, actual branch and release
+SHA. Final status: 26 ledger rows, no pending migrations, no checksum mismatches,
+legacy baseline present. Do not repeat the task cleanup or stamp receipts.
+The local runtime and dedicated migrator identities both matched regular
+Development. UAT has not been migrated/deployed by the agent; its aggregate
+preflight/recovery point and authenticated GitHub workflow access remain required.
+The prepared ignored UAT SQL is `node_modules/.cache/care-foundation-uat-preflight.sql`;
+it is bound to `br-nameless-thunder-akauizrh` and is READ ONLY.
+
 December 14 release checkpoint: the operator accepted fresh-clone application
 testing except an agency Edit Person ownership error explicitly deferred to a
 separate branch. No user-editor runtime changes are included in this release.

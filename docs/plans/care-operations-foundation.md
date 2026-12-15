@@ -220,6 +220,29 @@ latency improvement from successful index creation alone.
 
 ## Promotion and rollback
 
+**UAT on hold, December 14:** the operator's read-only preflight reported
+`foundation_visit_task_visit=15`. Classify missing parents versus agency mismatches
+and associated evidence before proposing any repair; UAT records are not assumed
+disposable because Development data was. The prepared diagnostic is
+`node_modules/.cache/care-foundation-uat-task-diagnostic.sql`, bound to UAT/neondb
+and returning counts only under an authorized read-all SQL Editor operator.
+It was checked against synthetic PostgreSQL for both relationship failures,
+associated evidence and wrong-target rejection; the agent has not queried UAT.
+Do not run the Development-only repair against UAT or weaken 060 to bypass this
+gate. A verified UAT recovery point and separately reviewed remedy are required
+before target preflight and promotion can proceed.
+
+Follow-up operator counts classify all 15 as missing-parent tasks across five
+missing visits, with no completion/task notes or associated evidence detected.
+There are no 060-063 receipts, but the visit-task FK exists unvalidated. UAT is
+partially migrated; normal 060 cannot simply recreate that constraint after data
+cleanup. The next read-only step is
+`node_modules/.cache/care-foundation-uat-schema-inventory.sql`, which returns only
+catalog/ledger metadata and definition fingerprints. Verify a retained full-data
+UAT recovery branch before proposing data repair or exact-object reconciliation.
+Do not reuse the Development cleanup, manually stamp receipts, or drop unknown
+constraints/policies to bypass the runner. The agent has not connected to UAT.
+
 **Regular Development completed, December 14:** the normal runner applied
 060-063 at release `111ce51b3db0d61190f97858df9c2d4079d1bbbe`. Independent read-only
 receipt verification matched all four IDs, environment, actual branch and release

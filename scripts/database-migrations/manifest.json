@@ -432,6 +432,97 @@
         "production",
         "environment-base"
       ]
+    },
+    {
+      "id": "059a",
+      "name": "uat-unused-orphan-visit-tasks",
+      "file": "059a-uat-unused-orphan-visit-tasks.sql",
+      "verifier": "059a-verify-uat-unused-orphan-visit-tasks.sql",
+      "checksumSha256": "7707df31641fa51d5ff0519e641c860b0f33d44b562d0116d4cd3f52bb2d6a58",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": []
+      },
+      "environments": [
+        "uat"
+      ]
+    },
+    {
+      "id": "060",
+      "name": "care-parent-integrity",
+      "file": "060-care-parent-integrity.sql",
+      "verifier": "060-verify-care-parent-integrity.sql",
+      "checksumSha256": "91ffc3ac9721f0730f34c2d386ff80eb6dd8a59e57f71e376cb6b8fabe2be389",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": []
+      },
+      "environments": [
+        "development",
+        "uat",
+        "production-staging",
+        "production",
+        "environment-base"
+      ]
+    },
+    {
+      "id": "061",
+      "name": "care-evidence-retention",
+      "file": "061-care-evidence-retention.sql",
+      "verifier": "061-verify-care-evidence-retention.sql",
+      "checksumSha256": "a915a2bd67f88c760855a5ad0a8c1c5321bc43b404c6c4871267c6e6897c7c8e",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": []
+      },
+      "environments": [
+        "development",
+        "uat",
+        "production-staging",
+        "production",
+        "environment-base"
+      ]
+    },
+    {
+      "id": "062",
+      "name": "care-child-row-security",
+      "file": "062-care-child-row-security.sql",
+      "verifier": "062-verify-care-child-row-security.sql",
+      "checksumSha256": "3513f5fe6ba4f53fd1fa76960d9fb01051bb9b3e154b8de48445a1157d9682c9",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": []
+      },
+      "environments": [
+        "development",
+        "uat",
+        "production-staging",
+        "production",
+        "environment-base"
+      ]
+    },
+    {
+      "id": "063",
+      "name": "care-domain-and-read-indexes",
+      "file": "063-care-domain-and-read-indexes.sql",
+      "verifier": "063-verify-care-domain-and-read-indexes.sql",
+      "checksumSha256": "81bb8c2e31380a1d4281e5656cdcbcb7e0fcf79fef623baa9970a53ef04121ac",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": []
+      },
+      "environments": [
+        "development",
+        "uat",
+        "production-staging",
+        "production",
+        "environment-base"
+      ]
     }
   ]
 }

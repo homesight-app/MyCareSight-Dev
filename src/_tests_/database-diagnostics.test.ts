@@ -11,6 +11,16 @@ test('retains only known codes from nested transport/PostgreSQL errors, never me
   expect(classifyDatabaseFailure(input)).toEqual({codes:['53300','EAI_AGAIN','ECONNRESET'],categories:['connection_limit','dns','transport'],unclassified:false,truncated:false})
 })
 
+test('report JSON query failures expose only their allowlisted code and category',()=>{
+  const info=jest.spyOn(console,'info').mockImplementation(()=>{})
+  try {
+    reportDatabaseDiagnostic('lead-report-read','failed',failure('22023'))
+    const line=info.mock.calls[0][0]
+    expect(JSON.parse(line.replace('[database] ',''))).toMatchObject({stage:'lead-report-read',codes:['22023'],categories:['query'],unclassified:false})
+    expect(line).not.toMatch(/private|patient content|password/)
+  } finally {info.mockRestore()}
+})
+
 test('unknown code strings, raw messages and accessors cannot become diagnostic content',()=>{
   let read=false
   const input=Object.defineProperty({code:'secret@example.test'},'cause',{get(){read=true;throw Error('private')}})

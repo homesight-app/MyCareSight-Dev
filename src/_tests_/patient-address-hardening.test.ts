@@ -178,3 +178,14 @@ test('field validation rejects malformed payloads and feature denial leaves addr
   expect(await addPatientAddressAction(patient, form)).toMatchObject({ success: false })
   expect(await addresses()).toEqual([])
 })
+
+test('an address retained by a visit gives an actionable error and does not delete the address or append a false success audit', async () => {
+  await addPatientAddressAction(patient, form)
+  const second = await addPatientAddressAction(patient, { ...form, is_primary: false })
+  await db.exec('CREATE TABLE synthetic_scheduled_visits(address_id uuid REFERENCES patient_addresses(id))')
+  await db.query('INSERT INTO synthetic_scheduled_visits(address_id) VALUES($1)', [second.id])
+  expect(await deletePatientAddressAction(second.id!, patient)).toEqual({ success: false,
+    error: 'This address is used by scheduled visits. Update the address instead of deleting it.' })
+  expect((await addresses()).some(row => row.id === second.id)).toBe(true)
+  expect((await db.query("SELECT id FROM audit_log WHERE action='DELETE'")).rows).toEqual([])
+})

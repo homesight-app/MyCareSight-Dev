@@ -30,6 +30,10 @@ test.beforeAll(async () => {
     export async function saveClientContractAction(input){window.contractReview.saves.push(input);const saved={...input,id:input.id||id(nextId++),status:input.status||'active',created_at:'2026-01-01',phase:input.status==='inactive'?'ended':'current'};rows=input.id?rows.map(r=>r.id===input.id?saved:r):[...rows,saved];return {success:true,data:saved}}
     export async function changeClientContractAction(contractId,operation){window.contractReview.changes.push({contractId,operation});rows=operation==='delete'?rows.filter(r=>r.id!==contractId):rows.map(r=>r.id===contractId?{...r,status:operation,phase:operation==='active'?'current':'ended'}:r);return {success:true}}
     export async function readClientNavigationAction(input){window.contractReview.navigationQueries.push(input);const found=rows.filter(r=>r.contract_name.toLowerCase().includes(input.search.toLowerCase())).map(r=>({id:r.id,first_name:'Synthetic',last_name:r.contract_name}));return {success:true,data:{previousId:id(2),nextId:id(3),rows:input.includeList?found.slice(input.page*50,input.page*50+50):[],totalCount:input.includeList?found.length:0}}}
+    // Documents have their own browser suite. Keep imported server actions out
+    // of this browser bundle and fail if an unopened document surface calls one.
+    const unexpectedDocumentAction=async()=>{throw new Error('Unexpected document action in capability test')};
+    export {unexpectedDocumentAction as listClientDocumentsAction,unexpectedDocumentAction as commitClientDocumentAction,unexpectedDocumentAction as removeClientDocumentAction};
   `)
   fs.writeFileSync(entry, `import React from 'react';import {createRoot} from 'react-dom/client';
     import Plans from '@/components/PlanManagementContent';import Tabs from '@/components/ClientDetailTabs';import Contracts from '@/components/ClientServiceContracts';import Navigation from '@/components/ClientRecordNavigation';import UserDropdown from '@/components/UserDropdown';
@@ -40,7 +44,7 @@ test.beforeAll(async () => {
     const compiler = webpack({ mode: 'development', target: 'web', devtool: false, entry,
       plugins: [new webpack.DefinePlugin({ process: JSON.stringify({ env: { NODE_ENV: 'development' }, browser: true }) })],
       output: { path: directory, filename: 'review.js' },
-      resolve: { extensions: ['.ts','.tsx','.js'], alias: { '@/app/actions/client-navigation$': contractsAdapter, '@/app/actions/auth$': adapters, '@/app/actions/client-contracts$': contractsAdapter, '@/app/actions/feature-plans$': adapters, 'next/navigation$': adapters, 'sonner$': adapters, '@': path.resolve('src') } },
+      resolve: { extensions: ['.ts','.tsx','.js'], alias: { '@/app/actions/client-documents$': contractsAdapter, '@/app/actions/client-navigation$': contractsAdapter, '@/app/actions/auth$': adapters, '@/app/actions/client-contracts$': contractsAdapter, '@/app/actions/feature-plans$': adapters, 'next/navigation$': adapters, 'sonner$': adapters, '@': path.resolve('src') } },
       module: { rules: [{ test: /\.tsx?$/, exclude: /node_modules/, use: loader }] },
     })
     compiler.run((error, stats) => compiler.close(() => {

@@ -3,6 +3,8 @@
 import { useState, useMemo, useEffect } from 'react'
 import { getLeadSummaryReport } from '@/app/actions/lead-reports'
 import type { LeadSummaryData } from '@/lib/schemas/lead-report'
+import { leadSummaryRequestSchema } from '@/lib/schemas/lead-report'
+import { customLeadReportBuckets } from '@/lib/lead-report-periods'
 import Link from 'next/link'
 import { ArrowLeft, ChevronLeft, ChevronRight } from 'lucide-react'
 
@@ -87,7 +89,7 @@ export default function AdminLeadsSummaryReport() {
   const period = useMemo(() => {
     if (mode === 'custom') {
       const start = customStart ? new Date(customStart + 'T00:00:00') : new Date(0)
-      const end   = customEnd   ? new Date(customEnd   + 'T23:59:59') : new Date()
+      const end   = customEnd   ? new Date(customEnd   + 'T23:59:59.999') : new Date()
       const fmtD  = (d: Date) => d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
       return { start, end, label: customStart && customEnd ? `${fmtD(start)} – ${fmtD(end)}` : 'Select a range' }
     }
@@ -95,39 +97,48 @@ export default function AdminLeadsSummaryReport() {
   }, [mode, offset, customStart, customEnd])
 
   const [result, setResult] = useState<LeadSummaryData | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<{ message: string; retryable: boolean } | null>(null)
   const [loading, setLoading] = useState(true)
   const [retry, setRetry] = useState(0)
   const barBuckets = useMemo(
     () => mode === 'month'
       ? getWeekBucketsForMonth(period.start.getFullYear(), period.start.getMonth())
-      : getDayBucketsForWeek(period.start),
+      : mode === 'custom' ? customLeadReportBuckets(period.start, period.end) : getDayBucketsForWeek(period.start),
     [mode, period]
   )
   useEffect(() => {
     let current = true
     setLoading(true)
     setError(null)
+    if ((mode === 'custom' && (!customStart || !customEnd))
+      || !Number.isFinite(period.start.getTime()) || !Number.isFinite(period.end.getTime())) {
+      setResult(null)
+      setError({ message: 'Select a valid start and end date.', retryable: false })
+      setLoading(false)
+      return
+    }
+    const request = leadSummaryRequestSchema.safeParse({
+      start: period.start.toISOString(), end: period.end.toISOString(),
+      buckets: barBuckets.map(bucket => ({ label: bucket.label, start: bucket.start.toISOString(), end: bucket.end.toISOString() })),
+    })
+    if (!request.success) {
+      setResult(null)
+      setError({ message: 'Select a valid start and end date.', retryable: false })
+      setLoading(false)
+      return
+    }
     const timer = setTimeout(() => {
-      getLeadSummaryReport({
-        start: period.start.toISOString(),
-        end: period.end.toISOString(),
-        buckets: barBuckets.map((bucket) => ({
-          label: bucket.label,
-          start: bucket.start.toISOString(),
-          end: bucket.end.toISOString(),
-        })),
-      })
+      getLeadSummaryReport(request.data)
         .then((response) => {
           if (!current) return
           setResult(response.data)
-          setError(response.error)
+          setError(response.error ? { message: response.error, retryable: true } : null)
           setLoading(false)
         })
         .catch(() => {
           if (current) {
             setResult(null)
-            setError('Unable to load lead report. Please try again.')
+            setError({ message: 'Unable to load lead report. Please try again.', retryable: true })
             setLoading(false)
           }
         })
@@ -136,7 +147,7 @@ export default function AdminLeadsSummaryReport() {
       current = false
       clearTimeout(timer)
     }
-  }, [period, barBuckets, retry])
+  }, [period, barBuckets, retry, mode, customStart, customEnd])
   const stats = result ?? {
     total: 0,
     won: 0,
@@ -203,6 +214,9 @@ export default function AdminLeadsSummaryReport() {
           <div className="flex items-center gap-2 text-sm">
             <input
               type="date"
+              aria-label="Report start date"
+              aria-invalid={error && !error.retryable ? true : undefined}
+              aria-describedby={error && !error.retryable ? 'lead-summary-error' : undefined}
               value={customStart}
               max={customEnd || todayStr()}
               onChange={e => setCustomStart(e.target.value)}
@@ -211,6 +225,9 @@ export default function AdminLeadsSummaryReport() {
             <span className="text-gray-400">to</span>
             <input
               type="date"
+              aria-label="Report end date"
+              aria-invalid={error && !error.retryable ? true : undefined}
+              aria-describedby={error && !error.retryable ? 'lead-summary-error' : undefined}
               value={customEnd}
               min={customStart}
               max={todayStr()}
@@ -244,13 +261,13 @@ export default function AdminLeadsSummaryReport() {
         )}
       </div>
 
-      {loading && <p role="status">Loading report?</p>}
+      {loading && <p role="status">Loading report…</p>}
       {error && (
-        <p role="alert">
-          {error}{' '}
-          <button type="button" onClick={() => setRetry((value) => value + 1)}>
+        <p role="alert" id="lead-summary-error">
+          {error.message}{' '}
+          {error.retryable && <button type="button" onClick={() => setRetry((value) => value + 1)}>
             Retry
-          </button>
+          </button>}
         </p>
       )}
       <div aria-busy={loading} hidden={loading || Boolean(error)}>
@@ -346,16 +363,17 @@ export default function AdminLeadsSummaryReport() {
         {/* Bar chart */}
         <div className="bg-white rounded-xl border border-gray-200 p-5">
           <h2 className="text-sm font-semibold text-gray-700 mb-4">
-            New Leads {mode === 'month' ? 'by Week' : 'by Day'}
+            New Leads {mode === 'month' ? 'by Week' : mode === 'custom' ? 'by Date Range' : 'by Day'}
           </h2>
           {barChartData.every((b) => b.count === 0) ? (
             <div className="h-32 flex items-center justify-center text-sm text-gray-400">
               No leads in this period
             </div>
           ) : (
-            <div className="flex items-end gap-2 h-40 overflow-x-auto pb-1">
+            <div role="group" aria-label="New leads chart" tabIndex={0}
+              className="flex items-end gap-2 h-40 overflow-x-auto pb-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus">
               {barChartData.map((pt, i) => (
-                <div key={i} className="flex flex-col items-center gap-1 min-w-[48px] flex-1">
+                <div key={i} className={`flex flex-col items-center gap-1 flex-1 ${mode === 'custom' ? 'min-w-max' : 'min-w-[48px]'}`}>
                   {pt.count > 0 && (
                     <span className="text-xs text-gray-500 font-medium">
                       {pt.count}

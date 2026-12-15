@@ -72,11 +72,13 @@ export async function updateRepresentative(
 ) {
   try {
     const keys = Object.keys(data) as (keyof typeof data)[]
-    await sql`
+    const rows = await sql`
       UPDATE patients_representatives
       SET ${sql(data as Record<string, unknown>, ...keys)}
       WHERE id = ${id}
+      RETURNING id
     `
+    if (rows.length !== 1) throw new Error('Representative not found or not authorized.')
     return { data: null, error: null }
   } catch (err) {
     return { data: null, error: pgError(err) }
@@ -86,7 +88,8 @@ export async function updateRepresentative(
 /** Delete a representative by id. */
 export async function deleteRepresentative(id: string) {
   try {
-    await sql`DELETE FROM patients_representatives WHERE id = ${id}`
+    const rows = await sql`DELETE FROM patients_representatives WHERE id = ${id} RETURNING id`
+    if (rows.length !== 1) throw new Error('Representative not found or not authorized.')
     return { data: null, error: null }
   } catch (err) {
     return { data: null, error: pgError(err) }

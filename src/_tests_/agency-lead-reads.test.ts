@@ -42,6 +42,7 @@ jest.mock('postgres', () => {
     return fragment
   }
   const pool = Object.assign(makeTag(() => db), {
+    json: (value: unknown) => JSON.stringify(value),
     begin: async (fn: (tx: ReturnType<typeof makeTag>) => Promise<unknown>) => db.transaction(async tx => {
       await tx.exec('SET LOCAL ROLE mycaresight_app')
       return fn(makeTag(() => tx))

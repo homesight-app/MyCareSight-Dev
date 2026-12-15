@@ -2,7 +2,8 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import AgencyLeadStageSettings from '@/components/AgencyLeadStageSettings'
 import LeadPipelineReportPage from '@/app/pages/agency/reports/lead-pipeline/page'
 import { getAgencyLeadStages, seedDefaultAgencyLeadStages } from '@/lib/supabase/query/leads'
-import { reorderAgencyLeadStagesAction } from '@/app/actions/agency-lead-stages'
+import { getAgencyLeadStagesAction, reorderAgencyLeadStagesAction } from '@/app/actions/agency-lead-stages'
+import { readAgencyLeadStageCounts } from '@/lib/repositories/agency-lead-reads'
 import type { AgencyLeadStage } from '@/lib/constants/lead-configs'
 
 jest.mock('server-only', () => ({}), { virtual: true })
@@ -11,6 +12,9 @@ jest.mock('@/lib/agency-reports-access', () => ({ assertAgencyReportsPageAccess:
 jest.mock('@/lib/repositories/agency-lead-reads', () => ({ readAgencyLeadStageCounts: jest.fn(async () => ({ data: [{ stage: 'new', count: 2 }, { stage: 'closed_signed', count: 4 }, { stage: 'closed_not_signed', count: 3 }] })) }))
 jest.mock('@/lib/supabase/query', () => ({ getAgencyLeadStages: (...args: unknown[]) => jest.requireActual('@/lib/supabase/query/leads').getAgencyLeadStages(...args) }))
 jest.mock('@/app/actions/agency-lead-stages', () => ({
+  getAgencyLeadStagesAction: jest.fn(async (agencyId: string) => ({
+    ...(await jest.requireActual('@/lib/supabase/query/leads').getAgencyLeadStages(agencyId)), success: true,
+  })),
   createAgencyLeadStageAction: jest.fn(), updateAgencyLeadStageAction: jest.fn(), deleteAgencyLeadStageAction: jest.fn(),
   reorderAgencyLeadStagesAction: jest.fn(async () => ({ success: true, error: null })),
 }))
@@ -54,6 +58,16 @@ test('the actual report uses new terminology and counts the new persisted outcom
   expect(screen.getByText('9', { exact: true })).toBeInTheDocument()
   expect(screen.queryByText(/Closed - (Won|Lost)/)).not.toBeInTheDocument()
   expect(screen.queryByText('Lost / Closed')).not.toBeInTheDocument()
+})
+
+test.each(['stages', 'counts'])('a failed %s read shows a local error instead of zero report totals', async source => {
+  if (source === 'stages') jest.mocked(getAgencyLeadStagesAction).mockResolvedValueOnce({ success: false, error: 'Synthetic private failure', data: null })
+  else jest.mocked(readAgencyLeadStageCounts).mockResolvedValueOnce({ data: null, error: { message: 'Synthetic private failure' } })
+  render(await LeadPipelineReportPage())
+  expect(screen.getByRole('alert')).toHaveTextContent('Unable to load lead pipeline. Please try again.')
+  expect(screen.getByRole('link', { name: 'Try again' })).toHaveAttribute('href', '/pages/agency/reports/lead-pipeline')
+  expect(screen.queryByText('Total Leads')).not.toBeInTheDocument()
+  expect(screen.queryByText('Synthetic private failure')).not.toBeInTheDocument()
 })
 
 test('stage settings expose named blue reorder controls and retain locked/boundary ordering rules', async () => {

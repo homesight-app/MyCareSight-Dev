@@ -54,7 +54,7 @@ COMMIT;\n`
 
 /** Offline only: reuse the managed migrations without creating ledger receipts.
  * This deliberately cannot connect to a database, load .env files or apply SQL. */
-export function buildCareFoundationTestBundle(branchId) {
+export function buildCareFoundationTestBundle(branchId, includeUatRepair = false) {
   validateTestBranch(branchId)
   const manifest = JSON.parse(
     readFileSync(
@@ -62,10 +62,9 @@ export function buildCareFoundationTestBundle(branchId) {
       'utf8',
     ),
   )
-  const entries = manifest.managedMigrations.filter((m) =>
-    ['060', '061', '062', '063'].includes(m.id),
-  )
-  if (entries.map((m) => m.id).join(',') !== '060,061,062,063')
+  const ids = includeUatRepair ? ['059a', '060', '061', '062', '063'] : ['060', '061', '062', '063']
+  const entries = manifest.managedMigrations.filter((m) => ids.includes(m.id))
+  if (entries.map((m) => m.id).join(',') !== ids.join(','))
     throw new Error('Foundation migration inventory is incomplete.')
   let bundle = `-- ISOLATED TEST DATABASE ONLY. Generated from the managed migration files.
 -- No ledger entries are inserted. Do not run the normal apply command on this
@@ -116,14 +115,14 @@ ${committedChecks.join('\nUNION ALL\n')}
     SELECT 1 FROM jsonb_each(evidence) WHERE value IS DISTINCT FROM 'true'::jsonb
   ) AS verified FROM committed_checks
 ), summary AS (
-  SELECT count(*)=4 AND coalesce(bool_and(verified),false)
+  SELECT count(*)=${entries.length} AND coalesce(bool_and(verified),false)
     AND current_database()='neondb'
     AND current_setting('neon.branch_id',true) IS NOT DISTINCT FROM '${branchId}' AS verified,
     coalesce(jsonb_agg(migration_id ORDER BY migration_id) FILTER(WHERE verified IS DISTINCT FROM true),'[]'::jsonb) AS failed_migrations
   FROM results
 )
 SELECT verified,failed_migrations,CASE WHEN verified
-  THEN '060-063 verified on the isolated test branch; no ledger receipts created'
+  THEN '${includeUatRepair ? '059a and 060-063' : '060-063'} verified on the isolated test branch; no ledger receipts created'
   ELSE 'NOT VERIFIED: inspect the target and failed migrations; do not promote or stamp receipts'
 END AS test_result FROM summary;\n`
   )
@@ -135,11 +134,12 @@ if (
 ) {
   try {
     const args = process.argv.slice(2)
-    if (args.length !== 2 || args[0] !== '--branch-id')
+    if (![2,3].includes(args.length) || args[0] !== '--branch-id'
+      || (args.length===3 && args[2]!=='--include-uat-repair'))
       throw new Error(
-        'Usage: node scripts/database-migrations/create-care-foundation-test-bundle.mjs --branch-id br-...',
+        'Usage: node scripts/database-migrations/create-care-foundation-test-bundle.mjs --branch-id br-... [--include-uat-repair]',
       )
-    const bundle = buildCareFoundationTestBundle(args[1])
+    const bundle = buildCareFoundationTestBundle(args[1], args.length===3)
     const output = resolve(root, 'node_modules/.cache/care-foundation-test.sql')
     mkdirSync(dirname(output), { recursive: true })
     writeFileSync(output, bundle, 'utf8')

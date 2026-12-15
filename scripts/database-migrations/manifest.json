@@ -434,6 +434,21 @@
       ]
     },
     {
+      "id": "059a",
+      "name": "uat-unused-orphan-visit-tasks",
+      "file": "059a-uat-unused-orphan-visit-tasks.sql",
+      "verifier": "059a-verify-uat-unused-orphan-visit-tasks.sql",
+      "checksumSha256": "7707df31641fa51d5ff0519e641c860b0f33d44b562d0116d4cd3f52bb2d6a58",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": []
+      },
+      "environments": [
+        "uat"
+      ]
+    },
+    {
       "id": "060",
       "name": "care-parent-integrity",
       "file": "060-care-parent-integrity.sql",

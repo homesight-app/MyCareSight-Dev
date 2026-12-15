@@ -1,0 +1,349 @@
+import { test, expect, type Page } from '@playwright/test'
+import fs from 'node:fs'
+import path from 'node:path'
+import { execFileSync } from 'node:child_process'
+import webpack from 'webpack'
+import postcss from 'postcss'
+import tailwindcss from 'tailwindcss'
+
+const baseline = process.env.TABLE_REVIEW_BASELINE === '1'
+let directory: string, bundle: string, css: string
+test.beforeAll(async () => {
+  test.setTimeout(90000)
+  const cache = path.resolve('node_modules/.cache')
+  fs.mkdirSync(cache, { recursive: true })
+  directory = fs.mkdtempSync(path.join(cache, 'user-table-review-'))
+  const loader = path.join(directory, 'loader.cjs'),
+    entry = path.join(directory, 'entry.tsx'),
+    adapter = path.resolve('e2e-isolated/fixtures/user-management-adapter.js')
+  const prior: Record<string, string> = {}
+  if (baseline)
+    for (const name of [
+      'AgencyPeopleTab',
+      'AgencyCaregiversTab',
+      'StaffManagementClient',
+    ]) {
+      const file = 'src/components/' + name + '.tsx'
+      prior[path.resolve(file)] = execFileSync(
+        'git',
+        ['show', 'HEAD:' + file],
+        { encoding: 'utf8' }
+      )
+    }
+  fs.writeFileSync(
+    loader,
+    `const ts=require(${JSON.stringify(require.resolve('typescript'))});const prior=${JSON.stringify(prior)};module.exports=function(source){return ts.transpileModule(prior[this.resourcePath]??source,{fileName:this.resourcePath,compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2020}}).outputText}`
+  )
+  fs.writeFileSync(
+    entry,
+    `import React,{useEffect,useState} from 'react';import {createRoot} from 'react-dom/client';import AgencyPeopleTab from '@/components/AgencyPeopleTab';import AgencyCaregiversTab from '@/components/AgencyCaregiversTab';import StaffManagementClient from '@/components/StaffManagementClient';import {agencyId,staffPage} from ${JSON.stringify(adapter.replaceAll('\\', '/'))};
+    function App(){const[,update]=useState(0);useEffect(()=>{const run=()=>update(value=>value+1);window.addEventListener('table-route',run);window.addEventListener('popstate',run);return()=>{window.removeEventListener('table-route',run);window.removeEventListener('popstate',run)}},[]);const view=new URLSearchParams(location.search).get('view');return <main className="p-4 sm:p-6 min-w-0"><h1 className="text-xl font-semibold mb-4">Synthetic User Management</h1>{view==='staff'?<StaffManagementClient {...staffPage()}/>:view==='admin'?<AgencyCaregiversTab agencyId={agencyId}/>:<AgencyPeopleTab agencyId={agencyId}/>}</main>};createRoot(document.getElementById('root')).render(<App/>);`
+  )
+  const labels: Record<string, string> = {
+    AddStaffMemberModal: 'Add caregiver',
+    ViewStaffDetailsModal: 'Caregiver profile',
+    EditStaffModal: 'Edit information',
+    EditCaregiverSkillsModal: 'Edit skills',
+    ManageLicensesModal: 'Manage certifications',
+    ManageCaregiverDocumentsModal: 'Manage documents',
+  }
+  const stubs: Record<string, string> = {}
+  for (const [name, label] of Object.entries(labels)) {
+    const file = path.join(directory, name + '.tsx')
+    stubs[name] = file
+    fs.writeFileSync(
+      file,
+      `import React from 'react';import Modal from '@/components/Modal';export default function Dialog(props){return <Modal isOpen={props.isOpen} onClose={props.onClose} title=${JSON.stringify(label)}><p>Synthetic dialog fixture</p></Modal>}`
+    )
+  }
+  await new Promise<void>((resolve, reject) => {
+    const compiler = webpack({
+      mode: 'development',
+      target: 'web',
+      devtool: false,
+      entry,
+      output: { path: directory, filename: 'tables.js' },
+      resolve: {
+        extensions: ['.tsx', '.ts', '.js'],
+        alias: {
+          '@/app/actions/agency-people$': adapter,
+          '@/app/actions/agency-users$': adapter,
+          '@/app/actions/agency-onboarding$': adapter,
+          '@/app/actions/agency-person-editor$': adapter,
+          '@/app/actions/personnel-details$': adapter,
+          '@/app/actions/user-email-change$': adapter,
+          '@/app/actions/users$': adapter,
+          '@/app/actions/auth$': adapter,
+          'next/navigation$': adapter,
+          'next/link$': adapter,
+          'next-auth/react$': adapter,
+          '@': path.resolve('src'),
+        },
+      },
+      module: {
+        rules: [
+          {
+            test: /\.tsx?$/,
+            exclude: (file: string) =>
+              file.includes('node_modules') && !file.startsWith(directory),
+            use: loader,
+          },
+        ],
+      },
+      plugins: [
+        new webpack.DefinePlugin({
+          process: JSON.stringify({
+            env: { NODE_ENV: 'development' },
+            browser: true,
+          }),
+        }),
+        new webpack.NormalModuleReplacementPlugin(
+          /(?:\.\/|@\/components\/)(AddStaffMemberModal|ViewStaffDetailsModal|EditStaffModal|EditCaregiverSkillsModal|ManageLicensesModal|ManageCaregiverDocumentsModal)$/,
+          (request) => {
+            const name = request.request.split('/').at(-1)!
+            request.request = stubs[name]
+          }
+        ),
+      ],
+    })
+    compiler.run((error, stats) =>
+      compiler.close(() => {
+        if (error) reject(error)
+        else if (stats?.hasErrors())
+          reject(Error(stats.toString({ all: false, errors: true })))
+        else resolve()
+      })
+    )
+  })
+  bundle = fs.readFileSync(path.join(directory, 'tables.js'), 'utf8')
+  css = (
+    await postcss([tailwindcss(path.resolve('tailwind.config.ts'))]).process(
+      fs.readFileSync('src/app/globals.css', 'utf8'),
+      { from: path.resolve('src/app/globals.css') }
+    )
+  ).css
+})
+test.afterAll(() => {
+  if (!directory) return
+  const target = path.resolve(directory),
+    parent = path.resolve('node_modules/.cache')
+  if (
+    path.dirname(target) !== parent ||
+    !path.basename(target).startsWith('user-table-review-')
+  )
+    throw Error('Unexpected cleanup path')
+  fs.rmSync(target, { recursive: true, force: true })
+})
+async function open(page: Page, view = 'people') {
+  await page.route('**/*', (route) =>
+    route.fulfill({
+      contentType: 'text/html',
+      body: '<!doctype html><html><body><div id="root"></div></body></html>',
+    })
+  )
+  await page.goto('https://app.example.test/?view=' + view)
+  await page.addStyleTag({ content: css })
+  await page.addScriptTag({ content: bundle })
+  await expect(
+    page.getByText(
+      view === 'people' ? 'Synthetic Person 000' : 'Synthetic Caregiver 000',
+      { exact: true }
+    )
+  ).toBeVisible()
+}
+test('visual review of all three table toolbars and narrow layouts', async ({
+  page,
+}) => {
+  for (const view of ['people', 'staff', 'admin']) {
+    await open(page, view)
+    for (const width of [1440, 320]) {
+      await page.setViewportSize({ width, height: 1000 })
+      await page.screenshot({
+        path: path.resolve(
+          `node_modules/.cache/user-table-${baseline ? 'before' : 'after'}-${view}-${width}.png`
+        ),
+      })
+      if (!baseline) {
+        expect(
+          await page.evaluate(() => document.documentElement.scrollWidth)
+        ).toBeLessThanOrEqual(width + 1)
+        await expect(
+          page.getByRole('button', {
+            name: view === 'people' ? 'Add Person' : 'Add Caregiver',
+            exact: true,
+          })
+        ).toHaveCount(1)
+      }
+    }
+    await page.setViewportSize({ width: 1440, height: 1000 })
+  }
+})
+test('People keyboard row opening keeps private details deferred until the private tab is selected', async ({
+  page,
+}) => {
+  await open(page)
+  expect(
+    await page.evaluate(() => (window as any).tableReview.privateReads.length)
+  ).toBe(0)
+  await page.getByRole('button', { name: 'Edit Synthetic Person 000' }).focus()
+  await page.keyboard.press('Enter')
+  await expect(
+    page.getByRole('heading', { name: 'Edit Person', exact: true })
+  ).toBeVisible()
+  expect(
+    await page.evaluate(() => (window as any).tableReview.privateReads.length)
+  ).toBe(0)
+  await page.getByRole('tab', { name: 'Employment & Private Details' }).click()
+  await expect
+    .poll(() =>
+      page.evaluate(() => (window as any).tableReview.privateReads.length)
+    )
+    .toBe(1)
+})
+test('People search, sorting and pagination use server page requests without idle polling', async ({
+  page,
+}) => {
+  await open(page)
+  await page.getByRole('button', { name: 'Next', exact: true }).click()
+  await expect(
+    page.getByRole('button', { name: 'Edit Synthetic Person 050' })
+  ).toBeVisible()
+  await page.getByRole('textbox', { name: 'Search people' }).fill('Person 118')
+  await expect(
+    page.getByRole('button', { name: 'Edit Synthetic Person 118' })
+  ).toBeVisible()
+  const requests = await page.evaluate(
+    () => (window as any).tableReview.requests
+  )
+  expect(requests.at(-1).input).toMatchObject({ page: 0, search: 'Person 118' })
+  await page.getByRole('button', { name: 'Sort by Email' }).click()
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () => (window as any).tableReview.requests.at(-1).input.sortKey
+      )
+    )
+    .toBe('email')
+  const count = await page.evaluate(
+    () => (window as any).tableReview.requests.length
+  )
+  await page.waitForTimeout(650)
+  expect(
+    await page.evaluate(() => (window as any).tableReview.requests.length)
+  ).toBe(count)
+})
+test('People status menu is independent of row opening and refreshes the authoritative filtered page', async ({
+  page,
+}) => {
+  await open(page)
+  await page
+    .getByRole('button', { name: 'Actions for Synthetic Person 000' })
+    .click()
+  await page.getByRole('menuitem', { name: 'Deactivate', exact: true }).click()
+  await expect(
+    page.getByRole('button', { name: 'Edit Synthetic Person 000' })
+  ).toHaveCount(0)
+  await expect(
+    page.getByRole('heading', { name: 'Edit Person', exact: true })
+  ).toHaveCount(0)
+  expect(
+    await page.evaluate(() => (window as any).tableReview.privateReads.length)
+  ).toBe(0)
+  await page.getByRole('button', { name: 'Inactive (1)', exact: true }).click()
+  await expect(
+    page.getByRole('button', { name: 'Edit Synthetic Person 000' })
+  ).toBeVisible()
+})
+test('agency caregiver rows retain profile and document actions with one Add button', async ({
+  page,
+}) => {
+  await open(page, 'staff')
+  await page
+    .getByRole('button', { name: 'View Synthetic Caregiver 000' })
+    .focus()
+  await page.keyboard.press('Enter')
+  await expect(
+    page.getByRole('heading', { name: 'Caregiver profile', exact: true })
+  ).toBeVisible()
+  await page.keyboard.press('Escape')
+  await page
+    .getByRole('button', { name: 'Actions for Synthetic Caregiver 000' })
+    .click()
+  await page
+    .getByRole('menuitem', { name: 'Manage Documents', exact: true })
+    .click()
+  await expect(
+    page.getByRole('heading', { name: 'Manage documents', exact: true })
+  ).toBeVisible()
+  await expect(
+    page.getByRole('heading', { name: 'Caregiver profile', exact: true })
+  ).toHaveCount(0)
+})
+test('agency caregiver sorting and filters navigate once, preserve parent URL state and recover through history', async ({
+  page,
+}) => {
+  await open(page, 'staff')
+  await page.getByRole('button', { name: 'Sort by Caregiver' }).click()
+  await expect(page).toHaveURL(/sort=name&dir=asc/)
+  await page.getByRole('button', { name: 'Sort by Caregiver' }).click()
+  await expect(page).toHaveURL(/sort=name&dir=desc/)
+  await page.getByLabel('Filter caregivers by role').selectOption('Nurse')
+  await expect
+    .poll(() =>
+      page.evaluate(() => (window as any).tableReview.navigations.length)
+    )
+    .toBe(3)
+  await expect(page).toHaveURL(/role=Nurse/)
+  await expect(page.getByLabel('Filter caregivers by role')).toBeEnabled()
+  await page.goBack()
+  await expect(page.getByLabel('Filter caregivers by role')).toHaveValue('all')
+})
+test('admin caregiver primary action opens settings and private reads remain action-specific', async ({
+  page,
+}) => {
+  await open(page, 'admin')
+  await page
+    .getByRole('button', { name: 'Edit Synthetic Caregiver 000' })
+    .focus()
+  await page.keyboard.press('Enter')
+  await expect(
+    page.getByRole('heading', { name: 'Caregiver Settings' })
+  ).toBeVisible()
+  expect(
+    await page.evaluate(() => (window as any).tableReview.privateReads.length)
+  ).toBe(0)
+  await page.keyboard.press('Escape')
+  await page
+    .getByRole('button', { name: 'Actions for Synthetic Caregiver 000' })
+    .click()
+  await page
+    .getByRole('menuitem', {
+      name: 'Personal & Employment Details',
+      exact: true,
+    })
+    .click()
+  await expect
+    .poll(() =>
+      page.evaluate(() => (window as any).tableReview.privateReads.length)
+    )
+    .toBe(1)
+})
+test('table load failure is local and retry restores records and controls', async ({
+  page,
+}) => {
+  await open(page)
+  await page.evaluate(() => {
+    ;(window as any).tableReview.failRead = true
+  })
+  await page.getByRole('button', { name: 'Refresh', exact: true }).click()
+  await expect(page.getByRole('alert')).toContainText(
+    'Synthetic directory unavailable'
+  )
+  await page.evaluate(() => {
+    ;(window as any).tableReview.failRead = false
+  })
+  await page.getByRole('button', { name: 'Retry', exact: true }).click()
+  await expect(
+    page.getByRole('button', { name: 'Edit Synthetic Person 000' })
+  ).toBeVisible()
+})

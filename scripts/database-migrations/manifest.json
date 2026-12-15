@@ -523,6 +523,44 @@
         "production",
         "environment-base"
       ]
+    },
+    {
+      "id": "064",
+      "name": "agency-person-credential-change",
+      "file": "064-agency-person-credential-change.sql",
+      "verifier": "064-verify-agency-person-credential-change.sql",
+      "checksumSha256": "da35c2921f1b1450e78dde07cc4119b1af7392dac0da063ec50ddad7e8fa9e7e",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": []
+      },
+      "environments": [
+        "development",
+        "uat",
+        "production-staging",
+        "production",
+        "environment-base"
+      ]
+    },
+    {
+      "id": "065",
+      "name": "agency-person-email-integrity",
+      "file": "065-agency-person-email-integrity.sql",
+      "verifier": "065-verify-agency-person-email-integrity.sql",
+      "checksumSha256": "d694f0fe6e0da534df1002319376acc7e5d878db9175d9f54179de3ec0b2f65b",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": []
+      },
+      "environments": [
+        "development",
+        "uat",
+        "production-staging",
+        "production",
+        "environment-base"
+      ]
     }
   ]
 }

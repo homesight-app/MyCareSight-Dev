@@ -1,21 +1,19 @@
 'use client'
 
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef, useTransition } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
 import {
   Users,
   CheckCircle2,
   Clock,
-  Search,
-  Plus,
   Mail,
   Phone,
   Medal,
 } from 'lucide-react'
 import { updateCaregiverStatus } from '@/app/actions/agency-users'
 import AddStaffMemberModal from './AddStaffMemberModal'
-import RecordActionsMenu from '@/components/ui/RecordActionsMenu'
-import TablePagination from '@/components/ui/TablePagination'
+import DataTable,{type DataTableColumn} from '@/components/ui/DataTable'
+import Button from '@/components/ui/PrimaryButton'
 import ViewStaffDetailsModal from './ViewStaffDetailsModal'
 import EditCaregiverSkillsModal from './EditCaregiverSkillsModal'
 import EditStaffModal from './EditStaffModal'
@@ -77,6 +75,9 @@ interface StaffManagementClientProps {
   pageSize: number
   initialSearch?: string
   initialRole?: string
+  initialSortKey?: string
+  initialSortDir?: 'asc'|'desc'
+  loadError?: string|null
   initialStatus?: string
 }
 
@@ -96,8 +97,13 @@ export default function StaffManagementClient({
   initialSearch = '',
   initialRole = 'all',
   initialStatus = 'all',
+  initialSortKey = 'created_at',
+  initialSortDir = 'desc',
+  loadError = null,
 }: StaffManagementClientProps) {
   const router = useRouter()
+  const [isNavigating, startTransition] = useTransition()
+  const skipTablePageReset = useRef(false)
   const currentSearchParams = useSearchParams()
   const [isAddModalOpen, setIsAddModalOpen] = useState(false)
   const [selectedStaff, setSelectedStaff] = useState<StaffMember | null>(null)
@@ -114,10 +120,20 @@ export default function StaffManagementClient({
     initialStatus === 'inactive' ? 'inactive' : 'active'
   )
   /** Local copy so status toggles update UI immediately; resets when server props change. */
-  const [localStaffList, setLocalStaffList] = useState<(StaffMember & { expiringLicensesCount?: number })[]>(
-    staffWithExpiringLicenses
-  )
+  const [localStaffList, setLocalStaffList] = useState<
+    (StaffMember & { expiringLicensesCount?: number })[]
+  >(staffWithExpiringLicenses)
   const [statusUpdatingId, setStatusUpdatingId] = useState<string | null>(null)
+  useEffect(() => {
+    setSelectedStaff(null)
+    setIsViewProfileOpen(false)
+    setIsEditSkillsOpen(false)
+    setIsEditInformationOpen(false)
+    setIsManageLicensesOpen(false)
+    setIsManageDocumentsOpen(false)
+    setIsPersonnelDetailsOpen(false)
+    setIsAddModalOpen(false)
+  }, [agencyId])
 
   useEffect(() => {
     setLocalStaffList(staffWithExpiringLicenses)
@@ -128,27 +144,53 @@ export default function StaffManagementClient({
     setSelectedStatus(initialStatus)
     setStaffTab(initialStatus === 'inactive' ? 'inactive' : 'active')
   }, [initialRole, initialStatus])
-
-  const totalPages  = Math.max(1, Math.ceil(totalCount / pageSize))
-  const displayFrom = totalCount === 0 ? 0 : page * pageSize + 1
-  const displayTo   = Math.min((page + 1) * pageSize, totalCount)
+  useEffect(() => setSearchQuery(initialSearch), [initialSearch])
 
   const pushParams = useCallback(
-    (overrides: { page?: number; q?: string; role?: string; status?: string }) => {
+    (overrides: {
+      page?: number
+      q?: string
+      role?: string
+      status?: string
+      sort?: string
+      dir?: string
+    }) => {
       const p = new URLSearchParams(currentSearchParams.toString())
-      for (const key of ['page', 'q', 'role', 'status']) p.delete(key)
-      const newPage   = overrides.page ?? 0
-      const newSearch = overrides.q      !== undefined ? overrides.q      : searchQuery
-      const newRole   = overrides.role   !== undefined ? overrides.role   : selectedRole
-      const newStatus = overrides.status !== undefined ? overrides.status : selectedStatus
-      if (newPage > 0)          p.set('page',   String(newPage))
-      if (newSearch.trim())     p.set('q',      newSearch.trim())
-      if (newRole !== 'all')    p.set('role',   newRole)
-      if (newStatus !== 'all')  p.set('status', newStatus)
-      router.push(`?${p.toString()}`, { scroll: false })
+      for (const key of ['page', 'q', 'role', 'status', 'sort', 'dir'])
+        p.delete(key)
+      const newPage = overrides.page ?? 0
+      const newSearch = overrides.q !== undefined ? overrides.q : searchQuery
+      const newRole =
+        overrides.role !== undefined ? overrides.role : selectedRole
+      const newStatus =
+        overrides.status !== undefined ? overrides.status : selectedStatus
+      if (newPage > 0) p.set('page', String(newPage))
+      if (newSearch.trim()) p.set('q', newSearch.trim())
+      if (newRole !== 'all') p.set('role', newRole)
+      if (newStatus !== 'all') p.set('status', newStatus)
+      const sortKey = overrides.sort ?? initialSortKey,
+        sortDir = overrides.dir ?? initialSortDir
+      if (sortKey !== 'created_at' || sortDir !== 'desc') {
+        p.set('sort', sortKey)
+        p.set('dir', sortDir)
+      }
+      startTransition(() => router.push(`?${p.toString()}`, { scroll: false }))
     },
-    [router, currentSearchParams, searchQuery, selectedRole, selectedStatus]
+    [
+      router,
+      currentSearchParams,
+      searchQuery,
+      selectedRole,
+      selectedStatus,
+      initialSortKey,
+      initialSortDir,
+    ]
   )
+
+  const lastValidPage = Math.max(0, Math.ceil(totalCount / pageSize) - 1)
+  useEffect(() => {
+    if (page > lastValidPage && !loadError) pushParams({ page: lastValidPage })
+  }, [page, lastValidPage, loadError, pushParams])
 
   // Debounced search
   useEffect(() => {
@@ -158,7 +200,7 @@ export default function StaffManagementClient({
       }
     }, 400)
     return () => clearTimeout(id)
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchQuery])
 
   const getInitials = (firstName: string, lastName: string) => {
@@ -170,7 +212,8 @@ export default function StaffManagementClient({
     const eid = staff.employee_id?.trim()
     if (eid) return eid
     const compact = staff.id.replace(/-/g, '')
-    if (compact.length >= 8) return `${compact.slice(0, 5)}-${compact.slice(5, 8)}`
+    if (compact.length >= 8)
+      return `${compact.slice(0, 5)}-${compact.slice(5, 8)}`
     return staff.id.slice(0, 8)
   }
 
@@ -183,14 +226,21 @@ export default function StaffManagementClient({
 
   const inactiveCount = totalStaff - activeStaff
 
-  const handleStatusToggle = async (staff: StaffMember, makeActive: boolean) => {
+  const handleStatusToggle = async (
+    staff: StaffMember,
+    makeActive: boolean
+  ) => {
     const nextStatus = makeActive ? 'active' : 'inactive'
     const current = staff.status.toLowerCase()
     if (current === nextStatus) return
     setStatusUpdatingId(staff.id)
     try {
       if (!agencyId) throw new Error('Agency scope is required')
-      const { error } = await updateCaregiverStatus(agencyId, staff.id, nextStatus)
+      const { error } = await updateCaregiverStatus(
+        agencyId,
+        staff.id,
+        nextStatus
+      )
       if (error) {
         alert(`Could not update status: ${error}`)
         return
@@ -199,9 +249,11 @@ export default function StaffManagementClient({
       setSelectedStaff((cur) =>
         cur?.id === staff.id ? { ...cur, status: nextStatus } : cur
       )
-      router.refresh()
+      startTransition(() => router.refresh())
     } catch (e) {
-      alert(`Could not update status: ${e instanceof Error ? e.message : 'Unknown error'}`)
+      alert(
+        `Could not update status: ${e instanceof Error ? e.message : 'Unknown error'}`
+      )
     } finally {
       setStatusUpdatingId(null)
     }
@@ -241,27 +293,131 @@ export default function StaffManagementClient({
     setIsPersonnelDetailsOpen(true)
   }
 
+  const columns: DataTableColumn<StaffMember>[] = [
+    {
+      key: 'name',
+      label: 'Caregiver',
+      sortable: true,
+      render: (staff) => (
+        <span className="flex items-center gap-3 min-w-0 max-w-[280px]">
+          <span
+            className={`w-9 h-9 rounded-full flex items-center justify-center text-white font-bold text-xs shrink-0 ${staff.status === 'inactive' ? 'bg-gray-400' : 'bg-blue-500'}`}
+          >
+            {getInitials(staff.first_name, staff.last_name)}
+          </span>
+          <span className="min-w-0">
+            <span className="block font-medium text-sm text-gray-900 truncate">
+              {staff.first_name} {staff.last_name}
+            </span>
+            <span className="block text-xs text-gray-400 truncate mt-0.5">
+              ID: {formatStaffDisplayId(staff)}
+            </span>
+          </span>
+        </span>
+      ),
+    },
+    {
+      key: 'role',
+      label: 'Role',
+      sortable: true,
+      render: (staff) => (
+        <>
+          <span className="block text-sm font-medium text-gray-900 truncate">
+            {staff.job_title?.trim() || staff.role}
+          </span>
+          {staff.job_title?.trim() && staff.job_title !== staff.role && (
+            <span className="block text-xs text-gray-500 truncate mt-0.5">
+              {staff.role}
+            </span>
+          )}
+        </>
+      ),
+    },
+    {
+      key: 'email',
+      label: 'Email',
+      sortable: true,
+      className: 'min-w-[200px]',
+      render: (staff) => (
+        <span className="flex items-center gap-2 text-gray-600">
+          <Mail className="w-4 h-4 text-gray-400 shrink-0" />
+          <span className="truncate">{staff.email || '—'}</span>
+        </span>
+      ),
+    },
+    {
+      key: 'phone',
+      label: 'Phone',
+      sortable: true,
+      render: (staff) => (
+        <span className="flex items-center gap-2 text-gray-600">
+          <Phone className="w-4 h-4 text-gray-400 shrink-0" />
+          {staff.phone?.trim() || '—'}
+        </span>
+      ),
+    },
+    {
+      key: 'certifications',
+      label: 'Certifications',
+      render: (staff) => (
+        <span className="flex items-center gap-2 text-gray-600">
+          <Medal className="w-4 h-4 text-gray-400 shrink-0" />
+          {(licensesByStaff[staff.id] ?? []).length}
+        </span>
+      ),
+    },
+    {
+      key: 'expiring',
+      label: 'Expiring',
+      render: (staff) =>
+        (staff.expiringLicensesCount ?? 0) > 0 ? (
+          <span className="font-medium text-amber-700">
+            {staff.expiringLicensesCount}
+          </span>
+        ) : (
+          <span className="text-gray-400">—</span>
+        ),
+    },
+    {
+      key: 'status',
+      label: 'Status',
+      sortable: true,
+      retainEmphasis: true,
+      render: (staff) => (
+        <span
+          className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium ${staff.status === 'active' ? 'bg-green-100 text-green-700' : staff.status === 'pending' ? 'bg-amber-100 text-amber-700' : 'bg-gray-100 text-gray-500'}`}
+        >
+          {staff.status === 'active'
+            ? 'Active'
+            : staff.status === 'pending'
+              ? 'Pending'
+              : 'Inactive'}
+        </span>
+      ),
+    },
+  ]
+
   return (
     <>
-      <div className="space-y-6 ">
-        {/* Header */}
-
-
+      <div className="space-y-6">
         {/* Summary Cards */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
           <div className="bg-white rounded-xl p-6 shadow-md border border-gray-100">
             <div className="flex items-center gap-3 mb-2">
               <Users className="w-6 h-6 text-blue-600" />
-              <span className="text-sm font-semibold text-gray-600">Total Caregivers</span>
+              <span className="text-sm font-semibold text-gray-600">
+                Total Caregivers
+              </span>
             </div>
             <div className="text-xl font-bold text-gray-900">{totalStaff}</div>
           </div>
 
-
           <div className="bg-white rounded-xl p-6 shadow-md border border-gray-100">
             <div className="flex items-center gap-3 mb-2">
               <CheckCircle2 className="w-6 h-6 text-green-600" />
-              <span className="text-sm font-semibold text-gray-600">Active Caregivers</span>
+              <span className="text-sm font-semibold text-gray-600">
+                Active Caregivers
+              </span>
             </div>
             <div className="text-xl font-bold text-gray-900">{activeStaff}</div>
           </div>
@@ -269,22 +425,14 @@ export default function StaffManagementClient({
           <div className="bg-white rounded-xl p-6 shadow-md border border-gray-100">
             <div className="flex items-center gap-3 mb-2">
               <Clock className="w-6 h-6 text-yellow-600" />
-              <span className="text-sm font-semibold text-gray-600">Licenses Expiring Soon</span>
+              <span className="text-sm font-semibold text-gray-600">
+                Licenses Expiring Soon
+              </span>
             </div>
-            <div className="text-xl font-bold text-gray-900">{expiringLicenses}</div>
+            <div className="text-xl font-bold text-gray-900">
+              {expiringLicenses}
+            </div>
           </div>
-        </div>
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-3">
-
-          </div>
-          <button
-            onClick={() => setIsAddModalOpen(true)}
-            className="px-6 py-3 bg-black text-white font-semibold rounded-xl hover:bg-brand-hover transition-all flex items-center gap-2 shadow-lg"
-          >
-            <Plus className="w-5 h-5" />
-            Add Caregiver
-          </button>
         </div>
         {/* Active/Inactive tabs + Search + Filter */}
         <div className="flex flex-col sm:flex-row gap-3 items-start sm:items-center">
@@ -306,191 +454,132 @@ export default function StaffManagementClient({
               Inactive{inactiveCount > 0 ? ` (${inactiveCount})` : ''}
             </button>
           </div>
-          <div className="relative flex-1">
-            <Search className="absolute left-4 top-1/2 transform -translate-y-1/2 text-gray-400 w-5 h-5" />
-            <input
-              type="text"
-              placeholder="Search by name, email, or role…"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full pl-12 pr-4 py-2.5 border border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none bg-white"
-              suppressHydrationWarning
-            />
-          </div>
-          <select
-            value={selectedRole}
-            onChange={(e) => { setSelectedRole(e.target.value); pushParams({ role: e.target.value, page: 0 }) }}
-            className="px-4 py-2.5 border border-gray-200 cursor-pointer rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none bg-white text-sm"
-          >
-            <option value="all">All Roles</option>
-            {staffRoleNames.map((roleName) => (
-              <option key={roleName} value={roleName}>{roleName}</option>
-            ))}
-          </select>
         </div>
 
-        {/* Caregivers table (layout matches design mock: caregiver + ID, role lines, status toggle, email/phone, licenses) */}
-        {filteredStaffMembers.length > 0 ? (
-          <div className="bg-white rounded-xl border border-gray-100 overflow-hidden shadow-sm">
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-sm">
-                <thead>
-                  <tr className="border-b border-gray-100 bg-gray-50/60">
-                    <th className="w-10 px-2 py-2.5" />
-                    <th className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wide text-gray-500 whitespace-nowrap">Caregiver</th>
-                    <th className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wide text-gray-500 whitespace-nowrap">Role</th>
-                    <th className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wide text-gray-500 whitespace-nowrap min-w-[200px]">Email</th>
-                    <th className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wide text-gray-500 whitespace-nowrap">Phone</th>
-                    <th className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wide text-gray-500 whitespace-nowrap">Certifications</th>
-                    <th className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wide text-gray-500 whitespace-nowrap">Expiring</th>
-                    <th className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wide text-gray-500 whitespace-nowrap">Status</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredStaffMembers.map((staff) => {
-                    const licenses = licensesByStaff[staff.id] || []
-                    const licenseCount = licenses.length
-                    const expiring = staff.expiringLicensesCount ?? 0
-                    const statusLower = staff.status.toLowerCase()
-                    const isActive = statusLower === 'active'
-                    const isPending = statusLower === 'pending'
-                    const isInactive = statusLower === 'inactive'
-                    const rolePrimary = staff.job_title?.trim() || staff.role
-                    const roleSecondary =
-                      staff.job_title?.trim() && staff.role !== rolePrimary ? staff.role : null
-
-                    return (
-                      <tr
-                        key={staff.id}
-                        className="cursor-pointer border-b border-gray-50 last:border-b-0 hover:bg-gray-50/50 transition-colors"
-                        onClick={() => handleViewProfile(staff)}
-                      >
-                        <td className="w-10 px-2 py-3 align-middle" onClick={e => e.stopPropagation()}>
-                          <RecordActionsMenu
-                            label={`Actions for ${staff.first_name} ${staff.last_name}`}
-                            actions={[
-                              { label: 'View Profile', onClick: () => handleViewProfile(staff) },
-                              { label: 'Edit Information', onClick: () => handleEditInformation(staff) },
-                              {
-                                label: 'Personal & Employment Details',
-                                onClick: () => handlePersonnelDetails(staff),
-                                hidden: !agencyId,
-                              },
-                              { label: 'Edit Skills', onClick: () => handleEditSkills(staff) },
-                              { label: 'Manage Documents', onClick: () => handleManageDocuments(staff) },
-                              { label: 'Manage Certifications', onClick: () => handleManageLicenses(staff) },
-                              {
-                                label: isActive ? 'Deactivate' : 'Activate',
-                                onClick: () => handleStatusToggle(staff, !isActive),
-                                destructive: isActive,
-                                positive: !isActive,
-                                hidden: statusUpdatingId === staff.id,
-                              },
-                            ]}
-                          />
-                        </td>
-                        <td className={`px-4 py-3 align-middle ${isInactive ? 'opacity-60' : ''}`}>
-                          <div className="flex items-center gap-3 min-w-0 max-w-[280px]">
-                            <div className={`w-9 h-9 rounded-full flex items-center justify-center text-white font-bold text-xs shrink-0 ${isInactive ? 'bg-gray-400' : 'bg-blue-500'}`}>
-                              {getInitials(staff.first_name, staff.last_name)}
-                            </div>
-                            <div className="min-w-0">
-                              <div className="font-medium text-sm text-gray-900 truncate">
-                                {staff.first_name} {staff.last_name}
-                              </div>
-                              <div className="text-xs text-gray-400 truncate mt-0.5">
-                                ID: {formatStaffDisplayId(staff)}
-                              </div>
-                            </div>
-                          </div>
-                        </td>
-                        <td className={`px-4 py-3 align-middle min-w-0 max-w-[200px] ${isInactive ? 'opacity-60' : ''}`}>
-                          <div className="text-sm font-medium text-gray-900 truncate">{rolePrimary}</div>
-                          {roleSecondary && <div className="text-xs text-gray-500 truncate mt-0.5">{roleSecondary}</div>}
-                        </td>
-                        <td className={`px-4 py-3 align-middle min-w-0 ${isInactive ? 'opacity-60' : ''}`}>
-                          <div className="flex items-center gap-2 text-gray-600">
-                            <Mail className="w-4 h-4 text-gray-400 shrink-0 stroke-[1.5]" />
-                            <span className="truncate text-sm">{staff.email || '—'}</span>
-                          </div>
-                        </td>
-                        <td className={`px-4 py-3 align-middle whitespace-nowrap ${isInactive ? 'opacity-60' : ''}`}>
-                          <div className="flex items-center gap-2 text-gray-600">
-                            <Phone className="w-4 h-4 text-gray-400 shrink-0 stroke-[1.5]" />
-                            <span className="text-sm">{staff.phone?.trim() || '—'}</span>
-                          </div>
-                        </td>
-                        <td className={`px-4 py-3 align-middle ${isInactive ? 'opacity-60' : ''}`}>
-                          <div className="flex items-center gap-2 text-gray-600">
-                            <Medal className="w-4 h-4 text-gray-400 shrink-0 stroke-[1.5]" />
-                            <span className="text-sm">{licenseCount}</span>
-                          </div>
-                        </td>
-                        <td className={`px-4 py-3 align-middle text-sm ${isInactive ? 'opacity-60' : ''}`}>
-                          {expiring > 0
-                            ? <span className="font-medium text-amber-700">{expiring}</span>
-                            : <span className="text-gray-400">—</span>}
-                        </td>
-                        <td className="px-4 py-3 align-middle">
-                          <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium ${
-                            isActive ? 'bg-green-100 text-green-700'
-                            : isPending ? 'bg-amber-100 text-amber-700'
-                            : 'bg-gray-100 text-gray-500'
-                          }`}>
-                            {isActive ? 'Active' : isPending ? 'Pending' : 'Inactive'}
-                          </span>
-                        </td>
-                      </tr>
-                    )
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        ) : null}
-
-        {/* Empty State */}
-        {staffMembers.length === 0 ? (
-          <div className="bg-white rounded-xl shadow-md border border-gray-100 p-12 text-center">
-            <Users className="w-16 h-16 mx-auto mb-4 text-gray-300" />
-            <h3 className="text-xl font-semibold text-gray-900 mb-2">No caregivers yet</h3>
-            <p className="text-gray-600 mb-6">Get started by adding your first caregiver</p>
-            <button
-              onClick={() => setIsAddModalOpen(true)}
-              className="inline-flex items-center gap-2 px-6 py-3 bg-black text-white font-semibold rounded-xl hover:bg-brand-hover transition-all"
-            >
-              <Plus className="w-5 h-5" />
-              Add Caregiver
-            </button>
-          </div>
-        ) : filteredStaffMembers.length === 0 ? (
-          <div className="bg-white rounded-xl shadow-md border border-gray-100 p-12 text-center">
-            <Search className="w-16 h-16 mx-auto mb-4 text-gray-300" />
-            <h3 className="text-xl font-semibold text-gray-900 mb-2">No caregivers found</h3>
-            <p className="text-gray-600 mb-6">Try adjusting your search or filter criteria</p>
-            <button
-              onClick={() => {
-                setSearchQuery('')
-                setSelectedRole('all')
-                setSelectedStatus('all')
-                pushParams({ q: '', role: 'all', status: 'all', page: 0 })
-              }}
-              className="inline-flex items-center gap-2 px-6 py-3 bg-gray-100 text-gray-700 font-semibold rounded-xl hover:bg-gray-200 transition-all"
-            >
-              Clear Filters
-            </button>
-          </div>
-        ) : null}
-
-        {totalCount > 0 && (
-          <TablePagination
-            page={page}
-            pageSize={pageSize}
-            totalCount={totalCount}
-            onPageChange={(n) => pushParams({ page: n })}
-            entityLabel="caregivers"
-          />
-        )}
+        <DataTable
+          label="Caregivers"
+          entityLabel="caregivers"
+          rows={filteredStaffMembers}
+          columns={columns}
+          getRowKey={(staff) => staff.id}
+          getRowLabel={(staff) => `${staff.first_name} ${staff.last_name}`}
+          pagination={{
+            page,
+            pageSize,
+            totalCount,
+            onPageChange: (n) => {
+              if (skipTablePageReset.current) {
+                skipTablePageReset.current = false
+                return
+              }
+              pushParams({ page: n })
+            },
+          }}
+          search={{
+            value: searchQuery,
+            onChange: (value) => {
+              skipTablePageReset.current = true
+              setSearchQuery(value)
+            },
+            placeholder: 'Search by name, email, or role…',
+          }}
+          filters={[
+            {
+              key: 'role',
+              label: 'Filter caregivers by role',
+              value: selectedRole,
+              onChange: (value) => {
+                skipTablePageReset.current = true
+                setSelectedRole(value)
+                pushParams({ role: value, page: 0 })
+              },
+              options: [
+                { value: 'all', label: 'All Roles' },
+                ...staffRoleNames.map((role) => ({ value: role, label: role })),
+              ],
+            },
+          ]}
+          sort={{
+            value:
+              initialSortKey === 'created_at'
+                ? null
+                : { key: initialSortKey, dir: initialSortDir },
+            onChange: (key) => {
+              skipTablePageReset.current = true
+              pushParams({
+                sort: key,
+                dir:
+                  initialSortKey === key && initialSortDir === 'asc'
+                    ? 'desc'
+                    : 'asc',
+                page: 0,
+              })
+            },
+          }}
+          addAction={{
+            label: 'Add Caregiver',
+            onClick: () => setIsAddModalOpen(true),
+          }}
+          onRefresh={() => startTransition(() => router.refresh())}
+          loading={isNavigating || (!loadError && page > lastValidPage)}
+          error={loadError}
+          disabled={isNavigating || !!statusUpdatingId}
+          rowNavigation={{
+            columnKey: 'name',
+            onOpen: handleViewProfile,
+            getLabel: (staff) => `View ${staff.first_name} ${staff.last_name}`,
+          }}
+          rowActions={(staff) => [
+            { label: 'View Profile', onClick: () => handleViewProfile(staff) },
+            {
+              label: 'Edit Information',
+              onClick: () => handleEditInformation(staff),
+            },
+            {
+              label: 'Personal & Employment Details',
+              onClick: () => handlePersonnelDetails(staff),
+              hidden: !agencyId,
+            },
+            { label: 'Edit Skills', onClick: () => handleEditSkills(staff) },
+            {
+              label: 'Manage Documents',
+              onClick: () => handleManageDocuments(staff),
+            },
+            {
+              label: 'Manage Certifications',
+              onClick: () => handleManageLicenses(staff),
+            },
+            {
+              label: staff.status === 'active' ? 'Deactivate' : 'Activate',
+              onClick: () =>
+                handleStatusToggle(staff, staff.status !== 'active'),
+              destructive: staff.status === 'active',
+              positive: staff.status !== 'active',
+            },
+          ]}
+          isRowInactive={(staff) => staff.status === 'inactive'}
+          emptyMessage={
+            searchQuery || selectedRole !== 'all'
+              ? 'No caregivers match your search or filters.'
+              : `No ${staffTab} caregivers found.`
+          }
+          toolbarActions={
+            searchQuery || selectedRole !== 'all' ? (
+              <Button
+                type="button"
+                variant="secondary"
+                onClick={() => {
+                  setSearchQuery('')
+                  setSelectedRole('all')
+                  setSelectedStatus('all')
+                  pushParams({ q: '', role: 'all', status: 'all', page: 0 })
+                }}
+              >
+                Clear Filters
+              </Button>
+            ) : undefined
+          }
+        />
       </div>
 
       {/* Modals */}
@@ -512,7 +601,9 @@ export default function StaffManagementClient({
               setSelectedStaff(null)
             }}
             staff={
-              (localStaffList.find((s) => s.id === selectedStaff.id) as StaffMember) ?? selectedStaff
+              (localStaffList.find(
+                (s) => s.id === selectedStaff.id
+              ) as StaffMember) ?? selectedStaff
             }
             licenses={licensesByStaff[selectedStaff.id] || []}
             canManageNotes={canManageNotes}
@@ -523,7 +614,9 @@ export default function StaffManagementClient({
             isOpen={isEditInformationOpen}
             onClose={() => setIsEditInformationOpen(false)}
             staff={
-              (localStaffList.find((s) => s.id === selectedStaff.id) as StaffMember) ?? selectedStaff
+              (localStaffList.find(
+                (s) => s.id === selectedStaff.id
+              ) as StaffMember) ?? selectedStaff
             }
             staffRoleNames={staffRoleNames}
             onSuccess={() => {
@@ -565,8 +658,11 @@ export default function StaffManagementClient({
             staffId={selectedStaff.id}
             staffName={`${selectedStaff.first_name} ${selectedStaff.last_name}`.trim()}
             initialDocuments={
-              (localStaffList.find((s) => s.id === selectedStaff.id) as StaffMember | undefined)
-                ?.documents ?? selectedStaff.documents
+              (
+                localStaffList.find((s) => s.id === selectedStaff.id) as
+                  | StaffMember
+                  | undefined
+              )?.documents ?? selectedStaff.documents
             }
           />
 
@@ -578,18 +674,20 @@ export default function StaffManagementClient({
             }}
             staffId={selectedStaff.id}
             staffName={`${selectedStaff.first_name} ${selectedStaff.last_name}`.trim()}
-            existingLicenses={(licensesByStaff[selectedStaff.id] || []).map((l) => ({
-              id: l.id,
-              license_type: l.license_type,
-              license_number: l.license_number,
-              state: l.state,
-              issue_date: l.issue_date,
-              status: l.status,
-              expiry_date: l.expiry_date,
-              issuing_authority: l.issuing_authority,
-              document_url: l.document_url,
-              days_until_expiry: l.days_until_expiry,
-            }))}
+            existingLicenses={(licensesByStaff[selectedStaff.id] || []).map(
+              (l) => ({
+                id: l.id,
+                license_type: l.license_type,
+                license_number: l.license_number,
+                state: l.state,
+                issue_date: l.issue_date,
+                status: l.status,
+                expiry_date: l.expiry_date,
+                issuing_authority: l.issuing_authority,
+                document_url: l.document_url,
+                days_until_expiry: l.days_until_expiry,
+              })
+            )}
             onSuccess={() => {
               router.refresh()
             }}
@@ -599,4 +697,3 @@ export default function StaffManagementClient({
     </>
   )
 }
-

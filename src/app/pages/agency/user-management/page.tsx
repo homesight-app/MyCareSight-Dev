@@ -1,4 +1,5 @@
-﻿import { readCaregiverPayRates } from '@/lib/repositories/caregiver-pay-rates'
+import { caregiverListSortSchema } from '@/lib/schemas/caregiver-directory'
+import { readCaregiverPayRates } from '@/lib/repositories/caregiver-pay-rates'
 import { redirect } from 'next/navigation'
 import { getSession } from '@/lib/auth'
 import { readAgencyCaregiverDashboardStats } from '@/lib/repositories/agency-caregiver-dashboard'
@@ -17,7 +18,7 @@ const PAGE_SIZE = 50
 export default async function UserManagementPage({
   searchParams,
 }: {
-  searchParams: Promise<{ tab?: string; page?: string; q?: string; role?: string; status?: string }>
+  searchParams: Promise<{ tab?: string; page?: string; q?: string; role?: string; status?: string;sort?:string;dir?:string }>
 }) {
   const params = await searchParams
   const tab = params.tab === 'caregivers' ? 'caregivers' : 'people'
@@ -52,9 +53,10 @@ export default async function UserManagementPage({
     const search = params.q ?? ''
     const roleFilter = params.role ?? 'all'
     const statusFilter = normalizeCaregiverDirectoryStatus(params.status)
+    const listSort = caregiverListSortSchema.parse({ sortKey: params.sort, sortDir: params.dir })
 
     const [staffResult, statsResult] = await Promise.all([
-      q.getStaffMembersByAgencyIdPaginated(agencyId, { page, pageSize: PAGE_SIZE, search, status: statusFilter, role: roleFilter }),
+      q.getStaffMembersByAgencyIdPaginated(agencyId, { page, pageSize: PAGE_SIZE, search, status: statusFilter, role: roleFilter,...listSort }),
       readAgencyCaregiverDashboardStats(agencyId),
     ])
     const stats = statsResult.data ?? { totalStaff: 0, activeStaff: 0, expiringLicenses: 0 }
@@ -149,6 +151,9 @@ export default async function UserManagementPage({
           initialSearch={search}
           initialRole={roleFilter}
           initialStatus={statusFilter}
+          initialSortKey={listSort.sortKey}
+          initialSortDir={listSort.sortDir}
+          loadError={staffResult.error ? 'Unable to load agency caregivers. Try again.' : null}
         />
       </FeatureGate>
     )

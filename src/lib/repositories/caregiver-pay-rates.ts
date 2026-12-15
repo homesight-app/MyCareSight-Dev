@@ -29,6 +29,7 @@ function authorizedCaregivers(actorId: string) {
       actor.role IN ('admin', 'expert')
       OR (
         actor.role IN ('company_owner', 'care_coordinator', 'staff_member')
+        AND (actor.role = 'staff_member' OR actor.agency_id = member.agency_id)
         AND EXISTS (
           SELECT 1 FROM public.user_agency_roles membership
           WHERE membership.user_id = actor.id AND membership.agency_id = member.agency_id
@@ -51,13 +52,14 @@ export async function readCaregiverPayRates(input: PayRateReadInput): Promise<{
     const { caregiverIds, agencyId, effectiveOn, openOnly } = parsed.data
 
     const data = await withActorContext(session.user.id, async () => {
-      const [actor] = await sql<{ role: string }[]>`
-        SELECT role FROM public.user_profiles
+      const [actor] = await sql<{ role: string; agency_id: string | null }[]>`
+        SELECT role,agency_id FROM public.user_profiles
         WHERE id = ${session.user.id}::uuid AND is_active = true
           AND role IN ('admin','expert','company_owner','care_coordinator','staff_member')
       `
       if (!actor) throw new AccessError('Forbidden')
       if (agencyId) {
+        if (['company_owner','care_coordinator'].includes(actor.role) && actor.agency_id!==agencyId) throw new AccessError('Forbidden')
         const [scope] = await sql<{ allowed: boolean }[]>`
           SELECT (
             ${actor.role}::text IN ('admin','expert')

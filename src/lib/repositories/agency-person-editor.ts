@@ -9,6 +9,7 @@ import {
 } from '@/lib/repositories/person-account-identity'
 import { savePersonnelDetails } from '@/lib/repositories/personnel-details'
 import { OFFICER_ROLES } from '@/lib/constants/agency-people'
+import {assertPersonEmailAvailable,personEmailConflict,DUPLICATE_PERSON_EMAIL} from './agency-person-email'
 
 class PersonEditError extends Error {
   constructor(
@@ -51,12 +52,10 @@ export async function saveAgencyPerson(input: unknown): Promise<{
     }
   try {
     return await withUserContext(session.user.id, '', null, async () => {
-      const profiles = await sql<
+      const [actor] = await sql<
         Account[]
       >`SELECT id,full_name,phone,email,role,agency_id,is_active FROM public.user_profiles
-        WHERE id=ANY(${[session.user.id, userProfileId].filter(Boolean).sort()}::uuid[]) ORDER BY id FOR UPDATE`
-      const actor = profiles.find((p) => p.id === session.user.id),
-        person = profiles.find((p) => p.id === userProfileId)
+        WHERE id=${session.user.id}::uuid`
       if (!actor?.is_active) throw new PersonEditError('Not authenticated.')
       if (
         actor.role !== session.profile.role ||
@@ -73,6 +72,22 @@ export async function saveAgencyPerson(input: unknown): Promise<{
           throw new PersonEditError('Forbidden.')
       }
       await sql`SELECT set_config('app.current_user_role',${actor.role},true),set_config('app.current_agency_id',${agencyId},true)`
+      // Load the target only after establishing the fresh actor/agency context.
+      const locked = await sql<
+        Account[]
+      >`SELECT id,full_name,phone,email,role,agency_id,is_active FROM public.user_profiles
+        WHERE id=${actor.id}::uuid OR (id=${userProfileId}::uuid AND agency_id=${agencyId}::uuid
+          AND role IN ('company_owner','care_coordinator','staff_member')) ORDER BY id FOR UPDATE`
+      const verifiedActor = locked.find((profile) => profile.id === actor.id)
+      if (
+        !verifiedActor?.is_active ||
+        verifiedActor.role !== actor.role ||
+        verifiedActor.agency_id !== actor.agency_id
+      )
+        throw new PersonEditError(
+          'Your account permissions changed. Sign in again before editing.'
+        )
+      const person = locked.find((profile) => profile.id === userProfileId)
       const [staff] = keyStaffId
         ? await sql<
             {
@@ -97,6 +112,7 @@ export async function saveAgencyPerson(input: unknown): Promise<{
       )
         throw new PersonEditError('The account does not belong to this agency.')
       if (!person && !staff) throw new PersonEditError('Person not found.')
+      if(!person) await assertPersonEmailAvailable(agencyId,values.contactEmail,keyStaffId)
       const allowedOfficerRoles = new Set<string>([
         ...OFFICER_ROLES.map((role) => role.key),
         ...(staff?.officer_roles ?? []),
@@ -117,7 +133,12 @@ export async function saveAgencyPerson(input: unknown): Promise<{
             WHERE id=${person.id}::uuid AND agency_id=${agencyId}::uuid RETURNING id`
           if (changed.length !== 1)
             throw new PersonEditError('Account update was not recorded.')
-          await synchronizeAccountContacts(person.id, fields)
+          await synchronizeAccountContacts(
+            person.id,
+            fields,
+            undefined,
+            agencyId
+          )
         }
       }
       if (staff) {
@@ -160,9 +181,6 @@ export async function saveAgencyPerson(input: unknown): Promise<{
           throw new PersonEditError(
             'Account credential change was not recorded.'
           )
-        await sql`INSERT INTO public.audit_log(agency_id,table_name,record_id,action,performed_by_user_id,details)
-          VALUES(${agencyId}::uuid,'user_profiles',${person.id}::uuid,'CHANGE_CREDENTIAL',${actor.id}::uuid,
-            ${JSON.stringify({ from_credential: person.role, to_credential: values.credential })}::jsonb)`
       } else if (!person && values.credential)
         throw new PersonEditError(
           'Use Give System Access to provision a contact account.'
@@ -192,6 +210,7 @@ export async function saveAgencyPerson(input: unknown): Promise<{
       return { success: true }
     })
   } catch (error) {
+    if(personEmailConflict(error)) return {success:false,error:DUPLICATE_PERSON_EMAIL,fieldErrors:{'values.contactEmail':[DUPLICATE_PERSON_EMAIL]}}
     return {
       success: false,
       error:

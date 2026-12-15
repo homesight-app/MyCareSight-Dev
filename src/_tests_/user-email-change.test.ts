@@ -1,6 +1,13 @@
 /** @jest-environment node */
 import { PGlite } from '@electric-sql/pglite'
 import { saveAgencyPerson } from '@/lib/repositories/agency-person-editor'
+import {provisionAgencyPersonLogin} from '@/lib/repositories/agency-person-provisioning'
+import {upsertKeyStaffMember} from '@/lib/supabase/query/agency-onboarding'
+import {readAgencyPeopleDirectory} from '@/lib/repositories/agency-people-directory'
+import { getPeopleForAgency } from '@/app/actions/agency-people'
+import { getStaffMembersByAgencyIdPaginated } from '@/lib/supabase/query/users'
+import {updateAgencyAdminStatus,getAgencyUserDirectory} from '@/app/actions/agency-users'
+import {removeKeyStaff,updateKeyStaffById,addKeyStaffWithRoles,updateMemberOwner} from '@/app/actions/agency-onboarding'
 import {
   readPersonnelDetails,
   savePersonnelDetails,
@@ -17,6 +24,9 @@ import {
   changePasswordWithCurrent,
 } from '@/lib/repositories/user-email-change'
 jest.mock('server-only', () => ({}), { virtual: true })
+jest.mock('next/cache',()=>({revalidatePath:jest.fn()}))
+jest.mock('@/lib/email',()=>({sendAccountSetupEmail:jest.fn()}))
+jest.mock('@/lib/feature-access',()=>({getAgencyAllowedCapabilities:jest.fn(async()=>['caregiver_management'])}))
 jest.mock('@/lib/auth', () => ({ getSession: jest.fn() }))
 jest.mock('@/lib/ssn-crypto', () => ({
   encryptSSNWithMetadata: jest.fn(async () => ({
@@ -38,6 +48,10 @@ jest.mock('postgres', () => {
   const makeTag =
     (executor: () => Executor) =>
     (strings: TemplateStringsArray, ...values: unknown[]) => {
+      if(!Array.isArray(strings)) {
+        const entries=Object.entries(strings as unknown as Record<string,unknown>)
+        return {strings:[...entries.map(([key],i)=>(i?', ':'')+'"'+key.replace(/"/g,'""')+'"='),''],values:entries.map(([,value])=>value)}
+      }
       const fragment = {
         strings,
         values,
@@ -69,7 +83,7 @@ jest.mock('postgres', () => {
             return Promise.reject(
               new Error('synthetic private audit outage')
             ).then(resolve, reject)
-          if (failAudit && query.includes('INSERT INTO public.audit_log')) {
+          if (failAudit && /INSERT INTO (?:public\.)?audit_log/.test(query)) {
             return Promise.reject(new Error('synthetic audit outage')).then(
               resolve,
               reject
@@ -86,6 +100,7 @@ jest.mock('postgres', () => {
   const pool = Object.assign(
     makeTag(() => db),
     {
+      json: (value: unknown) => JSON.stringify(value),
       begin: async (
         fn: (tx: ReturnType<typeof makeTag>) => Promise<unknown>
       ) => {
@@ -121,9 +136,9 @@ beforeAll(async () => {
  CREATE TABLE audit_log(id uuid DEFAULT gen_random_uuid(),agency_id uuid,table_name text,record_id uuid,action text,performed_by_user_id uuid,details jsonb);
  CREATE TABLE agency_admins(id uuid PRIMARY KEY,user_id uuid,agency_id uuid,contact_name text,contact_phone text,contact_email text,status text,updated_at timestamptz DEFAULT now());
  CREATE TABLE care_coordinators(id uuid PRIMARY KEY,user_id uuid,agency_id uuid,first_name text,last_name text,phone text,email text,status text,updated_at timestamptz DEFAULT now());
- CREATE TABLE caregiver_members(id uuid PRIMARY KEY,user_id uuid,agency_id uuid,first_name text,last_name text,phone text,address text,state text,zip_code text,email text,status text,updated_at timestamptz DEFAULT now());
- CREATE TABLE agencies(id uuid PRIMARY KEY);
- CREATE TABLE agency_key_staff(id uuid PRIMARY KEY,user_profile_id uuid,agency_id uuid,full_legal_name text,telephone text,email text,officer_role text NOT NULL DEFAULT '',officer_roles text[] NOT NULL DEFAULT '{}',date_of_birth date,date_of_hire date,ssn_encrypted text,ssn_last4 char(4),ssn_key_id text,home_address_street text,home_address_city text,home_address_state text,home_address_zip text,status text DEFAULT 'active',created_at timestamptz DEFAULT now(),updated_at timestamptz DEFAULT now());
+ CREATE TABLE caregiver_members(id uuid PRIMARY KEY,user_id uuid,agency_id uuid,first_name text,last_name text,phone text,address text,state text,zip_code text,email text,status text,role text,job_title text,employee_id text,created_at timestamptz DEFAULT now(),updated_at timestamptz DEFAULT now());
+ CREATE TABLE agencies(id uuid PRIMARY KEY,agency_admin_ids uuid[] DEFAULT '{}',updated_at timestamptz DEFAULT now());
+ CREATE TABLE agency_key_staff(id uuid PRIMARY KEY,user_profile_id uuid,agency_id uuid,full_legal_name text,telephone text,email text,ownership_percentage text,officer_role text NOT NULL DEFAULT '',officer_roles text[] NOT NULL DEFAULT '{}',date_of_birth date,date_of_hire date,ssn_encrypted text,ssn_last4 char(4),ssn_key_id text,home_address_street text,home_address_city text,home_address_state text,home_address_zip text,status text DEFAULT 'active',created_at timestamptz DEFAULT now(),updated_at timestamptz DEFAULT now());
  CREATE TABLE licensing_experts(id uuid PRIMARY KEY,user_id uuid,agency_id uuid,first_name text,last_name text,phone text,email text,status text,updated_at timestamptz DEFAULT now());`)
   await db.exec(
     readFileSync(
@@ -169,6 +184,7 @@ beforeAll(async () => {
       )
     )
   })
+  await db.exec('ALTER TABLE care_coordinators ALTER COLUMN id SET DEFAULT gen_random_uuid();ALTER TABLE agency_admins ALTER COLUMN id SET DEFAULT gen_random_uuid();ALTER TABLE agency_admins ADD COLUMN company_owner_id uuid;')
 }, 60000)
 afterAll(async () => {
   await db.close()
@@ -914,6 +930,313 @@ test('cross-agency person targets fail before mutation', async () => {
   expect((await db.query('SELECT * FROM audit_log')).rows).toEqual(auditsBefore)
 })
 
+test('People hides foreign-account links and foreign source rows while retaining own contacts without logins', async () => {
+  actAsOwner()
+  await db.exec(`INSERT INTO agencies VALUES('${id(1000)}');
+    INSERT INTO user_profiles(id,email,role,agency_id,full_name) VALUES('${id(1001)}','foreign@example.invalid','company_owner','${id(1000)}','Synthetic Foreign');
+    INSERT INTO agency_key_staff(id,agency_id,user_profile_id,full_legal_name) VALUES
+      ('${id(1002)}','${AGENCY}','${id(1001)}','Invalid linked contact'),
+      ('${id(1003)}','${id(1000)}',NULL,'Other agency contact');
+    INSERT INTO agency_admins(id,agency_id,user_id) VALUES('${id(1004)}','${AGENCY}','${id(1001)}');
+    INSERT INTO care_coordinators(id,agency_id,user_id) VALUES('${id(1005)}','${AGENCY}','${id(1001)}');`)
+  const result = await getPeopleForAgency(AGENCY)
+  expect(result.error).toBeNull()
+  expect(result.keyStaff.map((row) => row.id).sort()).toEqual(
+    [id(14), id(15)].sort()
+  )
+  expect(result.admins.map((row) => row.id)).toEqual([id(10)])
+  expect(result.coordinators.some((row) => row.id === id(1005))).toBe(false)
+  expect(JSON.stringify(result)).not.toContain('foreign@example.invalid')
+})
+
+test('a valid different account in the same agency remains editable', async () => {
+  actAsOwner()
+  await db.exec(`INSERT INTO user_profiles(id,email,role,agency_id,full_name) VALUES('${id(1010)}','colleague@example.invalid','care_coordinator','${AGENCY}','Synthetic Colleague');
+    INSERT INTO agency_key_staff(id,agency_id,user_profile_id) VALUES('${id(1011)}','${AGENCY}','${id(1010)}')`)
+  const input = {
+    ...personInput(),
+    userProfileId: id(1010),
+    keyStaffId: id(1011),
+  }
+  input.values.firstName = 'Edited'
+  input.values.lastName = 'Colleague'
+  input.values.credential = 'care_coordinator'
+  expect(await saveAgencyPerson(input)).toEqual({ success: true })
+  expect(
+    (
+      await db.query('SELECT full_name FROM user_profiles WHERE id=$1', [
+        id(1010),
+      ])
+    ).rows[0]
+  ).toEqual({ full_name: 'Edited Colleague' })
+})
+
+test('an inconsistent same-agency contact link never authorizes editing the foreign account', async () => {
+  actAsOwner()
+  await db.exec(`INSERT INTO agencies VALUES('${id(1000)}');INSERT INTO user_profiles(id,email,role,agency_id,full_name)
+    VALUES('${id(1001)}','foreign@example.invalid','company_owner','${id(1000)}','Synthetic Foreign');
+    INSERT INTO agency_key_staff(id,agency_id,user_profile_id) VALUES('${id(1002)}','${AGENCY}','${id(1001)}')`)
+  expect(
+    (
+      await saveAgencyPerson({
+        ...personInput(),
+        userProfileId: id(1001),
+        keyStaffId: id(1002),
+      })
+    ).success
+  ).toBe(false)
+  expect(
+    (
+      await db.query('SELECT full_name FROM user_profiles WHERE id=$1', [
+        id(1001),
+      ])
+    ).rows[0]
+  ).toEqual({ full_name: 'Synthetic Foreign' })
+})
+
+test('General edits synchronize only the selected agency, leaving foreign contact mirrors unchanged', async () => {
+  actAsOwner()
+  await db.exec(`INSERT INTO agencies VALUES('${id(1000)}');
+    INSERT INTO agency_key_staff(id,agency_id,user_profile_id,full_legal_name) VALUES('${id(1002)}','${id(1000)}','${OWNER}','Preserved synthetic mirror');
+    INSERT INTO agency_admins(id,agency_id,user_id,contact_name) VALUES('${id(1004)}','${id(1000)}','${OWNER}','Preserved synthetic mirror')`)
+  const input = personInput()
+  input.values.firstName = 'Edited'
+  expect(await saveAgencyPerson(input)).toEqual({ success: true })
+  expect(
+    (
+      await db.query(
+        'SELECT full_legal_name FROM agency_key_staff WHERE id=$1',
+        [id(1002)]
+      )
+    ).rows[0]
+  ).toEqual({ full_legal_name: 'Preserved synthetic mirror' })
+  expect(
+    (
+      await db.query('SELECT contact_name FROM agency_admins WHERE id=$1', [
+        id(1004),
+      ])
+    ).rows[0]
+  ).toEqual({ contact_name: 'Preserved synthetic mirror' })
+})
+
+test.each(['inactive-membership', 'inactive-actor', 'foreign-primary-agency'])(
+  'fresh authorization rejects stale People access: %s',
+  async (reason) => {
+    actAsOwner()
+    if (reason === 'inactive-membership')
+      await db.query(
+        "UPDATE user_agency_roles SET status='inactive' WHERE user_id=$1",
+        [OWNER]
+      )
+    if (reason === 'inactive-actor')
+      await db.query('UPDATE user_profiles SET is_active=false WHERE id=$1', [
+        OWNER,
+      ])
+    if (reason === 'foreign-primary-agency')
+      await db.query('UPDATE user_profiles SET agency_id=$1 WHERE id=$2', [
+        id(1000),
+        OWNER,
+      ])
+    const result = await getPeopleForAgency(AGENCY)
+    expect(result.error).not.toBeNull()
+    expect(result.keyStaff).toEqual([])
+    expect(result.admins).toEqual([])
+    expect(result.coordinators).toEqual([])
+  }
+)
+
+test('caregiver list establishes RLS context, scopes business records by agency, and caps requested page size at 50', async () => {
+  actAsOwner()
+  await db.exec(`INSERT INTO agencies VALUES('${id(1000)}');
+    INSERT INTO user_profiles(id,email,role,agency_id) VALUES('${id(1001)}','foreign@example.invalid','staff_member','${id(1000)}');
+    INSERT INTO caregiver_members(id,agency_id,user_id,first_name,status) VALUES
+      ('${id(1020)}','${AGENCY}',NULL,'Own synthetic caregiver','active'),
+      ('${id(1021)}','${AGENCY}','${id(1001)}','Invalid linked caregiver','active'),
+      ('${id(1023)}','${AGENCY}','${OWNER}','Own caregiver with another portal role','active'),
+      ('${id(1022)}','${id(1000)}','${id(1001)}','Other agency caregiver','active');
+    ALTER TABLE caregiver_members ENABLE ROW LEVEL SECURITY;ALTER TABLE caregiver_members FORCE ROW LEVEL SECURITY;
+    CREATE POLICY synthetic_agency_read ON caregiver_members FOR SELECT TO mycaresight_app
+      USING(agency_id=nullif(current_setting('app.current_agency_id',true),'')::uuid);`)
+  try {
+    const result = await getStaffMembersByAgencyIdPaginated(AGENCY, {
+      status: 'active',
+      pageSize: 5000,
+    })
+    expect(result.error).toBeNull()
+    expect(result.count).toBe(3)
+    expect(result.data.map((row) => row.id).sort()).toEqual([id(1020),id(1021),id(1023)].sort())
+    const directory=await getAgencyUserDirectory(AGENCY)
+    expect(directory.error).toBeNull()
+    expect(directory.data?.caregivers.map(row=>row.id).sort()).toEqual([id(12),id(1020),id(1021),id(1023)].sort())
+    expect((await getAgencyUserDirectory(id(1000))).data).toBeNull()
+    expect((await getStaffMembersByAgencyIdPaginated(id(1000))).data).toEqual(
+      []
+    )
+  } finally {
+    await db.exec(
+      'ALTER TABLE caregiver_members DISABLE ROW LEVEL SECURITY;ALTER TABLE caregiver_members NO FORCE ROW LEVEL SECURITY;DROP POLICY synthetic_agency_read ON caregiver_members;'
+    )
+  }
+})
+
+test('directory auditing failures do not return partially loaded people or caregivers', async () => {
+  actAsOwner()
+  failAudit = true
+  const people = await getPeopleForAgency(AGENCY)
+  expect(people.error).not.toBeNull()
+  expect(people.keyStaff).toEqual([])
+  const caregivers = await getStaffMembersByAgencyIdPaginated(AGENCY)
+  expect(caregivers.error).not.toBeNull()
+  expect(caregivers.data).toEqual([])
+})
+
+test.each([false,true])('status changes validate linked agency ownership and roll back inconsistent links (foreign=%s)',async foreign=>{
+  actAsOwner()
+  await db.exec(`INSERT INTO agencies VALUES('${id(1000)}');
+    INSERT INTO user_profiles(id,email,role,agency_id,full_name) VALUES('${id(1030)}','status-target@example.invalid','company_owner','${foreign?id(1000):AGENCY}','Synthetic status target');
+    INSERT INTO agency_admins(id,agency_id,user_id,status) VALUES('${id(1031)}','${AGENCY}','${id(1030)}','active');`)
+  const result=await updateAgencyAdminStatus(AGENCY,id(1031),'inactive')
+  expect(result.error===null).toBe(!foreign)
+  expect((await db.query('SELECT status FROM agency_admins WHERE id=$1',[id(1031)])).rows[0]).toEqual({status:foreign?'active':'inactive'})
+  expect((await db.query('SELECT is_active FROM user_profiles WHERE id=$1',[id(1030)])).rows[0]).toEqual({is_active:foreign})
+  expect((await db.query("SELECT 1 FROM audit_log WHERE action='UPDATE_STATUS' AND record_id=$1",[id(1031)])).rows).toHaveLength(foreign?0:1)
+})
+
+test('legacy key-staff actions cannot update or deactivate another agency record',async()=>{
+  actAsOwner()
+  await db.exec(`INSERT INTO agencies VALUES('${id(1000)}');INSERT INTO agency_key_staff(id,agency_id,full_legal_name)
+    VALUES('${id(1040)}','${id(1000)}','Foreign preserved')`)
+  expect((await updateKeyStaffById(AGENCY,id(1040),{full_legal_name:'Denied'})).error).not.toBeNull()
+  expect((await removeKeyStaff(AGENCY,id(1040))).error).not.toBeNull()
+  expect((await db.query('SELECT full_legal_name,status FROM agency_key_staff WHERE id=$1',[id(1040)])).rows[0]).toEqual({full_legal_name:'Foreign preserved',status:'active'})
+})
+
+test('new person email validation is case-insensitive, agency-scoped and leaves existing records unchanged',async()=>{
+  actAsOwner()
+  const attempt=await addKeyStaffWithRoles(AGENCY,{officer_roles:['president'],full_legal_name:'Duplicate Attempt',email:' OWNER@EXAMPLE.INVALID '})
+  expect(attempt.error).toContain('already exists in this agency')
+  expect((await db.query("SELECT 1 FROM agency_key_staff WHERE full_legal_name='Duplicate Attempt'")).rows).toEqual([])
+  await db.query("INSERT INTO agency_key_staff(id,agency_id,full_legal_name,email) VALUES($1,$2,'Independent Contact','contact@example.invalid')",[id(1050),AGENCY])
+  const result=await saveAgencyPerson({...personInput(),userProfileId:null,keyStaffId:id(1050),values:{...personInput().values,credential:'',contactEmail:' OWNER@example.invalid '}})
+  expect(result.success).toBe(false)
+  expect(result.fieldErrors?.['values.contactEmail']).toBeDefined()
+  expect((await db.query('SELECT email FROM agency_key_staff WHERE id=$1',[id(1050)])).rows[0]).toEqual({email:'contact@example.invalid'})
+})
+
+test('granting contact system access is atomic and duplicate retries do not create a second account',async()=>{
+  actAsOwner()
+  await db.query("INSERT INTO agency_key_staff(id,agency_id,full_legal_name,email) VALUES($1,$2,'Synthetic New Person','new-person@example.invalid')",[id(1050),AGENCY])
+  const input={firstName:'Synthetic',lastName:'New Person',email:'new-person@example.invalid'}
+  failAudit=true
+  await expect(provisionAgencyPersonLogin(AGENCY,id(1050),'care_coordinator',input)).rejects.toThrow()
+  failAudit=false
+  expect((await db.query("SELECT 1 FROM user_profiles WHERE email='new-person@example.invalid'")).rows).toEqual([])
+  expect((await db.query('SELECT user_profile_id FROM agency_key_staff WHERE id=$1',[id(1050)])).rows[0]).toEqual({user_profile_id:null})
+  expect(await provisionAgencyPersonLogin(AGENCY,id(1050),'care_coordinator',input)).toMatchObject({email:input.email})
+  await expect(provisionAgencyPersonLogin(AGENCY,id(1050),'care_coordinator',input)).rejects.toThrow()
+  expect((await db.query("SELECT 1 FROM user_profiles WHERE email='new-person@example.invalid'")).rows).toHaveLength(1)
+  expect((await db.query("SELECT 1 FROM audit_log WHERE action='GRANT_SYSTEM_ACCESS'")).rows).toHaveLength(1)
+})
+
+test('legacy role saves retain one canonical contact across multiple role slots and refuse a stale cipher target',async()=>{
+  await db.query("INSERT INTO agency_key_staff(id,agency_id,email,full_legal_name,officer_role,officer_roles) VALUES($1,$2,'multi@example.invalid','Synthetic Multi','president',ARRAY['president','secretary'])",[id(1060),AGENCY])
+  const saved=await upsertKeyStaffMember(AGENCY,'secretary',{full_legal_name:'Updated Synthetic Multi',email:' MULTI@EXAMPLE.INVALID '},id(1060))
+  expect(saved.error).toBeNull();expect(saved.data?.id).toBe(id(1060))
+  const owner=await upsertKeyStaffMember(AGENCY,'member_owner',{email:'multi@example.invalid'})
+  expect(owner.error).toBeNull();expect(owner.data?.id).toBe(id(1060))
+  expect(owner.data?.officer_roles.sort()).toEqual(['member_owner','president','secretary'])
+  expect((await upsertKeyStaffMember(AGENCY,'secretary',{ssn_encrypted:'synthetic-envelope'},id(1061))).error).not.toBeNull()
+  expect((await db.query("SELECT id FROM agency_key_staff WHERE lower(btrim(email))='multi@example.invalid'")).rows).toEqual([{id:id(1060)}])
+})
+
+test('removing the owner responsibility keeps the same person and their remaining officer roles active',async()=>{
+  actAsOwner()
+  await db.query("INSERT INTO agency_key_staff(id,agency_id,email,officer_role,officer_roles) VALUES($1,$2,'roles@example.invalid','member_owner',ARRAY['member_owner','president','secretary'])",[id(1060),AGENCY])
+  expect((await removeKeyStaff(AGENCY,id(1060),'member_owner')).error).toBeNull()
+  expect((await db.query('SELECT status,officer_roles FROM agency_key_staff WHERE id=$1',[id(1060)])).rows[0]).toEqual({status:'active',officer_roles:expect.arrayContaining(['president','secretary'])})
+  expect((await db.query("SELECT 1 FROM agency_key_staff WHERE id=$1 AND 'member_owner'=ANY(officer_roles)",[id(1060)])).rows).toEqual([])
+  expect((await db.query("SELECT 1 FROM audit_log WHERE action='REMOVE_OFFICER_ROLE'")).rows).toHaveLength(1)
+})
+
+test('People directory returns bounded stable server pages, filters before pagination and excludes private fields',async()=>{
+  actAsOwner()
+  await db.exec('DELETE FROM agency_key_staff;DELETE FROM agency_admins;DELETE FROM care_coordinators')
+  for(let n=0;n<123;n++) await db.query(`INSERT INTO agency_key_staff(id,agency_id,full_legal_name,email,officer_roles,ssn_encrypted)
+    VALUES($1,$2,'Synthetic same',$3,$4,'must-not-project')`,[id(2000+n),AGENCY,`synthetic-${n}@example.invalid`,n%2?['secretary']:['president']])
+  const first=await readAgencyPeopleDirectory(AGENCY)
+  const second=await readAgencyPeopleDirectory(AGENCY,{page:1})
+  const last=await readAgencyPeopleDirectory(AGENCY,{page:99})
+  expect(first.rows).toHaveLength(50);expect(first.totalCount).toBe(123)
+  expect(second.rows).toHaveLength(50);expect(last.rows).toHaveLength(23);expect(last.page).toBe(2)
+  expect(new Set([...first.rows,...second.rows,...last.rows].map(row=>row.rowKey)).size).toBe(123)
+  expect(JSON.stringify(first)).not.toContain('must-not-project')
+  const filtered=await readAgencyPeopleDirectory(AGENCY,{role:'secretary',sortKey:'email',sortDir:'desc'})
+  expect(filtered.totalCount).toBe(61);expect(filtered.rows.every(row=>row.officerRoles.includes('secretary'))).toBe(true)
+  expect((await readAgencyPeopleDirectory(AGENCY,{search:'%'})).totalCount).toBe(0)
+  expect((await readAgencyPeopleDirectory(AGENCY,{search:'synthetic-122@'})).rows).toHaveLength(1)
+  expect((await readAgencyPeopleDirectory(AGENCY,{sortKey:'role'})).rows[0].officerRoles).toEqual(['president'])
+})
+
+test('People directory keeps account role/status authoritative, isolates agencies and fails closed on audit errors',async()=>{
+  actAsOwner()
+  const initial=await readAgencyPeopleDirectory(AGENCY)
+  expect(initial.rows.filter(row=>row.userProfileId===OWNER)).toHaveLength(1)
+  expect(initial.rows.find(row=>row.userProfileId===OWNER)?.credential).toBe('company_owner')
+  await db.query('UPDATE user_profiles SET is_active=false WHERE id=$1',[OWNER])
+  await expect(readAgencyPeopleDirectory(AGENCY)).rejects.toThrow()
+  await db.query('UPDATE user_profiles SET is_active=true WHERE id=$1',[OWNER])
+  await db.exec(`INSERT INTO agencies(id) VALUES('${id(1000)}');INSERT INTO user_profiles(id,email,role,agency_id)
+    VALUES('${id(1001)}','foreign-page@example.invalid','company_owner','${id(1000)}');
+    INSERT INTO agency_key_staff(id,agency_id,user_profile_id) VALUES('${id(1002)}','${AGENCY}','${id(1001)}')`)
+  expect(JSON.stringify(await readAgencyPeopleDirectory(AGENCY))).not.toContain('foreign-page@example.invalid')
+  await expect(readAgencyPeopleDirectory(id(1000))).rejects.toThrow('Forbidden')
+  failAudit=true
+  await expect(readAgencyPeopleDirectory(AGENCY)).rejects.toThrow()
+})
+
+test('caregiver directory sorts the full scoped result before limiting each server page',async()=>{
+  actAsOwner()
+  await db.exec('DELETE FROM caregiver_members')
+  for(let n=0;n<105;n++)await db.query(`INSERT INTO caregiver_members(id,agency_id,first_name,last_name,email,role,status)
+    VALUES($1,$2,$3,'Caregiver',$4,'Caregiver','active')`,[id(3000+n),AGENCY,'Synthetic '+String(n).padStart(3,'0'),`caregiver-${n}@example.invalid`])
+  const first=await getStaffMembersByAgencyIdPaginated(AGENCY,{sortKey:'name',sortDir:'asc',page:0,pageSize:50})
+  const next=await getStaffMembersByAgencyIdPaginated(AGENCY,{sortKey:'name',sortDir:'asc',page:1,pageSize:50})
+  expect(first.error).toBeNull();expect(first.count).toBe(105);expect(first.data).toHaveLength(50)
+  expect(first.data[0].first_name).toBe('Synthetic 000');expect(next.data[0].first_name).toBe('Synthetic 050')
+  expect(new Set([...first.data,...next.data].map(row=>row.id)).size).toBe(100)
+  const invalid=await getStaffMembersByAgencyIdPaginated(AGENCY,{sortKey:'name; DROP TABLE caregiver_members',sortDir:'invalid'})
+  expect(invalid.error).toBeNull();expect(invalid.count).toBe(105)
+})
+
+test('legacy key-staff edits reject ownership fields while valid own contact edits remain available',async()=>{
+  actAsOwner()
+  expect((await updateKeyStaffById(AGENCY,id(15),{agency_id:id(1000)} as never)).error).not.toBeNull()
+  expect((await updateKeyStaffById(AGENCY,id(15),{full_legal_name:'Updated own contact'})).error).toBeNull()
+  expect((await db.query('SELECT agency_id,full_legal_name FROM agency_key_staff WHERE id=$1',[id(15)])).rows[0]).toEqual({agency_id:AGENCY,full_legal_name:'Updated own contact'})
+})
+
+test('new key-staff contacts cannot link a foreign account',async()=>{
+  actAsOwner()
+  await db.exec(`INSERT INTO agencies VALUES('${id(1000)}');INSERT INTO user_profiles(id,email,role,agency_id)
+    VALUES('${id(1041)}','foreign@example.invalid','company_owner','${id(1000)}')`)
+  expect((await addKeyStaffWithRoles(AGENCY,{officer_roles:['president'],full_legal_name:'Invalid linked contact',user_profile_id:id(1041)})).error).not.toBeNull()
+  expect((await db.query('SELECT id FROM agency_key_staff WHERE user_profile_id=$1',[id(1041)])).rows).toEqual([])
+})
+
+test('legacy contact deactivation rolls back if its audit cannot be recorded',async()=>{
+  actAsOwner();failAudit=true
+  expect((await removeKeyStaff(AGENCY,id(15))).error).not.toBeNull()
+  expect((await db.query('SELECT status FROM agency_key_staff WHERE id=$1',[id(15)])).rows[0]).toEqual({status:'active'})
+})
+
+test('legacy private contact edits use the current database role rather than stale owner claims',async()=>{
+  actAsOwner()
+  await db.query("UPDATE user_profiles SET role='care_coordinator' WHERE id=$1",[OWNER])
+  await db.query("UPDATE user_agency_roles SET role='care_coordinator' WHERE user_id=$1",[OWNER])
+  expect((await updateMemberOwner(id(15),AGENCY,{full_legal_name:'Denied'})).error).not.toBeNull()
+  expect((await db.query('SELECT full_legal_name FROM agency_key_staff WHERE id=$1',[id(15)])).rows[0]).toEqual({full_legal_name:null})
+})
+
 test('legacy global employment cannot be edited through the runtime role', async () => {
   await expect(
     db.transaction(async (tx) => {
@@ -1023,15 +1346,13 @@ test('coordinator address edits preserve existing employment and restricted fiel
     "INSERT INTO user_agency_roles VALUES($1,$2,'care_coordinator','active')",
     [OTHER, AGENCY]
   )
-  jest
-    .mocked(getSession)
-    .mockResolvedValue({
-      user: { id: OTHER },
-      profile: { role: 'care_coordinator', agency_id: AGENCY },
-      agencyRoles: [
-        { agency_id: AGENCY, role: 'care_coordinator', status: 'active' },
-      ],
-    } as Awaited<ReturnType<typeof getSession>>)
+  jest.mocked(getSession).mockResolvedValue({
+    user: { id: OTHER },
+    profile: { role: 'care_coordinator', agency_id: AGENCY },
+    agencyRoles: [
+      { agency_id: AGENCY, role: 'care_coordinator', status: 'active' },
+    ],
+  } as Awaited<ReturnType<typeof getSession>>)
   expect(
     await savePersonnelDetails(
       { agencyId: AGENCY, userProfileId: OWNER },

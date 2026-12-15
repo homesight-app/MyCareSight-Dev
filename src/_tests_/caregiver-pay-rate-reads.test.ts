@@ -78,7 +78,7 @@ beforeEach(async () => {
     CREATE SCHEMA public;
     GRANT USAGE ON SCHEMA public TO mycaresight_app;
     ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO mycaresight_app;
-    CREATE TABLE user_profiles(id uuid PRIMARY KEY,role text,is_active boolean);
+    CREATE TABLE user_profiles(id uuid PRIMARY KEY,role text,is_active boolean,agency_id uuid);
     CREATE TABLE caregiver_members(id uuid PRIMARY KEY,agency_id uuid,user_id uuid,status text,first_name text DEFAULT 'Synthetic',last_name text DEFAULT 'Caregiver',email text,phone text,role text,job_title text,employee_id text,start_date date,updated_at timestamptz);
     CREATE TABLE user_agency_roles(user_id uuid,agency_id uuid,role text,status text);
     CREATE TABLE audit_log(id uuid DEFAULT gen_random_uuid(),agency_id uuid,table_name text,record_id uuid,action text,performed_by_user_id uuid,details jsonb);
@@ -87,7 +87,7 @@ beforeEach(async () => {
     await mockDb.exec(`CREATE TABLE public.${table}(id uuid PRIMARY KEY)`)
   }
   await mockDb.query('INSERT INTO agencies VALUES ($1),($2)',[AGENCY,FOREIGN])
-  await mockDb.query("INSERT INTO user_profiles VALUES ($1,'company_owner',true),($2,'staff_member',true),($3,'company_owner',true)",[OWNER,STAFF,OTHER])
+  await mockDb.query("INSERT INTO user_profiles(id,role,is_active,agency_id) VALUES ($1,'company_owner',true,$4),($2,'staff_member',true,$4),($3,'company_owner',true,$5)",[OWNER,STAFF,OTHER,AGENCY,FOREIGN])
   await mockDb.query("INSERT INTO caregiver_members(id,agency_id,user_id,status) VALUES ($1,$4,$6,'active'),($2,$4,NULL,'active'),($3,$5,NULL,'active')",[MEMBER,PEER,OUTSIDE,AGENCY,FOREIGN,STAFF])
   await mockDb.query("INSERT INTO user_agency_roles VALUES ($1,$4,'company_owner','active'),($2,$4,'staff_member','active'),($3,$5,'company_owner','active')",[OWNER,STAFF,OTHER,AGENCY,FOREIGN])
   await mockDb.exec(read('002-stage-missing-application-tables.sql'))
@@ -108,6 +108,13 @@ test('manager reads only its agency, excludes mismatched caregiver links, and no
   expect(result.error).toBeNull()
   expect(result.data?.map(r=>r.id).sort()).toEqual([OLD,CURRENT,PEER_RATE].sort())
   expect(result.data?.find(r=>r.id===CURRENT)).toMatchObject({pay_rate:20,effective_start:'2026-04-01',effective_end:null})
+})
+
+test('a stray active foreign membership does not expand a manager caregiver-rate scope beyond its primary agency',async()=>{
+  await mockDb.query("INSERT INTO user_agency_roles VALUES($1,$2,'company_owner','active')",[OWNER,FOREIGN])
+  expect((await readRates({agencyId:FOREIGN})).error).toBe('Forbidden')
+  expect((await readRates({caregiverIds:[OUTSIDE]})).error).toBe('Forbidden')
+  expect((await readRates({agencyId:AGENCY})).data?.map(row=>row.id).sort()).toEqual([OLD,CURRENT,PEER_RATE].sort())
 })
 test.each(['admin','expert'])('active platform %s history access retains the existing profile scope',async role => {
   await mockDb.query('UPDATE user_profiles SET role=$1 WHERE id=$2',[role,OWNER])
@@ -355,4 +362,31 @@ test('shared caregiver form validation returns inline field errors before any da
   expect(result.fieldErrors?.phone).toBeDefined()
   expect(result.fieldErrors?.pay_rate_hourly).toBeDefined()
   expect((await mockDb.query('SELECT id FROM audit_log')).rows).toEqual([])
+})
+
+
+test('caregiver changes reject a manager whose primary agency differs',async()=>{
+  await enableWrites()
+  await mockDb.query('UPDATE user_profiles SET agency_id=$1 WHERE id=$2',[FOREIGN,OWNER])
+  expect((await saveCaregiverProfile(MEMBER,edit)).success).toBe(false)
+  expect((await mockDb.query('SELECT first_name FROM caregiver_members WHERE id=$1',[MEMBER])).rows[0]).toEqual({first_name:'Synthetic'})
+  expect((await mockDb.query('SELECT id FROM audit_log')).rows).toEqual([])
+})
+
+test('own caregiver business record can be edited without changing the linked global login account',async()=>{
+  await enableWrites()
+  await mockDb.query('UPDATE user_profiles SET agency_id=$1 WHERE id=$2',[FOREIGN,STAFF])
+  const before=(await mockDb.query('SELECT * FROM user_profiles WHERE id=$1',[STAFF])).rows[0]
+  expect((await saveCaregiverProfile(MEMBER,edit)).success).toBe(true)
+  expect((await mockDb.query('SELECT first_name FROM caregiver_members WHERE id=$1',[MEMBER])).rows[0]).toEqual({first_name:'Synthetic updated'})
+  expect((await mockDb.query('SELECT * FROM user_profiles WHERE id=$1',[STAFF])).rows[0]).toEqual(before)
+})
+
+test('staff retains exact self-rate access for a second active employer without peer access',async()=>{
+  login(STAFF)
+  await mockDb.query("INSERT INTO user_agency_roles VALUES($1,$2,'staff_member','active')",[STAFF,FOREIGN])
+  await mockDb.query('UPDATE caregiver_members SET user_id=$1 WHERE id=$2',[STAFF,OUTSIDE])
+  expect((await readRates({caregiverIds:[OUTSIDE],agencyId:FOREIGN})).data?.map(row=>row.id)).toEqual([FOREIGN_RATE])
+  expect((await readRates({caregiverIds:[PEER]})).error).toBe('Forbidden')
+  expect((await readRates({agencyId:FOREIGN})).error).toBe('Forbidden')
 })

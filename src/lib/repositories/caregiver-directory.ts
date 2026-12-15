@@ -25,12 +25,10 @@ export async function readCaregiverDirectory(
       FROM public.caregiver_members WHERE agency_id=${agencyId}::uuid`
     const total = Number(counts.total),
       page = Math.min(params.page, Math.max(0, Math.ceil(total / 50) - 1))
-    const column =
-      params.sortKey === 'role'
-        ? sql`coalesce(nullif(job_title,''),role)`
-        : sql`concat(first_name,' ',last_name)`
+    const column = {name:sql`concat(first_name,' ',last_name)`,role:sql`coalesce(nullif(job_title,''),role)`,
+      phone:sql`phone`,email:sql`email`,status:sql`status`}[params.sortKey]
     const direction = params.sortDir === 'desc' ? sql`DESC` : sql`ASC`
-    const rows = await sql<
+    const rows: CaregiverDirectoryRow[] = await sql<
       CaregiverDirectoryRow[]
     >`SELECT id,user_id,first_name,last_name,email,phone,role,job_title,status
       FROM public.caregiver_members WHERE agency_id=${agencyId}::uuid AND ${status} AND ${search}

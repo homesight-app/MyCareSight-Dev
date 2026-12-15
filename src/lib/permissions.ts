@@ -16,7 +16,11 @@ export async function requirePlatformStaffOrAgencyRole(agencyId: string) {
   const session = await getSession()
   if (!session) return { error: 'Not authenticated', session: null }
 
-  const profile = session.profile as { role?: string; is_active?: boolean } | null
+  const profile = session.profile as {
+    role?: string
+    is_active?: boolean
+    agency_id?: string | null
+  } | null
   const role = profile?.role
 
   // getSession has already rejected inactive profiles.
@@ -29,8 +33,10 @@ export async function requirePlatformStaffOrAgencyRole(agencyId: string) {
 
   // Agency-level check: read from pre-loaded session roles (no DB query)
   const hasAccess = session.agencyRoles?.some(
-    r =>
+    (r) =>
       r.agency_id === agencyId &&
+      profile?.agency_id === agencyId &&
+      r.role === role &&
       (AGENCY_ROLES as readonly string[]).includes(r.role) &&
       (ACTIVE_STATUSES as readonly string[]).includes(r.status)
   )

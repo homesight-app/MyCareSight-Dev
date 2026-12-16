@@ -1,5 +1,11 @@
 # HIPAA Compliance Log
 
+### Operator-reported Development 064/065 migration completion - 2026-12-16
+
+- The operator reported successful cleanup and supplied normal runner output for Development: 064/065 were pending at 26 ledger rows, then applied with committed verifier evidence; final status shows 28 ledger rows, no pending migrations, no checksum mismatches and the legacy baseline recorded. This establishes operator-reported Development migration completion and supersedes the earlier pending status for this environment. Separate cleanup audit counts were not supplied in this follow-up; no independent live database inspection occurred.
+- Development's managed database gate is satisfied. Retain recovery branch `br-small-leaf-ak7qhgeq` and the prepared repair files. UAT, staging and Production require their own preflight, reviewed data handling where necessary and normal target-verified migration receipts. The Development-only synthetic archive must not be reused there. Agency isolation, credential switching, duplicate refusal and table/editor behavior still require operator frontend acceptance before promotion.
+- This follow-up updates this log and the person-integrity runbook only. No SQL, ledger, application code, permissions, environment settings, push or deployment was changed by the agent. Existing focused/test/build evidence retains its scope; no application tests were repeated for documentation-only evidence recording. Supports 45 CFR 164.312(a)(1), (b) and (c)(1) through factual target-specific change/audit evidence and retained recovery guidance.
+
 ### Prepare scoped synthetic Development contact archival - 2026-12-15
 
 - **Prepared operator files:** The operator supplied recovery branch ID `br-small-leaf-ak7qhgeq`. Generated the ignored local preview/apply SQL files from the previously supplied eight-record diagnostic. Offline checks confirmed exact regeneration, the same repair UUID, regular Development target guard and no ledger inserts. Backup existence, parentage and retention are operator-provided and were not independently inspected. No environment settings were loaded, database connection opened, SQL executed or migration applied. Prior 35-test/type/lint/manifest results retain their scope; this generation-only follow-up did not change the generator or migration files.

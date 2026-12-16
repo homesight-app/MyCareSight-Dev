@@ -4,6 +4,13 @@ Changes are on `fix/agency-user-management-isolation`. All fixtures are syntheti
 The agent inspected only regular Development schema metadata. No live repair,
 migration apply, Production connection, merge or deployment was performed.
 
+On 2026-12-16 the operator reported successful Development cleanup and supplied
+runner output showing 064/065 applied with committed verifier evidence. Final
+Development status: 28 ledger rows, no pending migrations, no checksum mismatches
+and the legacy baseline recorded. This is operator-provided evidence, not an
+independent agent database inspection. Hosted acceptance and each higher
+environment's preflight/receipts remain outstanding; retain the recovery branch.
+
 ## Behavior
 
 - Email comparison trims surrounding spaces and ignores case within each agency.

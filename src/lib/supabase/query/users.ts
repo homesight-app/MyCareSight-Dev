@@ -1,5 +1,7 @@
 import { approvedProjection } from '@/lib/database-projection'
 import sql from '@/db'
+import { withAgencyStaffAccess } from '@/lib/repositories/agency-staff-access'
+import {caregiverListSortSchema} from '@/lib/schemas/caregiver-directory'
 import type { PatientDocument } from './patients'
 import { normalizeDatabaseRow, normalizeDatabaseRows } from '@/lib/database-date-contract'
 
@@ -311,43 +313,77 @@ export interface GetStaffMembersPaginatedOpts {
   search?: string
   status?: string
   role?: string
+  sortKey?:string
+  sortDir?:string
 }
 
 /** Paginated, filtered staff members for an agency. */
-export async function getStaffMembersByAgencyIdPaginated(agencyId: string, opts?: GetStaffMembersPaginatedOpts) {
+export async function getStaffMembersByAgencyIdPaginated(
+  agencyId: string,
+  opts?: GetStaffMembersPaginatedOpts
+) {
   try {
-    const page     = opts?.page     ?? 0
-    const pageSize = opts?.pageSize ?? 50
-    const offset   = page * pageSize
+    return await withAgencyStaffAccess(agencyId, async (actor) => {
+      const page = Math.max(0, Math.min(1000000, Math.trunc(opts?.page || 0)))
+      const pageSize = Math.max(
+        1,
+        Math.min(50, Math.trunc(opts?.pageSize || 50))
+      )
+      const offset = page * pageSize
+      const sort=caregiverListSortSchema.parse({sortKey:opts?.sortKey,sortDir:opts?.sortDir})
+      const order={created_at:sql`created_at`,name:sql`concat(first_name,' ',last_name)`,role:sql`coalesce(nullif(job_title,''),role)`,
+        email:sql`email`,phone:sql`phone`,status:sql`status`}[sort.sortKey]
+      const direction=sort.sortDir==='asc'?sql`ASC`:sql`DESC`
 
-    const searchFrag = opts?.search?.trim()
-      ? sql`AND (first_name ILIKE ${'%' + opts.search.trim() + '%'} OR last_name ILIKE ${'%' + opts.search.trim() + '%'} OR email ILIKE ${'%' + opts.search.trim() + '%'} OR employee_id ILIKE ${'%' + opts.search.trim() + '%'})`
-      : sql``
-    const statusFrag = opts?.status && opts.status !== 'all' ? sql`AND status = ${opts.status}` : sql``
-    const roleFrag   = opts?.role   && opts.role   !== 'all' ? sql`AND role = ${opts.role}`     : sql``
+      const searchFrag = opts?.search?.trim()
+        ? sql`AND (first_name ILIKE ${'%' + opts.search.trim() + '%'} OR last_name ILIKE ${'%' + opts.search.trim() + '%'} OR email ILIKE ${'%' + opts.search.trim() + '%'} OR employee_id ILIKE ${'%' + opts.search.trim() + '%'})`
+        : sql``
+      const statusFrag =
+        opts?.status && opts.status !== 'all'
+          ? sql`AND status = ${opts.status}`
+          : sql``
+      const roleFrag =
+        opts?.role && opts.role !== 'all' ? sql`AND role = ${opts.role}` : sql``
 
-    const [dataRows, countRows] = await Promise.all([
-      sql`
+      const [dataRows, countRows] = await Promise.all([
+        sql`
         SELECT * FROM caregiver_members
         WHERE agency_id = ${agencyId}
         ${searchFrag} ${statusFrag} ${roleFrag}
-        ORDER BY created_at DESC
+        ORDER BY ${order} ${direction} NULLS LAST, id ${direction}
         LIMIT ${pageSize} OFFSET ${offset}
       `,
-      sql`
+        sql`
         SELECT COUNT(*)::int AS count FROM caregiver_members
         WHERE agency_id = ${agencyId}
         ${searchFrag} ${statusFrag} ${roleFrag}
       `,
-    ])
+      ])
 
-    return {
-      data:  normalizeDatabaseRows(dataRows, PERSON_TEMPORAL_CONTRACT) as unknown as any[],
-      count: countRows[0]?.count ?? 0,
-      error: null,
-    }
+      await sql`INSERT INTO public.audit_log(agency_id,table_name,record_id,action,performed_by_user_id,details)
+      VALUES(${agencyId}::uuid,'caregiver_members',NULL,'READ',${actor.id}::uuid,
+        '{"operation":"read_agency_caregiver_list"}'::jsonb)`
+      return {
+        data: normalizeDatabaseRows(
+          dataRows,
+          PERSON_TEMPORAL_CONTRACT
+        ) as unknown as any[],
+        count: countRows[0]?.count ?? 0,
+        error: null,
+      }
+    })
   } catch (err) {
-    return { data: [], count: 0, error: { message: err instanceof Error ? err.message : String(err), code: '', details: '', hint: '', name: 'Error' } }
+    return {
+      data: [],
+      count: 0,
+      error: {
+        message: 'Unable to load agency caregivers.',
+        code: '',
+        details: '',
+        hint: '',
+        name: 'Error',
+      },
+    }
   }
 }
 

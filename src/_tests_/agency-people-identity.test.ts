@@ -2,6 +2,7 @@
 import sql from '@/db'
 import { getPeopleForAgency } from '@/app/actions/agency-people'
 import { requirePlatformStaffOrAgencyRole } from '@/lib/permissions'
+import { withAgencyStaffAccess } from '@/lib/repositories/agency-staff-access'
 import {
   getAgencyKeyStaff,
   getAgencyAdmins,
@@ -12,6 +13,9 @@ jest.mock('@/db', () => ({ __esModule: true, default: jest.fn() }))
 jest.mock('@/lib/permissions', () => ({
   requirePlatformStaffOrAgencyRole: jest.fn(),
 }))
+jest.mock('@/lib/repositories/agency-staff-access', () => ({
+  withAgencyStaffAccess: jest.fn(),
+}))
 jest.mock('@/lib/supabase/query/agency-people', () => ({
   getAgencyKeyStaff: jest.fn(),
   getAgencyAdmins: jest.fn(),
@@ -21,6 +25,11 @@ const ID = 'a6000000-0000-4000-8000-000000000002',
   AGENCY = 'a6000000-0000-4000-8000-000000000003'
 beforeEach(() => {
   jest.clearAllMocks()
+  jest
+    .mocked(withAgencyStaffAccess)
+    .mockImplementation(async (agencyId, run) =>
+      run({ id: ID, role: 'company_owner', agencyId })
+    )
   jest.mocked(requirePlatformStaffOrAgencyRole).mockResolvedValue({
     error: null,
     session: {
@@ -81,6 +90,7 @@ beforeEach(() => {
               email: 'current@example.invalid',
               phone: null,
               is_active: true,
+              role:'company_owner',
             },
           ]
         : []
@@ -99,12 +109,7 @@ test('linked People entries project one account identity while unlinked contacts
     contact_email: 'current@example.invalid',
     contact_phone: null,
   })
-  expect(result.coordinators[0]).toMatchObject({
-    first_name: 'Current',
-    last_name: 'Account',
-    email: 'current@example.invalid',
-    phone: null,
-  })
+  expect(result.coordinators).toEqual([])
   expect(result.keyStaff[1]).toMatchObject({
     full_legal_name: 'Independent Contact',
     telephone: '2025550101',
@@ -126,6 +131,7 @@ test('linked People entries project one account identity while unlinked contacts
   ).not.toContain('Current Account')
 })
 test('an unauthorized directory request cannot fetch account identities or private details', async () => {
+  jest.mocked(withAgencyStaffAccess).mockRejectedValueOnce(new Error('Forbidden'))
   jest
     .mocked(requirePlatformStaffOrAgencyRole)
     .mockResolvedValue({ error: 'Forbidden', session: null } as Awaited<

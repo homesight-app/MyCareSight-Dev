@@ -10,6 +10,9 @@ import { sendOnboardingLinkEmail } from '@/lib/email'
 import { formatDate } from '@/lib/format-date'
 import { encryptSSNWithMetadata, ssnToLast4 } from '@/lib/ssn-crypto'
 import sql from '@/db'
+import {withAgencyStaffAccess} from '@/lib/repositories/agency-staff-access'
+import {assertPersonEmailAvailable,personEmailConflict,DUPLICATE_PERSON_EMAIL} from '@/lib/repositories/agency-person-email'
+import {agencyPersonContactCreateSchema} from '@/lib/schemas/agency-person'
 
 const keyStaffEntrySchema = z.object({
   full_legal_name: z.string().optional(),
@@ -191,35 +194,41 @@ export async function submitOnboardingForm(tokenValue: string, formData: Onboard
 
     await sql`UPDATE agencies SET ${sql(agencyPayload)} WHERE id = ${agencyId}`
 
-    // Upsert officer key staff (single row per role)
+    // Existing email identities may occupy several officer role slots.
     if (data.key_staff) {
       for (const [role, staffData] of Object.entries(data.key_staff)) {
         const hasAnyData = staffData.full_legal_name?.trim() || staffData.telephone?.trim() || staffData.email?.trim()
         if (!hasAnyData) continue
-        await q.upsertKeyStaffMember(agencyId, role, {
+        const saved=await q.upsertKeyStaffMember(agencyId, role, {
           full_legal_name: staffData.full_legal_name?.trim() || null,
           telephone: staffData.telephone?.trim() || null,
           email: staffData.email?.trim() || null,
         })
+        if(saved.error) return {error:personEmailConflict(saved.error)?DUPLICATE_PERSON_EMAIL:'Unable to save an agency person. Review the existing person record.',data:null}
       }
     }
 
     // Insert member/owner rows (multiple allowed — deactivate old ones first, then insert fresh)
     if (data.member_owners && data.member_owners.length > 0) {
       await sql`
-        UPDATE agency_key_staff
-        SET status = 'inactive', updated_at = ${new Date().toISOString()}
-        WHERE agency_id = ${agencyId} AND officer_role = 'member_owner' AND status = 'active'
+        WITH previous AS (SELECT id,ARRAY(SELECT DISTINCT r FROM unnest(officer_roles||ARRAY[officer_role]) r
+          WHERE r<>'member_owner' AND r<>'') AS remaining FROM agency_key_staff
+          WHERE agency_id=${agencyId} AND status='active' AND (officer_role='member_owner' OR 'member_owner'=ANY(officer_roles)))
+        UPDATE agency_key_staff s SET status=CASE WHEN cardinality(p.remaining)>0 THEN 'active' ELSE 'inactive' END,
+          officer_roles=CASE WHEN cardinality(p.remaining)>0 THEN p.remaining ELSE ARRAY['member_owner'] END,
+          officer_role=coalesce(p.remaining[1],'member_owner'),updated_at=now() FROM previous p WHERE s.id=p.id
       `
 
       for (const owner of data.member_owners) {
         const hasAnyData = owner.full_legal_name?.trim() || owner.telephone?.trim() || owner.email?.trim()
         if (!hasAnyData) continue
-        await q.insertKeyStaffMember(agencyId, 'member_owner', {
+        const saveOwner=owner.email?.trim()?q.upsertKeyStaffMember:q.insertKeyStaffMember
+        const saved=await saveOwner(agencyId, 'member_owner', {
           full_legal_name: owner.full_legal_name?.trim() || null,
           telephone: owner.telephone?.trim() || null,
           email: owner.email?.trim() || null,
         })
+        if(saved.error) return {error:personEmailConflict(saved.error)?DUPLICATE_PERSON_EMAIL:'Unable to save an agency owner. Review the existing person record.',data:null}
       }
     }
 
@@ -261,7 +270,9 @@ export async function saveKeyStaffAdmin(
   try {
     const existingResult = await q.getKeyStaffByAgencyId(agencyId)
     if (existingResult.error) return { error: existingResult.error.message, data: null }
-    const existing = existingResult.data?.find(staff => staff.officer_role === officerRole)
+    const normalizedEmail=payload.email?.trim().toLowerCase()
+    const existing = existingResult.data?.find(staff=>normalizedEmail&&staff.email?.trim().toLowerCase()===normalizedEmail)
+      ?? existingResult.data?.find(staff => staff.officer_role === officerRole || staff.officer_roles.includes(officerRole))
     const recordId = existing?.id ?? randomUUID()
     const clean: Record<string, unknown> = {
       full_legal_name: payload.full_legal_name?.trim() || null,
@@ -312,27 +323,44 @@ export async function saveKeyStaffAdmin(
   }
 }
 
-export async function removeKeyStaff(agencyId: string, staffId: string) {
-  const { error: authErr, session } = await requirePlatformStaffOrAgencyRole(agencyId)
-  if (authErr || !session) return { error: authErr ?? 'Forbidden', data: null }
-
+export async function removeKeyStaff(agencyId: string, staffId: string, officerRole?:'member_owner') {
   try {
-    const { error } = await q.deactivateKeyStaffById(staffId)
-    if (error) return { error: error.message, data: null }
+    return await withAgencyStaffAccess(agencyId, async (actor) => {
 
-    await q.insertAuditLog({
-      agency_id: agencyId,
-      table_name: 'agency_key_staff',
-      record_id: staffId,
-      action: 'DEACTIVATE_KEY_STAFF',
-      performed_by_user_id: session.user.id,
-      details: {},
+      try {
+        if(officerRole==='member_owner') {
+          const removed=await sql`WITH previous AS(SELECT id,ARRAY(SELECT DISTINCT r FROM unnest(officer_roles||ARRAY[officer_role]) r
+            WHERE r<>'member_owner' AND r<>'') remaining FROM public.agency_key_staff WHERE id=${staffId}::uuid
+              AND agency_id=${agencyId}::uuid AND status='active' AND (officer_role='member_owner' OR 'member_owner'=ANY(officer_roles)) FOR UPDATE)
+            UPDATE public.agency_key_staff s SET officer_roles=CASE WHEN cardinality(p.remaining)>0 THEN p.remaining ELSE ARRAY['member_owner'] END,
+              officer_role=coalesce(p.remaining[1],'member_owner'),status=CASE WHEN cardinality(p.remaining)>0 THEN 'active' ELSE 'inactive' END,
+              updated_at=now() FROM previous p WHERE s.id=p.id RETURNING s.id`
+          if(removed.length!==1) return {error:'Agency owner not found.',data:null}
+        } else {
+          if(officerRole!==undefined) return {error:'Invalid officer role.',data:null}
+          const { error } = await q.deactivateKeyStaffById(staffId, agencyId)
+          if (error) return { error: error.message, data: null }
+        }
+
+        const audit = await q.insertAuditLog({
+          agency_id: agencyId,
+          table_name: 'agency_key_staff',
+          record_id: staffId,
+          action: officerRole?'REMOVE_OFFICER_ROLE':'DEACTIVATE_KEY_STAFF',
+          performed_by_user_id: actor.id,
+          details: officerRole?{officer_role:officerRole}:{},
+        })
+
+        if (audit.error) throw new Error('Audit write failed')
+
+        revalidateAgencyDetailPages(agencyId)
+        return { error: null, data: { success: true } }
+      } catch {
+        throw new Error('Agency person update failed')
+      }
     })
-
-    revalidateAgencyDetailPages(agencyId)
-    return { error: null, data: { success: true } }
-  } catch (err: unknown) {
-    return { error: err instanceof Error ? err.message : 'Failed to remove key staff', data: null }
+  } catch {
+    return { error: 'Unable to change this agency person.', data: null }
   }
 }
 
@@ -352,54 +380,68 @@ export async function updateMemberOwner(
     home_address_zip?: string
   }
 ) {
-  const { error: authErr, session } = await requirePlatformStaffOrAgencyRole(agencyId)
-  if (authErr || !session) return { error: authErr ?? 'Forbidden', data: null }
-  if (session.profile?.role !== 'admin' && session.profile?.role !== 'company_owner') {
-    return { error: 'Forbidden', data: null }
-  }
-
   try {
-    const clean: Record<string, unknown> = {
-      full_legal_name: payload.full_legal_name?.trim() || null,
-      telephone: payload.telephone?.trim() || null,
-      email: payload.email?.trim() || null,
-      ownership_percentage: payload.ownership_percentage?.trim() || null,
-      date_of_birth: payload.date_of_birth || null,
-      home_address_street: payload.home_address_street?.trim() || null,
-      home_address_city: payload.home_address_city?.trim() || null,
-      home_address_state: payload.home_address_state?.trim() || null,
-      home_address_zip: payload.home_address_zip?.trim() || null,
-    }
+    return await withAgencyStaffAccess(agencyId, async (actor) => {
 
-    const rawSsn = payload.ssn?.replace(/\D/g, '')
-    if (rawSsn && rawSsn.length !== 9) return { error: 'Enter a valid 9-digit SSN', data: null }
-    if (rawSsn) {
-      const encrypted = await encryptSSNWithMetadata(rawSsn, {
-        agencyId,
-        recordId: staffId,
-        field: 'key_staff_ssn',
-      })
-      clean.ssn_encrypted = encrypted.ciphertext
-      clean.ssn_last4 = ssnToLast4(rawSsn)
-      clean.ssn_key_id = encrypted.keyId
-    }
+      if (actor.role !== 'admin' && actor.role !== 'company_owner') {
+        return { error: 'Forbidden', data: null }
+      }
 
-    const { data, error } = await q.updateKeyStaffById(staffId, clean)
-    if (error) return { error: error.message, data: null }
+      try {
+        const clean: Record<string, unknown> = {
+          full_legal_name: payload.full_legal_name?.trim() || null,
+          telephone: payload.telephone?.trim() || null,
+          email: payload.email?.trim() || null,
+          ownership_percentage: payload.ownership_percentage?.trim() || null,
+          date_of_birth: payload.date_of_birth || null,
+          home_address_street: payload.home_address_street?.trim() || null,
+          home_address_city: payload.home_address_city?.trim() || null,
+          home_address_state: payload.home_address_state?.trim() || null,
+          home_address_zip: payload.home_address_zip?.trim() || null,
+        }
 
-    await q.insertAuditLog({
-      agency_id: agencyId,
-      table_name: 'agency_key_staff',
-      record_id: staffId,
-      action: 'UPDATE_KEY_STAFF',
-      performed_by_user_id: session.user.id,
-      details: { changed_fields: Object.keys(payload).filter(k => k !== 'ssn') },
+        const rawSsn = payload.ssn?.replace(/\D/g, '')
+        if (rawSsn && rawSsn.length !== 9)
+          return { error: 'Enter a valid 9-digit SSN', data: null }
+        if (rawSsn) {
+          const encrypted = await encryptSSNWithMetadata(rawSsn, {
+            agencyId,
+            recordId: staffId,
+            field: 'key_staff_ssn',
+          })
+          clean.ssn_encrypted = encrypted.ciphertext
+          clean.ssn_last4 = ssnToLast4(rawSsn)
+          clean.ssn_key_id = encrypted.keyId
+        }
+
+        const { data, error } = await q.updateKeyStaffById(
+          staffId,
+          clean,
+          agencyId
+        )
+        if (error) return { error: error.message, data: null }
+
+        const audit = await q.insertAuditLog({
+          agency_id: agencyId,
+          table_name: 'agency_key_staff',
+          record_id: staffId,
+          action: 'UPDATE_KEY_STAFF',
+          performed_by_user_id: actor.id,
+          details: {
+            changed_fields: Object.keys(payload).filter((k) => k !== 'ssn'),
+          },
+        })
+
+        if (audit.error) throw new Error('Audit write failed')
+
+        revalidateAgencyDetailPages(agencyId)
+        return { error: null, data }
+      } catch {
+        throw new Error('Agency person update failed')
+      }
     })
-
-    revalidateAgencyDetailPages(agencyId)
-    return { error: null, data }
-  } catch (err: unknown) {
-    return { error: err instanceof Error ? err.message : 'Failed to update member/owner', data: null }
+  } catch {
+    return { error: 'Unable to change this agency person.', data: null }
   }
 }
 
@@ -474,33 +516,60 @@ export async function addMemberOwner(
 export async function updateKeyStaffById(
   agencyId: string,
   staffId: string,
-  data: { full_legal_name?: string; telephone?: string; email?: string; officer_role?: string; officer_roles?: string[] }
+  data: {
+    full_legal_name?: string
+    telephone?: string
+    email?: string
+    officer_role?: string
+    officer_roles?: string[]
+  }
 ): Promise<{ error: string | null }> {
-  const { error: authErr, session } = await requirePlatformStaffOrAgencyRole(agencyId)
-  if (authErr || !session) return { error: authErr ?? 'Forbidden' }
-
   try {
-    await sql`
+    return await withAgencyStaffAccess(agencyId, async (actor) => {
+
+      const allowed = new Set([
+        'full_legal_name',
+        'telephone',
+        'email',
+        'officer_role',
+        'officer_roles',
+      ])
+      if (Object.keys(data).some((key) => !allowed.has(key)))
+        return { error: 'Invalid person fields.' }
+      try {
+        const changed = await sql`
       UPDATE agency_key_staff
       SET ${sql({ ...data, updated_at: new Date().toISOString() })}
-      WHERE id = ${staffId} AND agency_id = ${agencyId}
+      WHERE id = ${staffId} AND agency_id = ${agencyId} RETURNING id
     `
-  } catch (err: unknown) {
-    return { error: err instanceof Error ? err.message : 'Failed to update key staff' }
+        if (changed.length !== 1) return { error: 'Agency person not found.' }
+      } catch (err: unknown) {
+        return {
+          error:
+            err instanceof Error ? err.message : 'Failed to update key staff',
+        }
+      }
+
+      const changedFields = Object.keys(data).filter(
+        (k) => data[k as keyof typeof data] !== undefined
+      )
+      const audit = await q.insertAuditLog({
+        agency_id: agencyId,
+        table_name: 'agency_key_staff',
+        record_id: staffId,
+        action: 'UPDATE_KEY_STAFF',
+        performed_by_user_id: actor.id,
+        details: { changed_fields: changedFields },
+      })
+
+      if (audit.error) throw new Error('Audit write failed')
+
+      revalidateAgencyDetailPages(agencyId)
+      return { error: null }
+    })
+  } catch {
+    return { error: 'Unable to change this agency person.' }
   }
-
-  const changedFields = Object.keys(data).filter(k => data[k as keyof typeof data] !== undefined)
-  await q.insertAuditLog({
-    agency_id: agencyId,
-    table_name: 'agency_key_staff',
-    record_id: staffId,
-    action: 'UPDATE_KEY_STAFF',
-    performed_by_user_id: session.user.id,
-    details: { changed_fields: changedFields },
-  })
-
-  revalidateAgencyDetailPages(agencyId)
-  return { error: null }
 }
 
 export async function addKeyStaffWithRoles(
@@ -514,14 +583,29 @@ export async function addKeyStaffWithRoles(
     user_profile_id?: string
   }
 ): Promise<{ error: string | null; data: { id: string } | null }> {
-  const { error: authErr, session } = await requirePlatformStaffOrAgencyRole(agencyId)
-  if (authErr || !session) return { error: authErr ?? 'Forbidden', data: null }
-
-  if (!payload.officer_roles.length) return { error: 'At least one officer role is required', data: null }
-
+  const parsed=agencyPersonContactCreateSchema.safeParse(payload)
+  if(!parsed.success) return {error:parsed.error.issues[0]?.message??'Check person details.',data:null}
+  payload=parsed.data
   try {
-    const primaryRole = payload.officer_roles[0]
-    const [inserted] = await sql<{ id: string }[]>`
+    return await withAgencyStaffAccess(agencyId, async (actor) => {
+
+      if (!payload.officer_roles.length)
+        return { error: 'At least one officer role is required', data: null }
+
+      try {
+        if (payload.user_profile_id) {
+          const [account] =
+            await sql`SELECT id FROM public.user_profiles WHERE id=${payload.user_profile_id}::uuid
+        AND agency_id=${agencyId}::uuid AND role IN ('company_owner','care_coordinator','staff_member')`
+          if (!account)
+            return {
+              error: 'The account does not belong to this agency.',
+              data: null,
+            }
+        }
+        await assertPersonEmailAvailable(agencyId,payload.email,null,payload.user_profile_id)
+        const primaryRole = payload.officer_roles[0]
+        const [inserted] = await sql<{ id: string }[]>`
       INSERT INTO agency_key_staff
         (agency_id, officer_role, officer_roles, full_legal_name, telephone, email, ownership_percentage, user_profile_id)
       VALUES
@@ -531,18 +615,26 @@ export async function addKeyStaffWithRoles(
       RETURNING id
     `
 
-    await q.insertAuditLog({
-      agency_id: agencyId,
-      table_name: 'agency_key_staff',
-      record_id: inserted?.id ?? null,
-      action: 'CREATE_KEY_STAFF',
-      performed_by_user_id: session.user.id,
-      details: { officer_roles: payload.officer_roles },
-    })
+        const audit = await q.insertAuditLog({
+          agency_id: agencyId,
+          table_name: 'agency_key_staff',
+          record_id: inserted?.id ?? null,
+          action: 'CREATE_KEY_STAFF',
+          performed_by_user_id: actor.id,
+          details: { officer_roles: payload.officer_roles },
+        })
 
-    revalidateAgencyDetailPages(agencyId)
-    return { error: null, data: inserted ? { id: inserted.id } : null }
-  } catch (err: unknown) {
-    return { error: err instanceof Error ? err.message : 'Failed to add key staff', data: null }
+        if (audit.error) throw new Error('Audit write failed')
+
+        revalidateAgencyDetailPages(agencyId)
+        return { error: null, data: inserted ? { id: inserted.id } : null }
+      } catch (error) {
+        if(personEmailConflict(error)) throw error
+        throw new Error('Agency person update failed')
+      }
+    })
+  } catch (error) {
+    if(personEmailConflict(error)) return {error:DUPLICATE_PERSON_EMAIL,data:null}
+    return { error: 'Unable to change this agency person.', data: null }
   }
 }

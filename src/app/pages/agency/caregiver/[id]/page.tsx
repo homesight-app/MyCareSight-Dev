@@ -4,6 +4,7 @@ import { readCaregiverPayRates } from '@/lib/repositories/caregiver-pay-rates'
 import * as q from '@/lib/supabase/query'
 import CaregiverProfileContent from '@/components/CaregiverProfileContent'
 import { withUserContext } from '@/db'
+import { withAgencyStaffAccess } from '@/lib/repositories/agency-staff-access'
 
 export default async function CaregiverProfilePage({
   params,
@@ -22,7 +23,13 @@ export default async function CaregiverProfilePage({
   const agencyId = (session!.profile as { agency_id?: string | null } | null)?.agency_id ?? null
   if (!agencyId) redirect('/pages/agency/caregiver')
 
-  const { data: staff, error: staffError } = await q.getStaffMemberByIdAndAgencyId(staffId, agencyId)
+  let staffResult
+  try {
+    staffResult = await withAgencyStaffAccess(agencyId, () => q.getStaffMemberByIdAndAgencyId(staffId, agencyId))
+  } catch {
+    redirect('/pages/agency/caregiver')
+  }
+  const { data: staff, error: staffError } = staffResult
 
   if (staffError || !staff) redirect('/pages/agency/caregiver')
 

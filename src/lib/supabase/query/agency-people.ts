@@ -18,10 +18,10 @@ export async function getAgencyKeyStaff(agencyId: string) {
 export async function getAgencyAdmins(agencyId: string) {
   try {
     const rows = await sql`
-      SELECT id, user_id, contact_name, contact_email, contact_phone, status
+      SELECT DISTINCT ON(coalesce(user_id,id)) id, user_id, contact_name, contact_email, contact_phone, status
       FROM agency_admins
       WHERE agency_id = ${agencyId}
-      ORDER BY contact_name ASC
+      ORDER BY coalesce(user_id,id),(status='active') DESC NULLS LAST,id
     `
     return { data: rows as unknown as any[], error: null }
   } catch (err) {
@@ -32,10 +32,10 @@ export async function getAgencyAdmins(agencyId: string) {
 export async function getAgencyCareCoordinators(agencyId: string) {
   try {
     const rows = await sql`
-      SELECT id, user_id, first_name, last_name, email, status
+      SELECT DISTINCT ON(coalesce(user_id,id)) id, user_id, first_name, last_name, email, status
       FROM care_coordinators
       WHERE agency_id = ${agencyId}
-      ORDER BY first_name ASC
+      ORDER BY coalesce(user_id,id),(status='active') DESC NULLS LAST,id
     `
     return { data: rows as unknown as any[], error: null }
   } catch (err) {

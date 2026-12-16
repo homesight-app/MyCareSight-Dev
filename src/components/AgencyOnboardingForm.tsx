@@ -8,6 +8,7 @@ import { isValidUSPhone, isValidEmail, PHONE_ERROR, EMAIL_ERROR } from '@/lib/va
 import PhoneInput from '@/components/ui/PhoneInput'
 import EmailInput from '@/components/ui/EmailInput'
 import { showValidationToast } from '@/lib/form-validation-toast'
+import {officerRoleRows} from '@/lib/constants/agency-people'
 
 const ENTITY_TYPES = ['LLC','S Corporation','C Corporation','Partnership','Sole Proprietorship','Non-profit']
 
@@ -46,7 +47,7 @@ interface MemberOwnerEntry {
 interface AgencyOnboardingFormProps {
   tokenValue: string
   agency: Record<string, unknown> | null
-  keyStaff: Array<{ officer_role: string; full_legal_name: string | null; telephone: string | null; email: string | null }>
+  keyStaff: Array<{ officer_role: string; officer_roles?:string[]; full_legal_name: string | null; telephone: string | null; email: string | null }>
 }
 
 function buildInitialKeyStaff(
@@ -54,7 +55,7 @@ function buildInitialKeyStaff(
 ): Record<OfficerRoleKey, KeyStaffFormEntry> {
   const initial: Record<string, KeyStaffFormEntry> = {}
   for (const r of OFFICER_ROLES) {
-    const existing = keyStaff.find(s => s.officer_role === r.key)
+    const existing = officerRoleRows(keyStaff).find(s => s.officer_role === r.key)
     initial[r.key] = {
       full_legal_name: existing?.full_legal_name ?? '',
       telephone: existing?.telephone ?? '',
@@ -67,7 +68,7 @@ function buildInitialKeyStaff(
 function buildInitialMemberOwners(
   keyStaff: AgencyOnboardingFormProps['keyStaff']
 ): MemberOwnerEntry[] {
-  const owners = keyStaff.filter(s => s.officer_role === 'member_owner')
+  const owners = officerRoleRows(keyStaff).filter(s => s.officer_role === 'member_owner')
   if (owners.length === 0) return [{ full_legal_name: '', telephone: '', email: '' }]
   return owners.map(o => ({
     full_legal_name: o.full_legal_name ?? '',

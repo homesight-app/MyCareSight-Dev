@@ -1,13 +1,11 @@
 'use client'
 
 import { useState, useEffect, useCallback, useRef } from 'react'
-import { UserPlus, RefreshCw, Loader2 } from 'lucide-react'
+import DataTable from '@/components/ui/DataTable'
 import Modal from './Modal'
 import ResetPasswordModal from './ResetPasswordModal'
-import RecordActionsMenu from '@/components/ui/RecordActionsMenu'
-import SortableColumnHeader from '@/components/ui/SortableColumnHeader'
-import TablePagination from '@/components/ui/TablePagination'
 import { useTableState } from '@/hooks/useTableState'
+import {caregiverDirectorySchema} from '@/lib/schemas/caregiver-directory'
 import Button from '@/components/ui/PrimaryButton'
 import StatusBadge from '@/components/ui/StatusBadge'
 import PersonnelDetailsModal from './PersonnelDetailsModal'
@@ -187,7 +185,11 @@ export default function AgencyCaregiversTab({
   const [togglingId, setTogglingId] = useState<string | null>(null)
 
   const [showAdd, setShowAdd] = useState(false)
-  const [addForm, setAddForm] = useState({ firstName: '', lastName: '', email: '' })
+  const [addForm, setAddForm] = useState({
+    firstName: '',
+    lastName: '',
+    email: '',
+  })
   const [adding, setAdding] = useState(false)
   const [addError, setAddError] = useState<string | null>(null)
 
@@ -199,6 +201,13 @@ export default function AgencyCaregiversTab({
   const [editJobTitle, setEditJobTitle] = useState('')
   const [savingEdit, setSavingEdit] = useState(false)
   const [editError, setEditError] = useState<string | null>(null)
+  useEffect(() => {
+    setSettingsCg(null)
+    setPersonnelCg(null)
+    setShowAdd(false)
+    setEditError(null)
+    setAddError(null)
+  }, [agencyId])
 
   const {
     search,
@@ -214,6 +223,17 @@ export default function AgencyCaregiversTab({
   })
 
   const [debouncedSearch, setDebouncedSearch] = useState(search)
+  const requestKey = JSON.stringify([
+    agencyId,
+    tab,
+    page,
+    debouncedSearch,
+    sort,
+  ])
+  const [loadedKey, setLoadedKey] = useState('')
+  const pending = useRef(
+    new Map<string, ReturnType<typeof getAgencyCaregiverDirectory>>()
+  )
   const generation = useRef(0)
   useEffect(() => {
     const timer = setTimeout(() => setDebouncedSearch(search), 400)
@@ -225,16 +245,23 @@ export default function AgencyCaregiversTab({
     setLoading(true)
     setFetchError(null)
     try {
-      const result = await getAgencyCaregiverDirectory(agencyId, {
-        status: tab,
-        page,
-        search: debouncedSearch,
-        sortKey: sort?.key === 'role' ? 'role' : 'name',
-        sortDir: sort?.dir ?? 'asc',
-      })
+      let work = pending.current.get(requestKey)
+      if (!work) {
+        work = getAgencyCaregiverDirectory(agencyId, {
+          status: tab,
+          page,
+          search: debouncedSearch,
+          sortKey: caregiverDirectorySchema.shape.sortKey.parse(sort?.key),
+          sortDir: sort?.dir ?? 'asc',
+        })
+        pending.current.set(requestKey, work)
+      }
+      const result = await work
       if (request !== generation.current) return
+      setLoadedKey(requestKey)
       if (result.error || !result.data) {
         setRows([])
+        setLoadedKey(requestKey)
         setFetchError(result.error ?? 'Unable to load caregivers.')
         return
       }
@@ -245,9 +272,11 @@ export default function AgencyCaregiversTab({
     } catch {
       if (request === generation.current) {
         setRows([])
+        setLoadedKey(requestKey)
         setFetchError('Unable to load caregivers.')
       }
     } finally {
+      pending.current.delete(requestKey)
       if (request === generation.current) setLoading(false)
     }
   }, [
@@ -259,6 +288,7 @@ export default function AgencyCaregiversTab({
     sort?.key,
     sort?.dir,
     setPage,
+    requestKey,
   ])
   useEffect(() => {
     const requests = generation
@@ -278,7 +308,11 @@ export default function AgencyCaregiversTab({
   const handleToggle = async (cg: CaregiverRecord) => {
     setTogglingId(cg.id)
     try {
-      const result = await updateCaregiverStatus(agencyId, cg.id, cg.status === 'active' ? 'inactive' : 'active')
+      const result = await updateCaregiverStatus(
+        agencyId,
+        cg.id,
+        cg.status === 'active' ? 'inactive' : 'active'
+      )
       if (result.error) setFetchError(result.error)
       else await fetchActive()
     } finally {
@@ -287,7 +321,11 @@ export default function AgencyCaregiversTab({
   }
 
   const handleAdd = async () => {
-    if (!addForm.firstName.trim() || !addForm.lastName.trim() || !addForm.email.trim()) {
+    if (
+      !addForm.firstName.trim() ||
+      !addForm.lastName.trim() ||
+      !addForm.email.trim()
+    ) {
       setAddError('All fields are required.')
       return
     }
@@ -299,7 +337,10 @@ export default function AgencyCaregiversTab({
       email: addForm.email.trim(),
     })
     setAdding(false)
-    if (result.error) { setAddError(result.error); return }
+    if (result.error) {
+      setAddError(result.error)
+      return
+    }
     setShowAdd(false)
     setAddForm({ firstName: '', lastName: '', email: '' })
     fetchActive()
@@ -316,7 +357,10 @@ export default function AgencyCaregiversTab({
 
   const handleSaveEdit = async () => {
     if (!settingsCg) return
-    if (!editFirst.trim() || !editLast.trim()) { setEditError('First and last name are required.'); return }
+    if (!editFirst.trim() || !editLast.trim()) {
+      setEditError('First and last name are required.')
+      return
+    }
     setSavingEdit(true)
     setEditError(null)
     const result = await updateCaregiverProfile(agencyId, settingsCg.id, {
@@ -326,175 +370,177 @@ export default function AgencyCaregiversTab({
       job_title: editJobTitle.trim() || undefined,
     })
     setSavingEdit(false)
-    if (result.error) { setEditError(result.error); return }
+    if (result.error) {
+      setEditError(result.error)
+      return
+    }
     setSettingsCg(null)
     fetchActive()
   }
 
-  const isLoadingTabData = loading
   return (
     <>
-      <div className="flex flex-col sm:flex-row sm:items-center gap-3 mb-4">
-        <div className="flex items-center gap-2">
-          <div className="flex gap-1 bg-gray-100 p-1 rounded-lg">
-            <button
-              type="button"
-              onClick={() => handleTabChange('active')}
-              aria-pressed={tab === 'active'}
-              className={`px-3 py-1 text-xs font-medium rounded-md transition-colors ${tab === 'active' ? 'bg-white text-gray-900 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}
-            >
-              Active
-            </button>
-            <button
-              type="button"
-              onClick={() => handleTabChange('inactive')}
-              aria-pressed={tab === 'inactive'}
-              className={`px-3 py-1 text-xs font-medium rounded-md transition-colors ${tab === 'inactive' ? 'bg-white text-gray-900 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}
-            >
-              Inactive{inactiveCount > 0 ? ` (${inactiveCount})` : ''}
-            </button>
-          </div>
+      <div className="flex gap-1 bg-gray-100 p-1 rounded-lg w-fit mb-4">
+        {(['active', 'inactive'] as const).map((value) => (
           <button
+            key={value}
             type="button"
-            onClick={fetchActive}
-            className="inline-flex items-center gap-1.5 text-xs text-gray-500 hover:text-gray-700 transition-colors"
+            aria-pressed={tab === value}
+            onClick={() => handleTabChange(value)}
+            disabled={!!togglingId}
+            className={`px-3 py-1 text-xs font-medium rounded-md transition-colors ${tab === value ? 'bg-white text-gray-900 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}
           >
-            <RefreshCw className="w-3.5 h-3.5" />
-            Refresh
+            {value === 'active'
+              ? 'Active'
+              : `Inactive${inactiveCount > 0 ? ` (${inactiveCount})` : ''}`}
           </button>
-        </div>
-        <div className="flex items-center gap-3 sm:ml-auto">
-          <input
-            type="search"
-            value={search}
-            onChange={e => setSearch(e.target.value)}
-            placeholder="Search caregivers…"
-            className="w-48 px-3 py-1.5 text-sm border border-gray-200 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"
-          />
-          <Button
-            variant="primary"
-            type="button"
-            icon={UserPlus}
-            onClick={() => { setShowAdd(p => !p); setAddError(null) }}
-          >
-            Add Caregiver
-          </Button>
-        </div>
+        ))}
       </div>
 
       {showAdd && (
         <AddPanel
           onSave={handleAdd}
-          onCancel={() => { setShowAdd(false); setAddError(null) }}
+          onCancel={() => {
+            setShowAdd(false)
+            setAddError(null)
+          }}
           submitting={adding}
           error={addError}
         >
           <div className="grid grid-cols-2 gap-3">
-            <FieldInput label="First Name" value={addForm.firstName} onChange={v => setAddForm(p => ({ ...p, firstName: v }))} required />
-            <FieldInput label="Last Name" value={addForm.lastName} onChange={v => setAddForm(p => ({ ...p, lastName: v }))} required />
+            <FieldInput
+              label="First Name"
+              value={addForm.firstName}
+              onChange={(v) => setAddForm((p) => ({ ...p, firstName: v }))}
+              required
+            />
+            <FieldInput
+              label="Last Name"
+              value={addForm.lastName}
+              onChange={(v) => setAddForm((p) => ({ ...p, lastName: v }))}
+              required
+            />
           </div>
-          <FieldInput label="Email" type="email" value={addForm.email} onChange={v => setAddForm(p => ({ ...p, email: v }))} required />
+          <FieldInput
+            label="Email"
+            type="email"
+            value={addForm.email}
+            onChange={(v) => setAddForm((p) => ({ ...p, email: v }))}
+            required
+          />
         </AddPanel>
       )}
 
-      {fetchError && (
-        <p role="alert">
-          {fetchError}{' '}
-          <button type="button" onClick={() => void fetchActive()}>
-            Retry
-          </button>
-        </p>
-      )}
-      <div className="bg-white rounded-xl shadow-sm border border-gray-100 overflow-hidden">
-        {isLoadingTabData ? (
-          <div className="flex items-center justify-center py-16">
-            <Loader2 className="w-6 h-6 text-blue-500 animate-spin" />
-          </div>
-        ) : rows.length === 0 ? (
-          <p className="px-5 py-8 text-sm text-gray-400 italic text-center">
-            {search ? 'No caregivers match your search.' : `No ${tab} caregivers found.`}
-          </p>
-        ) : (
-          <table className="w-full">
-            <thead>
-              <tr className="border-b border-gray-100 bg-gray-50/60">
-                <th className="w-10 px-2 py-2.5" />
-                <SortableColumnHeader label="Name" sortKey="name" currentSort={sort} onSort={setSort} />
-                <SortableColumnHeader label="Role" sortKey="role" currentSort={sort} onSort={setSort} />
-                <th className="px-4 py-2.5 text-left text-xs font-semibold text-gray-500 uppercase tracking-wide">
-                  Phone
-                </th>
-                <th className="px-4 py-2.5 text-left text-xs font-semibold text-gray-500 uppercase tracking-wide">
-                  Email
-                </th>
-                <th className="px-4 py-2.5 text-left text-xs font-semibold text-gray-500 uppercase tracking-wide">
-                  Status
-                </th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-gray-50">
-              {rows.map((cg) => (
-                <tr key={cg.id} className="hover:bg-gray-50/50 transition-colors">
-                  <td className="w-10 px-2 py-3">
-                    <RecordActionsMenu
-                      label={`Actions for ${cg.first_name} ${cg.last_name}`}
-                      actions={[
-                        { label: 'Edit Caregiver', onClick: () => openSettings(cg) },
-                        {
-                          label: 'Personal & Employment Details',
-                          onClick: () => setPersonnelCg(cg),
-                          hidden: !cg.user_id,
-                        },
-                        {
-                          label: cg.status === 'active' ? 'Deactivate' : 'Activate',
-                          onClick: () => handleToggle(cg),
-                          destructive: cg.status === 'active',
-                          positive: cg.status !== 'active',
-                          hidden: togglingId === cg.id,
-                        },
-                      ]}
-                    />
-                  </td>
-                  <td className={`px-4 py-3 ${cg.status !== 'active' ? 'opacity-60' : ''}`}>
-                    <div className="flex items-center gap-2.5">
-                      <Avatar name={`${cg.first_name} ${cg.last_name}`} email={cg.email} />
-                      <span className="text-sm font-medium text-gray-900">
-                        {cg.first_name} {cg.last_name}
-                      </span>
-                    </div>
-                  </td>
-                  <td className={`px-4 py-3 text-sm text-gray-700 ${cg.status !== 'active' ? 'opacity-60' : ''}`}>
-                    {cg.job_title || cg.role}
-                  </td>
-                  <td className={`px-4 py-3 text-sm text-gray-700 ${cg.status !== 'active' ? 'opacity-60' : ''}`}>
-                    {cg.phone || '—'}
-                  </td>
-                  <td className={`px-4 py-3 text-sm text-gray-700 ${cg.status !== 'active' ? 'opacity-60' : ''}`}>
-                    {cg.email}
-                  </td>
-                  <td className="px-4 py-3">
-                    <StatusBadge status={cg.status === 'active' ? 'active' : 'inactive'} />
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-      </div>
-
-      <TablePagination
-        page={page}
-        pageSize={pageSize}
-        totalCount={totalCount}
-        onPageChange={setPage}
+      <DataTable<CaregiverRecord>
+        label="Agency caregivers"
         entityLabel="caregivers"
+        rows={rows}
+        columns={[
+          {
+            key: 'name',
+            label: 'Name',
+            sortable: true,
+            render: (cg) => (
+              <span className="flex items-center gap-2.5">
+                <Avatar
+                  name={`${cg.first_name} ${cg.last_name}`}
+                  email={cg.email}
+                />
+                <span className="text-sm font-medium text-gray-900">
+                  {cg.first_name} {cg.last_name}
+                </span>
+              </span>
+            ),
+          },
+          {
+            key: 'role',
+            label: 'Role',
+            sortable: true,
+            render: (cg) => cg.job_title || cg.role,
+          },
+          {
+            key: 'phone',
+            label: 'Phone',
+            sortable: true,
+            render: (cg) => cg.phone || '—',
+          },
+          {
+            key: 'email',
+            label: 'Email',
+            sortable: true,
+            render: (cg) => cg.email,
+          },
+          {
+            key: 'status',
+            label: 'Status',
+            sortable: true,
+            retainEmphasis: true,
+            render: (cg) => (
+              <StatusBadge
+                status={cg.status === 'active' ? 'active' : 'inactive'}
+              />
+            ),
+          },
+        ]}
+        getRowKey={(cg) => cg.id}
+        getRowLabel={(cg) => `${cg.first_name} ${cg.last_name}`}
+        pagination={{ page, pageSize, totalCount, onPageChange: setPage }}
+        search={{
+          value: search,
+          onChange: setSearch,
+          placeholder: 'Search caregivers…',
+        }}
+        sort={{ value: sort, onChange: setSort }}
+        onRefresh={fetchActive}
+        addAction={{
+          label: 'Add Caregiver',
+          onClick: () => {
+            setShowAdd((p) => !p)
+            setAddError(null)
+          },
+        }}
+        loading={
+          loading || search !== debouncedSearch || loadedKey !== requestKey
+        }
+        error={fetchError}
+        disabled={!!togglingId}
+        rowNavigation={{
+          columnKey: 'name',
+          onOpen: openSettings,
+          getLabel: (cg) => `Edit ${cg.first_name} ${cg.last_name}`,
+        }}
+        rowActions={(cg) => [
+          { label: 'Edit Caregiver', onClick: () => openSettings(cg) },
+          {
+            label: 'Personal & Employment Details',
+            onClick: () => setPersonnelCg(cg),
+            hidden: !cg.user_id,
+          },
+          {
+            label: cg.status === 'active' ? 'Deactivate' : 'Activate',
+            onClick: () => handleToggle(cg),
+            destructive: cg.status === 'active',
+            positive: cg.status !== 'active',
+          },
+        ]}
+        isRowInactive={(cg) => cg.status !== 'active'}
+        emptyMessage={
+          search
+            ? 'No caregivers match your search.'
+            : `No ${tab} caregivers found.`
+        }
       />
 
       <UserSettingsModal
         isOpen={!!settingsCg}
-        onClose={() => { setSettingsCg(null); setEditError(null) }}
+        onClose={() => {
+          setSettingsCg(null)
+          setEditError(null)
+        }}
         userId={settingsCg?.user_id ?? null}
-        name={settingsCg ? `${settingsCg.first_name} ${settingsCg.last_name}` : ''}
+        name={
+          settingsCg ? `${settingsCg.first_name} ${settingsCg.last_name}` : ''
+        }
         email={settingsCg?.email ?? ''}
         agencyId={agencyId}
         onSave={handleSaveEdit}
@@ -502,12 +548,32 @@ export default function AgencyCaregiversTab({
         saveError={editError}
       >
         <div className="grid grid-cols-2 gap-3">
-          <FieldInput label="First Name" value={editFirst} onChange={setEditFirst} required />
-          <FieldInput label="Last Name" value={editLast} onChange={setEditLast} required />
+          <FieldInput
+            label="First Name"
+            value={editFirst}
+            onChange={setEditFirst}
+            required
+          />
+          <FieldInput
+            label="Last Name"
+            value={editLast}
+            onChange={setEditLast}
+            required
+          />
         </div>
         <div className="grid grid-cols-2 gap-3">
-          <FieldInput label="Phone (optional)" value={editPhone} onChange={setEditPhone} placeholder="e.g. 555-123-4567" />
-          <FieldInput label="Job Title (optional)" value={editJobTitle} onChange={setEditJobTitle} placeholder="e.g. CNA" />
+          <FieldInput
+            label="Phone (optional)"
+            value={editPhone}
+            onChange={setEditPhone}
+            placeholder="e.g. 555-123-4567"
+          />
+          <FieldInput
+            label="Job Title (optional)"
+            value={editJobTitle}
+            onChange={setEditJobTitle}
+            placeholder="e.g. CNA"
+          />
         </div>
       </UserSettingsModal>
 

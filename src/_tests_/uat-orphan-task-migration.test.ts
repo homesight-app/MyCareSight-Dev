@@ -177,5 +177,5 @@ test('normal runner state includes repair before foundation only for UAT',()=>{
       dev:assessMigrationState(manifest,[baseline,...all],'development').pending.map(m=>m.id),
       prod:assessMigrationState(manifest,[baseline,...old],'production').pending.map(m=>m.id)}));
   `],{encoding:'utf8',windowsHide:true})
-  expect(JSON.parse(result)).toEqual({uat:['059a','060','061','062','063'],dev:[],prod:['060','061','062','063']})
+  expect(JSON.parse(result)).toEqual({uat:['059a','060','061','062','063','064','065'],dev:[],prod:['060','061','062','063','064','065']})
 })

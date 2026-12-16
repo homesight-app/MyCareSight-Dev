@@ -25,9 +25,11 @@ async function managedCaregiver(actorId: string, caregiverId: string) {
       AND membership.status = 'active'
     WHERE member.id = ${caregiverId}::uuid
       AND actor.role IN ('company_owner','care_coordinator')
+      AND actor.agency_id=member.agency_id
     LIMIT 1
   `
-  if (!member) throw new AccessError('Active agency management membership is required')
+  if (!member)
+    throw new AccessError('Active agency management membership is required')
   return member
 }
 

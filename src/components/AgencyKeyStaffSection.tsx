@@ -6,6 +6,7 @@ import { Users, Pencil, Loader2, X, Plus, ChevronDown, Trash2 } from 'lucide-rea
 import { saveKeyStaffAdmin, removeKeyStaff, addMemberOwner, updateMemberOwner } from '@/app/actions/agency-onboarding'
 import type { AgencyKeyStaff } from '@/app/actions/query-bridge'
 import Button from '@/components/ui/PrimaryButton'
+import {officerRoleRows} from '@/lib/constants/agency-people'
 
 const OFFICER_ROLES = [
   { key: 'president', label: 'President' },
@@ -212,8 +213,8 @@ export default function AgencyKeyStaffSection({ agencyId, keyStaff }: AgencyKeyS
   const [isRemoving, setIsRemoving] = useState<string | null>(null)
   const [expandedOwnerIds, setExpandedOwnerIds] = useState<Set<string>>(new Set())
 
-  const officerStaff = keyStaff.filter(s => s.officer_role !== 'member_owner')
-  const memberOwners = keyStaff.filter(s => s.officer_role === 'member_owner')
+  const officerStaff = officerRoleRows(keyStaff).filter(s => s.officer_role !== 'member_owner')
+  const memberOwners = officerRoleRows(keyStaff).filter(s => s.officer_role === 'member_owner')
   const staffByRole = new Map(officerStaff.map(s => [s.officer_role, s]))
 
   const filledOfficers = officerStaff.filter(s => s.full_legal_name)
@@ -265,7 +266,7 @@ export default function AgencyKeyStaffSection({ agencyId, keyStaff }: AgencyKeyS
   const handleRemove = async (staffId: string) => {
     if (!confirm('Remove this key staff record?')) return
     setIsRemoving(staffId)
-    await removeKeyStaff(agencyId, staffId)
+    await removeKeyStaff(agencyId, staffId,'member_owner')
     setIsRemoving(null)
     router.refresh()
   }
@@ -589,7 +590,7 @@ export default function AgencyKeyStaffSection({ agencyId, keyStaff }: AgencyKeyS
                         >
                           <option value="">Select officer to copy…</option>
                           {filledOfficers.map(s => (
-                            <option key={s.id} value={s.officer_role}>{s.officer_role.replace(/_/g, ' ')}: {s.full_legal_name}</option>
+                            <option key={`${s.id}-${s.officer_role}`} value={s.officer_role}>{s.officer_role.replace(/_/g, ' ')}: {s.full_legal_name}</option>
                           ))}
                         </select>
                       </div>
@@ -672,7 +673,7 @@ export default function AgencyKeyStaffSection({ agencyId, keyStaff }: AgencyKeyS
                 >
                   <option value="">Select officer to copy…</option>
                   {filledOfficers.map(s => (
-                    <option key={s.id} value={s.officer_role}>{s.officer_role.replace(/_/g, ' ')}: {s.full_legal_name}</option>
+                    <option key={`${s.id}-${s.officer_role}`} value={s.officer_role}>{s.officer_role.replace(/_/g, ' ')}: {s.full_legal_name}</option>
                   ))}
                 </select>
               </div>

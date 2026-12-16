@@ -152,16 +152,20 @@ export async function upsertKeyStaffMember(
   insertId?: string,
 ) {
   try {
+    const normalizedEmail=typeof payload.email==='string'?(payload.email.trim().toLowerCase()||null):null
     const existingRows = await sql`
       SELECT id, officer_roles FROM agency_key_staff
       WHERE agency_id = ${agencyId}
-        AND officer_role = ${officerRole}
+        AND ((${normalizedEmail}::text IS NOT NULL AND lower(btrim(email))=${normalizedEmail})
+          OR (${officerRole}<>'member_owner' AND (officer_role = ${officerRole} OR ${officerRole}=ANY(officer_roles))))
         AND status = 'active'
+      ORDER BY (lower(btrim(email))=${normalizedEmail}) DESC NULLS LAST,created_at,id
       LIMIT 1
     `
     const existing = existingRows[0] as any | undefined
 
     if (existing?.id) {
+      if(payload.ssn_encrypted && insertId!==existing.id) throw new Error('Person changed. Refresh before saving private details.')
       // Ensure this role is in the array (may have been backfilled as empty)
       const existingRoles = existing.officer_roles as unknown as string[]
       const mergedRoles = existingRoles.includes(officerRole) ? existingRoles : [...existingRoles, officerRole]
@@ -170,7 +174,7 @@ export async function upsertKeyStaffMember(
       const rows = await sql`
         UPDATE agency_key_staff
         SET ${sql(updateData, ...updateKeys)}
-        WHERE id = ${existing.id}
+        WHERE id = ${existing.id} AND agency_id=${agencyId}
         RETURNING *
       `
       if (!rows[0]) throw new Error('Update returned no rows')
@@ -187,11 +191,11 @@ export async function upsertKeyStaffMember(
   }
 }
 
-export async function updateKeyStaffById(id: string, payload: Record<string, unknown>) {
+export async function updateKeyStaffById(id: string, payload: Record<string, unknown>, agencyId: string) {
   try {
     const data = { ...payload, updated_at: new Date().toISOString() }
     const keys = Object.keys(data) as unknown as any[]
-    const rows = await sql`UPDATE agency_key_staff SET ${sql(data, ...keys)} WHERE id = ${id} RETURNING *`
+    const rows = await sql`UPDATE agency_key_staff SET ${sql(data, ...keys)} WHERE id = ${id} AND agency_id=${agencyId}::uuid RETURNING *`
     if (!rows[0]) throw new Error('Not found')
     return { data: rows[0] as AgencyKeyStaff, error: null }
   } catch (err) {
@@ -199,13 +203,14 @@ export async function updateKeyStaffById(id: string, payload: Record<string, unk
   }
 }
 
-export async function deactivateKeyStaffById(id: string) {
+export async function deactivateKeyStaffById(id: string, agencyId: string) {
   try {
-    await sql`
+    const rows = await sql`
       UPDATE agency_key_staff
       SET status = 'inactive', updated_at = ${new Date().toISOString()}
-      WHERE id = ${id}
+      WHERE id = ${id} AND agency_id=${agencyId}::uuid RETURNING id
     `
+    if(rows.length!==1) throw new Error('Agency person not found')
     return { data: null, error: null }
   } catch (err) {
     return { data: null, error: { message: err instanceof Error ? err.message : String(err), code: '', details: '', hint: '', name: 'Error' } }

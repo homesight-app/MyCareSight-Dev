@@ -2,6 +2,8 @@
 import {PGlite} from '@electric-sql/pglite'
 import {readFileSync} from 'node:fs'
 import {join} from 'node:path'
+import {execFileSync} from 'node:child_process'
+import {pathToFileURL} from 'node:url'
 const read=(file:string)=>readFileSync(join(process.cwd(),'scripts/migrations',file+'.sql'),'utf8')
 const id=(n:number)=>'65000000-0000-4000-8000-'+String(n).padStart(12,'0')
 const A=id(1),B=id(2),OWNER=id(3),TARGET=id(4),FOREIGN=id(5)
@@ -162,6 +164,39 @@ test('Development duplicate review refuses a different database branch',async()=
   const review=readFileSync(join(process.cwd(),'scripts/database-migrations/person-integrity-development-review.sql'),'utf8')
   await expect(db.exec(review)).rejects.toThrow('Select the verified regular Development branch')
   await db.exec('ROLLBACK')
+})
+
+const targetReview=(environment:string)=>execFileSync(process.execPath,['--input-type=module','-e',
+  `import {buildPersonIntegrityReview} from ${JSON.stringify(pathToFileURL(join(process.cwd(),'scripts/database-migrations/prepare-person-integrity-review.mjs')).href)};
+  process.stdout.write(buildPersonIntegrityReview(${JSON.stringify(environment)}));`,
+],{encoding:'utf8',windowsHide:true,stdio:['pipe','pipe','pipe']})
+
+test.each([
+  ['uat','br-nameless-thunder-akauizrh'],
+  ['production-staging','br-cool-math-akloyox0'],
+  ['production','br-raspy-sound-akbjvszs'],
+])('shared diagnostic targets only the selected %s branch, without changing any rows',async(environment,branch)=>{
+  await db.query("SELECT set_config('neon.branch_id',$1,false)",[branch])
+  await db.query(`INSERT INTO agency_key_staff(id,agency_id,email,full_legal_name,ssn_encrypted) VALUES
+    ($1,$3,'synthetic-review@example.invalid','Synthetic One','synthetic-private-envelope'),
+    ($2,$3,'synthetic-review@example.invalid','Synthetic Two',NULL)`,[id(10),id(11),A])
+  const before=(await db.query('SELECT * FROM agency_key_staff ORDER BY id')).rows
+  const sql=targetReview(environment)
+  const rows=(await db.exec(sql)).flatMap(result=>result.rows) as Record<string,unknown>[]
+  expect(rows).toHaveLength(2)
+  expect(rows[0]).toMatchObject({connected_branch_id:branch,contact_id:id(10),contacts_in_group:2,has_private_identifier:true})
+  for(const value of ['Synthetic One','synthetic-review@example.invalid','synthetic-private-envelope'])
+    expect(JSON.stringify(rows)).not.toContain(value)
+  expect((await db.query('SELECT * FROM agency_key_staff ORDER BY id')).rows).toEqual(before)
+  await db.query("SELECT set_config('neon.branch_id','br-orange-king-ak6x0qwa',false)")
+  await expect(db.exec(sql)).rejects.toThrow('Select the verified')
+  await db.exec('ROLLBACK')
+})
+
+test('shared diagnostic preserves Development query and rejects unknown targets',()=>{
+  expect(targetReview('development')).toBe(readFileSync(join(process.cwd(),'scripts/database-migrations/person-integrity-development-review.sql'),'utf8'))
+  expect(()=>targetReview('uat;delete')).toThrow()
+  expect(()=>targetReview('__proto__')).toThrow()
 })
 test('normalized-email guard blocks duplicates, account bypasses and reactivation; allows different agencies and empty emails',async()=>{
   await managed('065-agency-person-email-integrity')

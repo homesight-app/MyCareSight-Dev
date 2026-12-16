@@ -70,6 +70,20 @@ and 100 per group with total/truncation indicators. Empty output does not resolv
 single-contact/account conflicts or ambiguous linked-account groups reported by
 the aggregate preflight; this report specifically covers duplicate contacts.
 
+For UAT, staging or Production, prepare the same read-only query with that
+environment's branch guard using
+`node scripts/database-migrations/prepare-person-integrity-review.mjs --environment uat`
+(or `production-staging` / `production`). The ignored output is
+`node_modules/.cache/person-integrity-uat-review.sql`, with the corresponding
+environment name for other targets. This offline helper reuses the existing
+bounded query; it does not open a connection, repair data, create receipts or
+relax the Development repair's guard. It accepts only the four explicitly
+mapped existing targets. Verify the returned branch identity and truncation
+flags; identical aggregate counts across environments do not prove identical
+records or synthetic-data status. Review actual target IDs and preserve real
+person records before preparing any cleanup; retain a target-specific recovery
+copy before writes.
+
 Review real identities only in the authorized application/database, without
 posting the values in chat or committing them. A later repair must be scoped to
 reviewed IDs, preserve private fields and original rows, include audit evidence
@@ -128,6 +142,42 @@ and repair audit IDs for reviewed recovery that preserves subsequent writes;
 do not automatically reactivate contacts after 065 installs the uniqueness guards.
 
 ## Rehearsal and release
+
+### Separately reviewed UAT synthetic archive
+
+The operator confirmed UAT's two conflicting groups are synthetic and supplied
+a UAT-scoped eight-record diagnostic plus recovery branch `br-wispy-shadow-akp2svtu`.
+Store that identifier/flag-only result in ignored
+`node_modules/.cache/uat-person-review.json`. Its record IDs/flags match the earlier
+Development report, but this is independently supplied UAT evidence; do not infer
+another environment's state from matching counts or reuse its generated SQL.
+
+The shared archive implementation now has separate, fixed Development and UAT
+builders. The original Development API/CLI/target guard and already generated
+SQL remain intact; the UAT entry point is
+`node scripts/database-migrations/prepare-uat-person-repair.mjs --backup-branch-id br-wispy-shadow-akp2svtu`.
+It generates ignored `uat-person-repair-preview.sql` and
+`uat-person-repair-apply.sql`, bound to `neondb` / UAT `br-nameless-thunder-akauizrh`.
+No staging/Production archive builder is provided. Shared targets, the opposite
+environment's known recovery copy and inconsistent review inputs are refused.
+
+Execute preview then apply in the **actual UAT SQL Editor**, not in its recovery
+copy. Expected preview: eight archives/eight audits followed by ROLLBACK. Expected
+apply: calculated `repair_committed=true`, `archived_contacts=8`, `audit_events=8`.
+All eight test contacts leave the active list; original/private fields and
+references remain, and no login/role/ledger changes occur. The audit operation is
+`uat_synthetic_person_archive`. All exact-ID, lock, drift, private-field-retention,
+new-account-match, audit-rollback and post-preflight checks are shared with the
+tested Development implementation. Keep the recovery copy; parentage/existence
+and retention remain operator checks that offline generation cannot verify.
+
+After successful repair, commit/push the reviewed code and run the existing UAT
+migration/deployment workflow. It applies pending 064/065 and records normal
+receipts before deploying code. Do not add receipts manually or run the
+Development-only connection-string runner against UAT. Stop on errors or an
+ambiguous apply result; use current audit/ledger evidence before any retry.
+
+### Standard environment promotion
 
 1. Retain a recovery branch of the intended database. Rehearse on a separate
    full-data clone, with runtime and migrator connections targeting that clone.

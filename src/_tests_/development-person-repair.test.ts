@@ -7,17 +7,23 @@ import { readFileSync } from 'node:fs'
 
 const id = (n: number) => `76000000-0000-4000-8000-${String(n).padStart(12, '0')}`
 const A=id(1),B=id(2),repair=id(99),backup='br-synthetic-person-recovery'
-const review=Array.from({length:8},(_,i)=>({
+const developmentReview=Array.from({length:8},(_,i)=>({
   database_name:'neondb',connected_branch_id:'br-orange-king-ak6x0qwa',agency_id:i<3?A:B,
   duplicate_group_id:id(i<3?10:13),contact_id:id(10+i),contacts_in_group:i<3?3:5,
   name_variant:i<3?i+1:i===3?2:i===4?4:i===5||i===6?1:3,
   linked_to_account:false,has_birth_date:[3,5,6].includes(i),has_hire_date:false,
   has_private_identifier:false,has_home_address:[3,5,6].includes(i),total_duplicate_contacts:8,review_may_be_truncated:false,
 }))
+describe.each([
+  ['development','br-orange-king-ak6x0qwa',['br-nameless-thunder-akauizrh','br-cool-math-akloyox0','br-raspy-sound-akbjvszs']],
+  ['uat','br-nameless-thunder-akauizrh',['br-orange-king-ak6x0qwa','br-cool-math-akloyox0','br-raspy-sound-akbjvszs']],
+] as const)('%s synthetic contact repair',(environment,targetBranch,otherTargets)=>{
+const review=developmentReview.map(row=>({...row,connected_branch_id:targetBranch}))
+const builder=environment==='development'?'buildDevelopmentPersonRepair':'buildUatPersonRepair'
 let db:PGlite
 const build=(mode='apply',rows:unknown=review,recovery=backup)=>execFileSync(process.execPath,[
-  '--input-type=module','-e',`import {buildDevelopmentPersonRepair} from ${JSON.stringify(pathToFileURL(resolve('scripts/database-migrations/prepare-development-person-repair.mjs')).href)};
-  process.stdout.write(buildDevelopmentPersonRepair(${JSON.stringify(rows)},${JSON.stringify(recovery)},${JSON.stringify(mode)},${JSON.stringify(repair)}));`,
+  '--input-type=module','-e',`import {${builder}} from ${JSON.stringify(pathToFileURL(resolve('scripts/database-migrations/prepare-development-person-repair.mjs')).href)};
+  process.stdout.write(${builder}(${JSON.stringify(rows)},${JSON.stringify(recovery)},${JSON.stringify(mode)},${JSON.stringify(repair)}));`,
 ],{encoding:'utf8',windowsHide:true,stdio:['pipe','pipe','pipe']})
 // PGlite's fixed database is postgres. Exercise the literal neondb guard separately.
 const localSQL=(mode='apply')=>build(mode).replaceAll("current_database()<>'neondb'","current_database()<>'postgres'")
@@ -44,7 +50,7 @@ beforeEach(async()=>{
       home_address_street text,home_address_city text,home_address_state text,home_address_zip text);
     CREATE TABLE audit_log(id uuid DEFAULT gen_random_uuid(),agency_id uuid,table_name text,record_id uuid,action text,performed_by_user_id uuid,details jsonb);
     ALTER TABLE audit_log ENABLE ROW LEVEL SECURITY;ALTER TABLE audit_log FORCE ROW LEVEL SECURITY;
-    SELECT set_config('neon.branch_id','br-orange-king-ak6x0qwa',false);`)
+    SELECT set_config('neon.branch_id','${targetBranch}',false);`)
   for(const [i,row] of review.entries())await db.query(`INSERT INTO agency_key_staff(id,agency_id,email,full_legal_name,date_of_birth,home_address_city,officer_roles)
     VALUES($1,$2,$3,$4,$5,$6,ARRAY['president'])`,[row.contact_id,row.agency_id,i<3?' First@Example.Invalid ':'second@example.invalid',
     'Synthetic '+String(row.name_variant),row.has_birth_date?'1990-01-01':null,row.has_home_address?'Synthetic City':null])
@@ -70,6 +76,7 @@ test('apply archives only reviewed IDs, preserves private/original fields and ac
   expect((await db.query('SELECT * FROM user_profiles')).rows).toEqual(accounts)
   const audits=(await db.query<{details:Record<string,unknown>}>('SELECT details FROM audit_log')).rows
   expect(audits.every(row=>row.details.backup_branch_id===backup&&row.details.reason_code==='reviewed_conflicting_synthetic_contacts')).toBe(true)
+  expect(audits.every(row=>row.details.operation===`${environment}_synthetic_person_archive`)).toBe(true)
   for(const secret of ['Synthetic City','1990-01-01','First@Example.Invalid','Synthetic 1'])expect(JSON.stringify(audits)).not.toContain(secret)
   await expect(execute()).rejects.toThrow('already has audit evidence')
   // Existing migration guard uses the isolated owner. No schema or SQL edits.
@@ -81,7 +88,7 @@ test('apply archives only reviewed IDs, preserves private/original fields and ac
   await db.exec('BEGIN;SET LOCAL ROLE mycaresight_schema_owner;'+readFileSync('scripts/migrations/065-agency-person-email-integrity.sql','utf8')+'COMMIT;')
   expect((await db.query("SELECT 1 FROM pg_indexes WHERE indexname='agency_person_active_email_unique'")).rows).toHaveLength(1)
 })
-test.each(['br-nameless-thunder-akauizrh','br-cool-math-akloyox0','br-raspy-sound-akbjvszs'])('rejects higher target %s',async branch=>{
+test.each([...otherTargets])('rejects other target %s',async branch=>{
   await db.query("SELECT set_config('neon.branch_id',$1,false)",[branch])
   await expect(execute()).rejects.toThrow('Wrong target')
   expect(await counts()).toEqual({active:9,inactive:0,audits:0,receipts:1})
@@ -124,6 +131,9 @@ test('offline generator refuses arbitrary fields, changed counts, linked account
   expect(()=>build('apply',review.map((row,i)=>i?row:{...row,email:'do-not-accept@example.invalid'}))).toThrow()
   expect(()=>build('apply',review.slice(1))).toThrow()
   expect(()=>build('apply',review.map((row,i)=>i?row:{...row,linked_to_account:true}))).toThrow()
+  expect(()=>build('apply',review.map(row=>({...row,connected_branch_id:environment==='uat'?'br-orange-king-ak6x0qwa':'br-nameless-thunder-akauizrh'})))).toThrow()
+  expect(()=>build('apply',review,environment==='uat'?'br-small-leaf-ak7qhgeq':'br-wispy-shadow-akp2svtu')).toThrow()
   expect(()=>build('apply',review,'br-orange-king-ak6x0qwa')).toThrow()
   expect(()=>build('apply',review,"br-';DELETE FROM patients;--")).toThrow()
+})
 })

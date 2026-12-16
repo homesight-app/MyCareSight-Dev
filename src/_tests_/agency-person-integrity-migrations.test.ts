@@ -137,6 +137,32 @@ test.each(['name','phone','private','account'])('repair aborts atomically on con
   expect((await db.query("SELECT 1 FROM pg_policies WHERE policyname='person_repair_owner_audit'")).rows).toEqual([])
   expect((await db.query("SELECT 1 FROM audit_log WHERE action='ARCHIVE_DUPLICATE_CONTACT'")).rows).toEqual([])
 })
+
+test('Development duplicate review returns bounded identifiers and flags without identity or private contents',async()=>{
+  await db.query("SELECT set_config('neon.branch_id','br-orange-king-ak6x0qwa',false)")
+  await db.query(`INSERT INTO agency_key_staff(id,agency_id,email,full_legal_name,date_of_birth,ssn_encrypted) VALUES
+    ($1,$3,' synthetic-duplicate@example.invalid ','Synthetic Alpha','1990-01-01','synthetic-secret-envelope'),
+    ($2,$3,'SYNTHETIC-DUPLICATE@example.invalid','Synthetic Beta',NULL,NULL),
+    ($4,$5,'synthetic-duplicate@example.invalid','Other Agency',NULL,NULL)`,[id(10),id(11),A,id(12),B])
+  const before=(await db.query('SELECT * FROM agency_key_staff ORDER BY id')).rows
+  const review=readFileSync(join(process.cwd(),'scripts/database-migrations/person-integrity-development-review.sql'),'utf8')
+  const rows=(await db.exec(review)).flatMap(result=>result.rows) as Record<string,unknown>[]
+  expect(rows).toHaveLength(2)
+  expect(rows[0]).toMatchObject({contact_id:id(10),agency_id:A,contacts_in_group:2,name_variant:1,linked_to_account:false,
+    has_birth_date:true,has_private_identifier:true,total_duplicate_contacts:2,review_may_be_truncated:false})
+  expect(rows[1]).toMatchObject({contact_id:id(11),name_variant:2,has_birth_date:false,has_private_identifier:false})
+  for(const value of ['Synthetic Alpha','Synthetic Beta','synthetic-duplicate@example.invalid','1990-01-01','synthetic-secret-envelope'])
+    expect(JSON.stringify(rows)).not.toContain(value)
+  expect((await db.query('SELECT * FROM agency_key_staff ORDER BY id')).rows).toEqual(before)
+  expect((await db.query("SELECT 1 FROM audit_log WHERE action IN('RECONCILE_PERSON_CONTACT','ARCHIVE_DUPLICATE_CONTACT')")).rows).toEqual([])
+})
+
+test('Development duplicate review refuses a different database branch',async()=>{
+  await db.query("SELECT set_config('neon.branch_id','br-synthetic-other',false)")
+  const review=readFileSync(join(process.cwd(),'scripts/database-migrations/person-integrity-development-review.sql'),'utf8')
+  await expect(db.exec(review)).rejects.toThrow('Select the verified regular Development branch')
+  await db.exec('ROLLBACK')
+})
 test('normalized-email guard blocks duplicates, account bypasses and reactivation; allows different agencies and empty emails',async()=>{
   await managed('065-agency-person-email-integrity')
   await db.query("INSERT INTO agency_key_staff(id,agency_id,email) VALUES($1,$2,'new@example.invalid')",[id(10),A])

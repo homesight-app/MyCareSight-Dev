@@ -50,6 +50,76 @@ Repeated active contacts linked to one account but carrying different or missing
 emails are reported separately as `conflicting_linked_contact_groups`; they require
 review even when the email-based candidate count is zero.
 
+### Development conflict diagnosis
+
+For the verified regular Development branch only, run
+`scripts/database-migrations/person-integrity-development-review.sql` after the
+aggregate preflight identifies duplicate contact groups. This is a READ ONLY
+query guarded to `br-orange-king-ak6x0qwa`; it performs no repair and creates no
+ledger receipt. It returns agency/contact/group IDs, anonymous name-variant
+numbers and private-field presence flags, never actual names, emails, dates,
+addresses, identifier derivatives or ciphertext. Results are limited to 200 rows
+and 100 per group with total/truncation indicators. Empty output does not resolve
+single-contact/account conflicts or ambiguous linked-account groups reported by
+the aggregate preflight; this report specifically covers duplicate contacts.
+
+Review real identities only in the authorized application/database, without
+posting the values in chat or committing them. A later repair must be scoped to
+reviewed IDs, preserve private fields and original rows, include audit evidence
+and retain a recovery branch. Synthetic Development data does not authorize a
+broader cleanup in UAT or Production or relaxing migration 065's checks.
+
+### One-time archive of the reviewed synthetic Development contacts
+
+The operator confirmed the two conflicting Development groups are synthetic and
+provided eight unlinked contact IDs across two agencies (groups of three and
+five). Three contacts have birth-date/home-address fields; none has an account
+link. Prepare a targeted **archive of all eight**, without guessing a canonical
+identity, combining roles or transferring private values. Every original row,
+private field and reference remains; these test contacts leave the active list.
+
+The operator's identifier/flag-only review is stored locally in ignored
+`node_modules/.cache/development-person-review.json`, outside tracked fixtures.
+It contains no names, emails, private values or ciphertext. If this local file is
+lost, rerun the read-only review and retain the result locally; do not substitute
+another dataset without a new review.
+
+1. Create and retain a **new recovery branch copied from regular Development**.
+   The generator validates the supplied ID's form and refuses shared/prior known
+   targets, but cannot verify the backup exists, its parent or retention.
+2. Run `node scripts/database-migrations/prepare-development-person-repair.mjs
+   --backup-branch-id <new-recovery-branch-id>`. This offline command loads no
+   credentials, executes no SQL and generates preview/apply files in the ignored
+   cache. Existing output files are not overwritten; retain/move earlier output
+   before generating another repair. Preview and apply share one repair UUID.
+3. Copy the complete `node_modules/.cache/development-person-repair-preview.sql`
+   into regular Development's Neon SQL Editor as its authorized read-all
+   operator. Expected preview: eight archived contacts and eight audit events,
+   followed by ROLLBACK. Original rows/statuses/audits remain unchanged.
+4. After successful preview, execute the complete corresponding `apply.sql` file
+   in the same target. Expected calculated result: `repair_committed=true`,
+   `archived_contacts=8`, `audit_events=8`; no 064/065 receipts are created by the
+   repair. If output is missing, false or an error occurs, inspect state before
+   retrying. An existing repair UUID/audit or recorded 065 is refused.
+5. Commit tracked tooling/documentation changes before the normal migration
+   runner's clean-worktree check. Run validate/status/apply/status using the
+   Development migrator URL and committed SHA. The normal runner applies and
+   records pending 064/065; the archive is not a managed migration/receipt.
+
+The SQL requires database `neondb` and branch `br-orange-king-ak6x0qwa`, existing
+read-all/update/audit operator privileges, the migration advisory lock and table
+locks. It rechecks exact IDs/agencies/group membership/name-variant/presence
+flags, refuses new matching accounts and verifies all non-status fields remain
+unchanged. Eight identifier-only audit events and the archive commit atomically;
+audit errors or any remaining aggregate-preflight conflict roll back the batch.
+No roles, grants, RLS, triggers, login credentials or ledger records change.
+
+This is Development test-fixture cleanup only. Do not execute it in UAT, staging
+or Production, and do not broaden migration 065 to hide conflicts there. A code
+revert cannot unarchive committed records. Use the retained backup, original rows
+and repair audit IDs for reviewed recovery that preserves subsequent writes;
+do not automatically reactivate contacts after 065 installs the uniqueness guards.
+
 ## Rehearsal and release
 
 1. Retain a recovery branch of the intended database. Rehearse on a separate

@@ -64,7 +64,7 @@ export async function getRecentResolvedScheduleAssignmentRequests(
       WHERE status IN ('approved', 'declined')
         AND resolved_at IS NOT NULL
         ${agencyFilter}
-      ORDER BY resolved_at DESC
+      ORDER BY resolved_at DESC, id DESC
       LIMIT ${limit}
     `
     return { data: rows as unknown as ScheduleAssignmentRequestRow[], error: null }
@@ -199,7 +199,7 @@ export async function getRecentResolvedScheduleUnassignmentRequests(
       WHERE status IN ('approved', 'declined')
         AND resolved_at IS NOT NULL
         ${agencyFilter}
-      ORDER BY resolved_at DESC
+      ORDER BY resolved_at DESC, id DESC
       LIMIT ${limit}
     `
     return { data: rows as unknown as ScheduleUnassignmentRequestRow[], error: null }

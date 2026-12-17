@@ -1,14 +1,19 @@
-import { act, fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import VisitManagementContent from '@/components/VisitManagementContent'
-import { readManagerVisitEditAction } from '@/app/actions/manager-visit-edit'
+import { readManagerVisitEditAction, updateManagerVisitAction } from '@/app/actions/manager-visit-edit'
 import { getCaregiverCandidatesForVisitAction } from '@/app/actions/visit-candidates'
 import { readVisitCorrectionHistoryAction } from '@/app/actions/visit-corrections'
+import { readVisitCalendarPageAction, readVisitListPageAction } from '@/app/actions/visit-list'
 import type { AllVisitCardDTO } from '@/lib/visit-all-visits-dashboard'
 import { addCalendarDays, todayPacificDate } from '@/lib/pct-week-horizon'
 
+const mockReplace = jest.fn()
+const mockRefresh = jest.fn()
+let mockRoute = new URLSearchParams()
+jest.mock('@/app/actions/visit-list', () => ({ readVisitCalendarPageAction: jest.fn(), readVisitListPageAction: jest.fn() }))
 jest.mock('next/navigation', () => ({
-  useRouter: () => ({ replace: jest.fn(), refresh: jest.fn() }),
-  useSearchParams: () => ({ get: () => null }),
+  useRouter: () => ({ replace: mockReplace, refresh: mockRefresh }),
+  useSearchParams: () => mockRoute,
 }))
 jest.mock('@/app/actions/schedule-assignment-requests', () => ({
   approveScheduleAssignmentRequestAction: jest.fn(), approveScheduleUnassignmentRequestAction: jest.fn(),
@@ -79,6 +84,84 @@ function renderList(row: AllVisitCardDTO, canCorrectVisits = true) {
   return result
 }
 
+test('list paging and filters use the server and clear an old page on filter change', async () => {
+  jest.mocked(readVisitListPageAction).mockReset()
+  const nextRow = { ...visit('scheduled'), clientName: 'Second Page Client' }
+  jest.mocked(readVisitListPageAction).mockResolvedValueOnce({
+    data: { allVisits: [nextRow], page: 1, totalCount: 51 }, error: null,
+  }).mockResolvedValueOnce({ data: null, error: 'Unable to load visits.' })
+    .mockResolvedValueOnce({ data: { allVisits: [], page: 0, totalCount: 0 }, error: null })
+  render(<VisitManagementContent visits={[]} unassignmentItems={[]} allVisits={[visit('scheduled')]}
+    allClients={[]} allCaregivers={[]} resolved={[]} assignmentApprovedTotal={0} assignmentDeclinedTotal={0}
+    unassignmentApprovedTotal={0} unassignmentDeclinedTotal={0} selectedView="list" selectedWeek="2099-10-25"
+    visitListTotal={51} />)
+  expect(readVisitListPageAction).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: 'Next' }))
+  expect(await screen.findByRole('button', { name: /Second Page Client/ })).toBeInTheDocument()
+  expect(readVisitListPageAction).toHaveBeenLastCalledWith(expect.objectContaining({ page: 1, week: '2099-10-25' }))
+  fireEvent.change(screen.getByRole('combobox', { name: 'Visit status' }), { target: { value: 'completed' } })
+  expect(await screen.findByRole('alert')).toHaveTextContent('Unable to load visits')
+  expect(screen.queryByRole('button', { name: /Second Page Client/ })).not.toBeInTheDocument()
+  expect(readVisitListPageAction).toHaveBeenLastCalledWith(expect.objectContaining({ page: 0, status: 'completed' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+  await waitFor(() => expect(screen.getByText('No visits found for current filters.')).toBeInTheDocument())
+})
+
+test('calendar pages clients for the selected week and resets the client page when searching', async () => {
+  const first = visit('scheduled')
+  const next = { ...first, clientName: 'Next Calendar Client', clientId: 'client-next' }
+  jest.mocked(readVisitCalendarPageAction).mockReset()
+  jest.mocked(readVisitCalendarPageAction)
+    .mockResolvedValueOnce({ data: { allVisits: [next], page: 1, totalCount: 21, visitCount: 40 }, error: null })
+    .mockResolvedValueOnce({ data: { allVisits: [next], page: 0, totalCount: 1, visitCount: 1 }, error: null })
+  render(<VisitManagementContent visits={[]} unassignmentItems={[]} allVisits={[first]} allClients={[]} allCaregivers={[]}
+    resolved={[]} assignmentApprovedTotal={0} assignmentDeclinedTotal={0} unassignmentApprovedTotal={0}
+    unassignmentDeclinedTotal={0} selectedView="calendar" selectedWeek="2099-10-25"
+    calendarClientTotal={21} calendarVisitTotal={40} />)
+  expect(readVisitCalendarPageAction).not.toHaveBeenCalled()
+  expect(screen.getByText('40 visits this week')).toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Next' }))
+  expect(await screen.findByRole('button', { name: /Next Calendar Client/ })).toBeInTheDocument()
+  expect(readVisitCalendarPageAction).toHaveBeenLastCalledWith(expect.objectContaining({ page: 1, week: '2099-10-25' }))
+  expect(screen.queryByRole('button', { name: /Synthetic Client/ })).not.toBeInTheDocument()
+  fireEvent.change(screen.getByRole('textbox', { name: 'Search visits' }), { target: { value: 'Next Calendar' } })
+  await waitFor(() => expect(screen.getByText('1 visit this week', { selector: 'p' })).toBeInTheDocument())
+  expect(readVisitCalendarPageAction).toHaveBeenLastCalledWith(expect.objectContaining({ page: 0, search: 'Next Calendar' }))
+})
+
+test('the requests queue shows full totals, pages the selected queue and labels a partial comparison', () => {
+  mockRoute = new URLSearchParams({ tab: 'requests', subtab: 'assignment' })
+  try {
+    const request = {
+      id: 'request-one', caregiverName: 'Synthetic Caregiver', caregiverTitle: 'Caregiver',
+      skillMatchPercent: 100, distanceMiles: 1, cityLabel: 'Synthetic City', matchedSkills: [],
+      note: '', requestedAtLabel: 'Dec 28', proximityPercent: 90, overallPercent: 95,
+    }
+    render(<VisitManagementContent allVisits={[]} allClients={[]} allCaregivers={[]} unassignmentItems={[]}
+      visits={[{ id: 'visit-one', visitTitle: 'Synthetic Visit', clientName: 'Synthetic Client', dateLabel: 'Dec 28',
+        timeLabel: '09:00 - 10:00', locationLabel: 'Synthetic City',
+        requests: [request, { ...request, id: 'request-two' }], requestTotal: 26 }]}
+      resolved={[]} assignmentApprovedTotal={0} assignmentDeclinedTotal={0} unassignmentApprovedTotal={0}
+      unassignmentDeclinedTotal={0} selectedWeek="2026-12-28" pendingAssignmentTotal={26} pendingUnassignmentTotal={3}
+      requestPage={0} />)
+    expect(screen.getByText('26 awaiting review')).toBeInTheDocument()
+    expect(screen.getByText('2 of 26 requests on this page')).toBeInTheDocument()
+    expect(screen.queryByText('Best Match')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }))
+    expect(mockReplace).toHaveBeenLastCalledWith(
+      '/pages/agency/care-visits?week=2026-12-28&view=calendar&tab=requests&subtab=assignment&requestPage=1',
+      { scroll: false },
+    )
+    fireEvent.click(screen.getByRole('button', { name: /Unassignment Requests/ }))
+    expect(mockReplace).toHaveBeenLastCalledWith(
+      '/pages/agency/care-visits?week=2026-12-28&view=calendar&tab=requests&subtab=unassignment',
+      { scroll: false },
+    )
+  } finally {
+    mockRoute = new URLSearchParams()
+  }
+})
+
 test('patient-first button opens the existing details view', async () => {
   jest.mocked(readManagerVisitEditAction).mockClear()
   jest.mocked(readVisitCorrectionHistoryAction).mockClear()
@@ -146,6 +229,27 @@ test('authorized manager retains retryable scoped edit actions when the initial 
   await act(async () => { fireEvent.click(editButton) })
   expect(screen.getByRole('dialog', { name: 'Edit Visit Schedule' })).toBeInTheDocument()
   expect(readManagerVisitEditAction).toHaveBeenCalledTimes(2)
+})
+
+test('the schedule editor presents the affected limit and requires a deliberate override click', async () => {
+  const key = 'a'.repeat(64)
+  const update = jest.mocked(updateManagerVisitAction)
+  update.mockClear()
+  update.mockResolvedValueOnce({ success: false, limitReview: { reviewKey: key, overages: [
+    { weekStart: '2099-10-26', contractId: null, label: 'Overall client cap', scheduled: 12, limit: 10 },
+  ] } })
+  renderList(visit('unassigned'))
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: /View visit details for Synthetic Client/i })) })
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Edit visit schedule' })) })
+  fireEvent.change(screen.getByLabelText(/change note/i), { target: { value: 'Synthetic schedule coverage request.' } })
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save change' })) })
+  expect(screen.getByText(/Overall client cap.*12.00 of 10 hours/)).toBeInTheDocument()
+  expect(screen.getByLabelText(/override reason/i)).toHaveValue('Synthetic schedule coverage request.')
+  expect(update).toHaveBeenCalledTimes(1)
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Override and Save' })) })
+  expect(update).toHaveBeenLastCalledWith(expect.objectContaining({ scope: 'schedule' }), {
+    reviewKey: key, reason: 'Synthetic schedule coverage request.',
+  })
 })
 
 test('caregiver editing loads and reuses the shared caregiver finder on demand', async () => {
@@ -228,6 +332,7 @@ test('calendar is the default; navigation, filters, and list switching retain st
   expect(screen.getByRole('tab', { name: 'Calendar' })).toHaveAttribute('aria-selected', 'true')
   expect(screen.getByRole('region', { name: 'Client weekly visit calendar' })).toBeInTheDocument()
   fireEvent.click(screen.getByRole('button', { name: 'Next week' }))
+  expect(mockReplace).toHaveBeenLastCalledWith(`/pages/agency/care-visits?week=${addCalendarDays(row.date, 7)}&view=calendar`, { scroll: false })
   expect(screen.getByText('No visits in this week for the current filters.')).toBeInTheDocument()
   fireEvent.click(screen.getByRole('button', { name: 'Today' }))
   expect(screen.getByRole('button', { name: /View visit details for Synthetic Client/i })).toBeInTheDocument()
@@ -235,9 +340,23 @@ test('calendar is the default; navigation, filters, and list switching retain st
   expect(screen.getByText('No visits in this week for the current filters.')).toBeInTheDocument()
   fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }))
   fireEvent.click(screen.getByRole('tab', { name: 'List' }))
+  expect(mockReplace).toHaveBeenLastCalledWith(`/pages/agency/care-visits?week=${row.date}&view=list`, { scroll: false })
   expect(screen.getByRole('button', { name: /View visit details for Synthetic Client/i })).toBeInTheDocument()
   fireEvent.click(screen.getByRole('tab', { name: 'Calendar' }))
   expect(screen.getByRole('region', { name: 'Client weekly visit calendar' })).toBeInTheDocument()
+})
+
+test('visit read failures offer a retry in place', () => {
+  mockRefresh.mockClear()
+  render(<VisitManagementContent
+    visits={[]} unassignmentItems={[]} allVisits={[]} allClients={[]} allCaregivers={[]}
+    resolved={[]} assignmentApprovedTotal={0} assignmentDeclinedTotal={0}
+    unassignmentApprovedTotal={0} unassignmentDeclinedTotal={0} loadError="Unable to load visits."
+  />)
+  expect(screen.getByRole('alert')).toHaveTextContent('Unable to load visits.')
+  expect(screen.queryByRole('region', { name: 'Client weekly visit calendar' })).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+  expect(mockRefresh).toHaveBeenCalledTimes(1)
 })
 
 test('calendar visit opens the same details drawer as the list', async () => {

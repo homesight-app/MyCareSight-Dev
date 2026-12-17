@@ -5,6 +5,7 @@ import FeatureGate from '@/components/FeatureGate'
 import { fetchTimeBillingRows } from '@/lib/time-billing-dashboard'
 import { requireAgencyCapability } from '@/lib/feature-access'
 import FeatureLockedPage from '@/components/FeatureLockedPage'
+import { timeBillingMonthSchema } from '@/lib/schemas/time-billing'
 
 export default async function TimeBillingPage({
   searchParams,
@@ -21,23 +22,20 @@ export default async function TimeBillingPage({
 
   const params = await searchParams
   const now = new Date()
-  const selectedMonth = params.month ? parseInt(params.month) : now.getMonth() + 1
-  const selectedYear  = params.year  ? parseInt(params.year)  : now.getFullYear()
-
-  const startDate = `${selectedYear}-${String(selectedMonth).padStart(2, '0')}-01`
-  const lastDay = new Date(selectedYear, selectedMonth, 0).getDate()
-  const endDate = `${selectedYear}-${String(selectedMonth).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`
-
-  const dashboard = await fetchTimeBillingRows({ startDate, endDate })
-  const agencyId=dashboard.agencyId ?? null
+  const period = timeBillingMonthSchema.safeParse({
+    month: params.month && /^\d{1,2}$/.test(params.month) ? Number(params.month) : now.getMonth() + 1,
+    year: params.year && /^\d{4}$/.test(params.year) ? Number(params.year) : now.getFullYear(),
+  }).data ?? { month: now.getMonth() + 1, year: now.getFullYear() }
+  const dashboard = await fetchTimeBillingRows(period)
+  const agencyId = 'agencyId' in dashboard ? dashboard.agencyId : session.profile?.agency_id ?? null
 
   return (
     <FeatureGate capability="care_operations" agencyId={agencyId}>
       <TimeBillingContent
-        rows={dashboard.rows}
-        loadError={dashboard.error}
-        selectedMonth={selectedMonth}
-        selectedYear={selectedYear}
+        initialPage={dashboard.data}
+        loadError={dashboard.error ?? undefined}
+        selectedMonth={period.month}
+        selectedYear={period.year}
       />
     </FeatureGate>
   )

@@ -32,7 +32,7 @@ try {
         OR (item.status = 'processing' AND item.lease_expires_at < clock_timestamp())
       )
       AND item.available_at <= clock_timestamp()
-      AND run.schedule_key = current_date::text
+      AND run.schedule_key = (now() AT TIME ZONE 'America/Los_Angeles')::date::text
     ORDER BY outbox.created_at, outbox.id
     LIMIT 10
   `
@@ -57,7 +57,7 @@ try {
     FROM background_job_items item
     JOIN background_job_runs run ON run.id = item.run_id
     WHERE item.job_name = 'refill-visit-series'
-      AND run.schedule_key = current_date::text
+      AND run.schedule_key = (now() AT TIME ZONE 'America/Los_Angeles')::date::text
   `
 
   console.log(JSON.stringify({

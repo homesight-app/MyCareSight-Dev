@@ -4,6 +4,8 @@ import sql from '@/db'
 import * as q from '@/lib/supabase/query'
 import type { ScheduleRow } from '@/lib/supabase/query/schedules'
 import { patientFullName } from '@/lib/patient-name'
+import { caregiverVisitLocation } from '@/lib/visit-location-label'
+import { canCaregiverStartVisit, visitStatusFromScheduleRow, visitStatusLabel } from '@/lib/visit-status'
 import { extractVisitTaskToken, formatVisitTaskName, isUuidToken, visitTaskSlotKey } from '@/lib/visit-task-codes'
 
 export type CaregiverExecutionTaskDTO = {
@@ -12,6 +14,7 @@ export type CaregiverExecutionTaskDTO = {
   tags: string[]
   asNeeded: boolean
   completed: boolean
+  instructions: string | null
 }
 
 export type CaregiverVisitExecutionDTO = {
@@ -25,7 +28,7 @@ export type CaregiverVisitExecutionDTO = {
   locationLine: string
   locationShort: string
   visitStatus: string
-  /** UI label: Not Started | In Progress | Completed | Missed */
+  /** Caregiver-facing execution or lifecycle status. */
   statusLabel: string
   tasks: CaregiverExecutionTaskDTO[]
   timeEntryId: string | null
@@ -87,10 +90,9 @@ function deriveStatusLabel(
   clockInAt: string | null,
   clockOutAt: string | null
 ): string {
-  const st = (row.status ?? '').toLowerCase().trim()
-  if (st === 'missed') return 'Missed'
-  if (st === 'completed') return 'Completed'
-  if (st === 'in_progress' || (clockInAt && !clockOutAt)) return 'In Progress'
+  const status = visitStatusFromScheduleRow(row)
+  if (status !== 'scheduled') return visitStatusLabel(status)
+  if (clockInAt && !clockOutAt) return 'In Progress'
   return 'Not Started'
 }
 
@@ -162,7 +164,7 @@ async function loadTasksWithCatalog(visitId: string): Promise<FlatTaskRow[]> {
     LEFT JOIN task_catalog tc ON tc.id = svt.task_id
     LEFT JOIN task_categories tcat ON tcat.id = tc.category_id
     WHERE svt.scheduled_visit_id = ${visitId}
-    ORDER BY svt.sort_order ASC
+    ORDER BY svt.sort_order ASC, svt.id ASC
   `
 }
 
@@ -215,7 +217,7 @@ export async function fetchCaregiverPastVisitSummary(
       FROM patients WHERE id = ${row.patient_id} LIMIT 1
     `
     const p = patient ?? null
-    const locationShort = [p?.city?.trim(), p?.state?.trim()].filter(Boolean).join(', ') || '-'
+    const { locationShort } = caregiverVisitLocation(row, p)
     const clientName = p ? patientFullName(p as { first_name: string; last_name: string }) : 'Client'
 
     const rawTasks = await loadTasksWithCatalog(visitId)
@@ -308,9 +310,8 @@ export async function fetchCaregiverVisitExecutionDetail(
       FROM patients WHERE id = ${row.patient_id} LIMIT 1
     `
     const p = patient ?? null
-    const locationShort = [p?.city?.trim(), p?.state?.trim()].filter(Boolean).join(', ') || '-'
+    const { locationShort, locationLine } = caregiverVisitLocation(row, p)
     const clientName = p ? patientFullName(p as { first_name: string; last_name: string }) : 'Client'
-    const locationLine = p?.street_address?.trim() || '-'
 
     const rawTasks = await loadTasksWithCatalog(visitId)
     const taskNameById = await resolveUuidTaskNames(rawTasks)
@@ -335,6 +336,7 @@ export async function fetchCaregiverVisitExecutionDetail(
         tags,
         asNeeded,
         completed: !!t.completed_at,
+        instructions: t.notes?.trim() || null,
       }
     })
 
@@ -354,8 +356,7 @@ export async function fetchCaregiverVisitExecutionDetail(
     const clockOutAt = entry?.clock_out_time ?? null
     const statusLabel = deriveStatusLabel(row, clockInAt, clockOutAt)
 
-    const st = (row.status ?? '').toLowerCase().trim()
-    const canExecute = st !== 'missed' && st !== 'completed'
+    const canExecute = canCaregiverStartVisit(visitStatusFromScheduleRow(row))
 
     return {
       data: {

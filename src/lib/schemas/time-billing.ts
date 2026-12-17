@@ -14,3 +14,25 @@ export const timeBillingDecisionSchema = z.object({
 
 export type TimeBillingDecisionInput = z.input<typeof timeBillingDecisionSchema>
 
+export const TIME_BILLING_PAGE_SIZE = 50
+export const timeBillingStatusSchema = z.enum(['pending', 'approved', 'voided'])
+export type TimeBillingStatus = z.infer<typeof timeBillingStatusSchema>
+export const timeBillingMonthSchema = z.object({
+  month: z.number().int().min(1).max(12),
+  year: z.number().int().min(1900).max(9999),
+})
+export const timeBillingQuerySchema = timeBillingMonthSchema.extend({
+  status: timeBillingStatusSchema.default('pending'),
+  page: z.number().int().min(0).max(1_000_000).default(0),
+  search: z.string().trim().max(200).default(''),
+  caregiver: z.union([z.enum(['all', '']), z.uuid()]).default('all'),
+  client: z.union([z.literal('all'), z.uuid()]).default('all'),
+  dateFrom: z.union([z.literal(''), z.iso.date()]).default(''),
+  dateTo: z.union([z.literal(''), z.iso.date()]).default(''),
+}).strict()
+
+export function timeBillingMonthBounds({ month, year }: z.infer<typeof timeBillingMonthSchema>) {
+  const prefix = `${year}-${String(month).padStart(2, '0')}-`
+  return { start: `${prefix}01`, end: `${prefix}${new Date(Date.UTC(year, month, 0)).getUTCDate()}` }
+}
+

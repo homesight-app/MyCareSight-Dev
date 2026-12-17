@@ -1,23 +1,18 @@
+import 'server-only'
+
 import sql from '@/db'
-import { patientFullName } from '@/lib/patient-name'
-import { hoursFromScheduleWithDates } from '@/lib/payroll-calculations'
 import { withCareOperationsManager } from '@/lib/repositories/visit-financial-reads'
 import {
-  normalizeTimeBillingVisitRow,
-  type RawTimeBillingVisitRow,
-  type TimeBillingVisitRow,
-} from '@/lib/time-billing-date-contract'
+  TIME_BILLING_PAGE_SIZE, timeBillingMonthBounds, timeBillingMonthSchema, timeBillingQuerySchema, type TimeBillingStatus,
+} from '@/lib/schemas/time-billing'
+import type { VisitLocationExceptions } from '@/lib/visit-location-exceptions'
+import { z } from 'zod'
 
-export type TimeBillingStatus = 'pending' | 'approved' | 'voided'
-
-export type TimeBillingRow = {
-  /** Row key = scheduled visit id. */
+export type TimeBillingRow = VisitLocationExceptions & {
   id: string
   scheduledVisitId: string
   date: string
-  /** `patients.id` — for filter dropdowns. */
   clientId: string
-  /** `caregiver_members.id` when assigned; empty string if none. */
   caregiverId: string
   clientName: string
   caregiverName: string
@@ -30,200 +25,148 @@ export type TimeBillingRow = {
   status: TimeBillingStatus
 }
 
-function toHHMM(t: string | null): string {
-  if (!t) return '--:--'
-  return String(t).slice(0, 5)
+export type TimeBillingPageData = {
+  rows: TimeBillingRow[]
+  page: number
+  counts: Record<TimeBillingStatus, number>
+  approvedHours: number
+  totalMileage: number
 }
 
-function round2(n: number): number {
-  return Math.round((n + Number.EPSILON) * 100) / 100
+type FilterOption = { id: string; name: string }
+export type TimeBillingFilterOptions = { clients: FilterOption[]; caregivers: FilterOption[] }
+
+const clientName = sql`coalesce(nullif(btrim(concat_ws(' ', nullif(patient.first_name, ''), nullif(patient.last_name, ''))), ''), 'Client')`
+const caregiverName = sql`CASE WHEN visit.caregiver_member_id IS NULL THEN '—'
+  ELSE coalesce(nullif(concat_ws(' ', nullif(caregiver.first_name, ''), nullif(caregiver.last_name, '')), ''), 'Caregiver') END`
+
+function monthVisits(agencyId: string, month: ReturnType<typeof timeBillingMonthBounds>) {
+  return sql`
+    FROM public.scheduled_visits visit
+    LEFT JOIN public.patients patient ON patient.id = visit.patient_id AND patient.agency_id = visit.agency_id
+    LEFT JOIN public.caregiver_members caregiver ON caregiver.id = visit.caregiver_member_id AND caregiver.agency_id = visit.agency_id
+    LEFT JOIN public.visit_time_entries entry ON entry.scheduled_visit_id = visit.id AND entry.agency_id = visit.agency_id
+    LEFT JOIN public.visit_approvals approval ON approval.visit_time_entry_id = entry.id
+      AND approval.scheduled_visit_id = visit.id AND approval.agency_id = visit.agency_id
+    LEFT JOIN public.visit_financials financial ON financial.scheduled_visit_id = visit.id AND financial.agency_id = visit.agency_id
+    WHERE visit.agency_id = ${agencyId}::uuid AND visit.status = 'completed'
+      AND visit.visit_date BETWEEN ${month.start}::date AND ${month.end}::date
+      AND (financial.id IS NOT NULL OR approval.id IS NOT NULL)`
 }
 
-export async function fetchTimeBillingRows(
-  opts?: { startDate?: string; endDate?: string }
-): Promise<{ rows: TimeBillingRow[]; error?: string; agencyId?: string }> {
-  try{
-    return await withCareOperationsManager(async actor=>{
-      const result=await fetchScopedTimeBillingRows({...opts,agencyId:actor.agencyId})
-      if(result.error) throw new Error(result.error)
-      await sql`INSERT INTO audit_log(agency_id,table_name,record_id,action,performed_by_user_id,details)
+type Query = z.output<typeof timeBillingQuerySchema>
+
+async function selectTimeBillingPage(agencyId: string, query: Query) {
+  const client = query.client === 'all' ? sql`` : sql`AND visit.patient_id = ${query.client}::uuid`
+  const caregiver = query.caregiver === 'all' ? sql`` : query.caregiver === ''
+    ? sql`AND visit.caregiver_member_id IS NULL` : sql`AND visit.caregiver_member_id = ${query.caregiver}::uuid`
+  const from = query.dateFrom ? sql`AND visit.visit_date >= ${query.dateFrom}::date` : sql``
+  const to = query.dateTo ? sql`AND visit.visit_date <= ${query.dateTo}::date` : sql``
+  const search = query.search ? sql`AND strpos(lower(${clientName} || ' ' || (${caregiverName})), lower(${query.search})) > 0` : sql``
+  // Keep the prior schedule fallback at whole-minute precision, including visits spanning dates.
+  const scheduledHours = sql`CASE WHEN visit.scheduled_start_time IS NULL OR visit.scheduled_end_time IS NULL THEN 0
+    ELSE round(greatest(0,
+      greatest(0, coalesce(visit.scheduled_end_date, visit.visit_date) - visit.visit_date) * 24
+      + extract(epoch FROM (
+        date_trunc('minute', visit.visit_date + visit.scheduled_end_time)
+        - date_trunc('minute', visit.visit_date + visit.scheduled_start_time)
+      )) / 3600
+    ), 2) END`
+  const [result] = await sql<TimeBillingPageData[]>`
+    WITH matching AS MATERIALIZED (
+      SELECT visit.id, visit.visit_date, visit.scheduled_start_time, visit.scheduled_end_time,
+        visit.patient_id, visit.caregiver_member_id, ${clientName} AS client_name, ${caregiverName} AS caregiver_name,
+        coalesce(financial.service_type, visit.service_type) AS service_type,
+        coalesce(nullif(visit.mileage_miles, 'NaN'::numeric), 0) AS miles, approval.id AS approval_id,
+        financial.id AS financial_id, entry.id AS entry_id,
+        CASE WHEN financial.status = 'voided' THEN 'voided'
+          WHEN approval.approval_status = 'approved' THEN 'approved' ELSE 'pending' END AS status,
+        coalesce(nullif(financial.approved_actual_hours, 'NaN'::numeric), nullif(approval.approved_actual_hours, 'NaN'::numeric),
+          nullif(entry.actual_hours, 'NaN'::numeric), ${scheduledHours}) AS actual_hours,
+        coalesce(nullif(financial.approved_billable_hours, 'NaN'::numeric), nullif(approval.approved_billable_hours, 'NaN'::numeric),
+          nullif(entry.billable_hours, 'NaN'::numeric), ${scheduledHours}) AS billable_hours
+      ${monthVisits(agencyId, timeBillingMonthBounds(query))}
+      ${client} ${caregiver} ${from} ${to} ${search}
+    ), totals AS (
+      SELECT count(*) FILTER (WHERE status = 'pending')::integer AS pending,
+        count(*) FILTER (WHERE status = 'approved')::integer AS approved,
+        count(*) FILTER (WHERE status = 'voided')::integer AS voided,
+        coalesce(sum(billable_hours) FILTER (WHERE status = 'approved'), 0)::float8 AS hours,
+        coalesce(sum(miles) FILTER (WHERE status = 'approved'), 0)::float8 AS mileage,
+        count(*) FILTER (WHERE status = ${query.status})::integer AS selected_total
+      FROM matching
+    ), paging AS (
+      SELECT *, least(${query.page}::integer, greatest(0, (selected_total - 1) / ${TIME_BILLING_PAGE_SIZE}::integer)) AS page
+      FROM totals
+    ), selected AS (
+      SELECT * FROM matching WHERE status = ${query.status}
+      ORDER BY visit_date DESC, scheduled_start_time, id
+      LIMIT ${TIME_BILLING_PAGE_SIZE} OFFSET (SELECT page * ${TIME_BILLING_PAGE_SIZE}::integer FROM paging)
+    )
+    SELECT page, jsonb_build_object('pending', pending, 'approved', approved, 'voided', voided) AS counts,
+      hours AS "approvedHours", mileage AS "totalMileage",
+      (SELECT coalesce(jsonb_agg(jsonb_build_object(
+        'id', visit.id, 'scheduledVisitId', visit.id, 'date', visit.visit_date, 'clientId', coalesce(visit.patient_id::text, ''),
+        'caregiverId', coalesce(visit.caregiver_member_id::text, ''), 'clientName', visit.client_name, 'caregiverName', visit.caregiver_name,
+        'timeLabel', concat(coalesce(left(visit.scheduled_start_time::text, 5), '--:--'), ' - ',
+                            coalesce(left(visit.scheduled_end_time::text, 5), '--:--')),
+        'actualHours', visit.actual_hours, 'billableHours', visit.billable_hours,
+        'serviceType', CASE WHEN visit.service_type = 'skilled' THEN 'skilled' ELSE 'non_skilled' END,
+        'mileageMiles', visit.miles, 'note', coalesce(approval.approval_comment, financial.coordinator_note),
+        'clockInLocationException', entry.clock_in_location_exception, 'clockOutLocationException', entry.clock_out_location_exception,
+        'status', visit.status
+      ) ORDER BY visit.visit_date DESC, visit.scheduled_start_time, visit.id), '[]'::jsonb)
+      FROM selected visit
+      LEFT JOIN public.visit_approvals approval ON approval.id = visit.approval_id
+      LEFT JOIN public.visit_financials financial ON financial.id = visit.financial_id
+      LEFT JOIN public.visit_time_entries entry ON entry.id = visit.entry_id
+      ) AS rows
+    FROM paging`
+  if (!result) throw new Error('Time and billing page unavailable')
+  return result
+}
+
+export async function fetchTimeBillingRows(input: unknown) {
+  const parsed = timeBillingQuerySchema.safeParse(input)
+  if (!parsed.success) return { data: null, error: 'Check the month and filters and try again.' }
+  try {
+    return await withCareOperationsManager(async actor => {
+      const data = await selectTimeBillingPage(actor.agencyId, parsed.data)
+      await sql`INSERT INTO public.audit_log(agency_id,table_name,record_id,action,performed_by_user_id,details)
         VALUES(${actor.agencyId}::uuid,'visit_financials',NULL,'READ',${actor.id}::uuid,
-        ${JSON.stringify({operation:'read_time_billing_dashboard',resource_ids:result.rows.map(row=>row.scheduledVisitId),result_count:result.rows.length})}::jsonb)`
-      return {...result,agencyId:actor.agencyId}
+          ${JSON.stringify({
+            operation: 'read_time_billing_dashboard',
+            resource_ids: data.rows.map(row => row.scheduledVisitId), result_count: data.rows.length,
+          })}::jsonb)`
+      return { data, agencyId: actor.agencyId, error: null }
     })
-  }catch{return {rows:[],error:'Unable to load time and billing'}}
+  } catch {
+    return { data: null, error: 'Unable to load time and billing.' }
+  }
 }
 
-async function fetchScopedTimeBillingRows(
-  opts: { startDate?: string; endDate?: string; agencyId: string }
-): Promise<{ rows: TimeBillingRow[]; error?: string }> {
-  let visitList: TimeBillingVisitRow[]
+export async function fetchTimeBillingFilterOptions(input: unknown) {
+  const parsed = timeBillingMonthSchema.safeParse(input)
+  if (!parsed.success) return { data: null, error: 'Check the month and try again.' }
   try {
-    const startFilter = opts?.startDate ? sql`AND visit_date >= ${opts.startDate}` : sql``
-    const endFilter = opts?.endDate ? sql`AND visit_date <= ${opts.endDate}` : sql``
-    const agencyFilter = opts?.agencyId ? sql`AND agency_id = ${opts.agencyId}` : sql``
-    const rawVisitList = await sql<RawTimeBillingVisitRow[]>`
-      SELECT id, patient_id, caregiver_member_id, visit_date, scheduled_start_time,
-             scheduled_end_time, scheduled_end_date, service_type, mileage_miles
-      FROM scheduled_visits
-      WHERE status = 'completed'
-      ${agencyFilter}
-      ${startFilter}
-      ${endFilter}
-      ORDER BY visit_date DESC
-    `
-    visitList = rawVisitList.map(normalizeTimeBillingVisitRow)
-  } catch (err) {
-    return { rows: [], error: err instanceof Error ? err.message : 'Failed to load visits' }
-  }
-
-  if (visitList.length === 0) return { rows: [] }
-
-  const patientIds = Array.from(new Set(visitList.map((v) => v.patient_id)))
-  const caregiverIds = Array.from(
-    new Set(visitList.flatMap((v) => (v.caregiver_member_id ? [v.caregiver_member_id] : [])))
-  )
-  const visitIds = visitList.map((v) => v.id)
-
-  type PatRow = { id: string; first_name: string | null; last_name: string | null }
-  type CgRow = { id: string; first_name: string | null; last_name: string | null }
-  type FinancialRow = {
-    scheduled_visit_id: string
-    service_type?: string | null
-    status?: string | null
-    approved_billable_hours?: number | null
-    approved_actual_hours?: number | null
-    coordinator_note?: string | null
-  }
-  type ApprovalRow = {
-    scheduled_visit_id: string
-    approval_status: string | null
-    approved_billable_hours?: number | null
-    approved_actual_hours?: number | null
-    approval_comment?: string | null
-  }
-  type EntryRow = {
-    scheduled_visit_id: string
-    actual_hours?: number | null
-    billable_hours?: number | null
-  }
-
-  let patRows: PatRow[]
-  let cgRows: CgRow[]
-  let financialRows: FinancialRow[]
-  let approvalRows: ApprovalRow[]
-  let entryRows: EntryRow[]
-
-  try {
-    ;[patRows, cgRows, financialRows, approvalRows, entryRows] = await Promise.all([
-      sql<PatRow[]>`
-        SELECT id, first_name, last_name FROM patients
-        WHERE id = ANY(${patientIds}::uuid[])
-      `,
-      caregiverIds.length > 0
-        ? sql<CgRow[]>`
-            SELECT id, first_name, last_name FROM caregiver_members
-            WHERE id = ANY(${caregiverIds}::uuid[])
-          `
-        : Promise.resolve([] as CgRow[]),
-      sql<FinancialRow[]>`
-        SELECT scheduled_visit_id, service_type, status, approved_billable_hours,
-               approved_actual_hours, coordinator_note
-        FROM visit_financials
-        WHERE scheduled_visit_id = ANY(${visitIds}::uuid[])
-      `,
-      sql<ApprovalRow[]>`
-        SELECT scheduled_visit_id, approval_status, approved_billable_hours,
-               approved_actual_hours, approval_comment
-        FROM visit_approvals
-        WHERE scheduled_visit_id = ANY(${visitIds}::uuid[])
-      `,
-      sql<EntryRow[]>`
-        SELECT scheduled_visit_id, actual_hours, billable_hours
-        FROM visit_time_entries
-        WHERE scheduled_visit_id = ANY(${visitIds}::uuid[])
-      `,
-    ])
-  } catch (err) {
-    return { rows: [], error: err instanceof Error ? err.message : 'Failed to load visit details' }
-  }
-
-  const patientNameById = new Map(
-    patRows.map((r) => [r.id, patientFullName(r as { first_name: string; last_name: string })])
-  )
-  const caregiverNameById = new Map(
-    cgRows.map((r) => [r.id, [r.first_name, r.last_name].filter(Boolean).join(' ') || 'Caregiver'])
-  )
-
-  const financialByVisitId = new Map(financialRows.map((r) => [r.scheduled_visit_id, r]))
-  const approvalByVisitId = new Map(approvalRows.map((r) => [r.scheduled_visit_id, r]))
-  const entryByVisitId = new Map(entryRows.map((r) => [r.scheduled_visit_id, r]))
-
-  const rows: TimeBillingRow[] = visitList
-    .filter((sv) => financialByVisitId.has(String(sv.id)) || approvalByVisitId.has(String(sv.id)))
-    .map((sv) => {
-      const date = sv.visit_date ?? ''
-      const financial = financialByVisitId.get(sv.id)
-      const approval = approvalByVisitId.get(sv.id)
-      const entry = entryByVisitId.get(sv.id)
-      const serviceType =
-        ((financial?.service_type ?? sv.service_type) === 'skilled' ? 'skilled' : 'non_skilled') as
-          | 'non_skilled'
-          | 'skilled'
-      const caregiverId = sv.caregiver_member_id ?? ''
-      const scheduleHours = hoursFromScheduleWithDates(
-        sv.visit_date,
-        sv.scheduled_start_time,
-        sv.scheduled_end_date,
-        sv.scheduled_end_time
-      )
-
-      const resolve = (
-        fin: number | null | undefined,
-        appr: number | null | undefined,
-        ent: number | null | undefined
-      ) => {
-        const f = fin != null ? Number(fin) : NaN
-        const a = appr != null ? Number(appr) : NaN
-        const e = ent != null ? Number(ent) : NaN
-        return round2(Number.isFinite(f) ? f : Number.isFinite(a) ? a : Number.isFinite(e) ? e : scheduleHours)
-      }
-
-      const actualHours = resolve(
-        financial?.approved_actual_hours,
-        approval?.approved_actual_hours,
-        entry?.actual_hours
-      )
-      const billableHours = resolve(
-        financial?.approved_billable_hours,
-        approval?.approved_billable_hours,
-        entry?.billable_hours
-      )
-
-      const status: TimeBillingStatus =
-        financial?.status === 'voided'
-          ? 'voided'
-          : approval?.approval_status === 'approved'
-            ? 'approved'
-            : 'pending'
-
-      return {
-        id: sv.id,
-        scheduledVisitId: sv.id,
-        date,
-        clientId: sv.patient_id ?? '',
-        caregiverId,
-        clientName: patientNameById.get(sv.patient_id) ?? 'Client',
-        caregiverName: caregiverId ? (caregiverNameById.get(caregiverId) ?? 'Caregiver') : '—',
-        timeLabel: `${toHHMM(sv.scheduled_start_time)} - ${toHHMM(sv.scheduled_end_time)}`,
-        actualHours,
-        billableHours,
-        serviceType,
-        mileageMiles: sv.mileage_miles != null ? Number(sv.mileage_miles) : 0,
-        note: approval?.approval_comment ?? financial?.coordinator_note ?? null,
-        status,
-      }
+    return await withCareOperationsManager(async actor => {
+      const [data] = await sql<TimeBillingFilterOptions[]>`
+        WITH month_people AS MATERIALIZED (
+          SELECT visit.patient_id::text AS client_id, ${clientName} AS client_name,
+            coalesce(visit.caregiver_member_id::text, '') AS caregiver_id,
+            CASE WHEN visit.caregiver_member_id IS NULL THEN 'Unassigned' ELSE ${caregiverName} END AS caregiver_name
+          ${monthVisits(actor.agencyId, timeBillingMonthBounds(parsed.data))}
+        )
+        SELECT (SELECT coalesce(jsonb_agg(to_jsonb(option) ORDER BY lower(name), id), '[]'::jsonb)
+          FROM (SELECT DISTINCT client_id AS id, client_name AS name FROM month_people WHERE client_id IS NOT NULL) option) AS clients,
+          (SELECT coalesce(jsonb_agg(to_jsonb(option) ORDER BY lower(name), id), '[]'::jsonb)
+          FROM (SELECT DISTINCT caregiver_id AS id, caregiver_name AS name FROM month_people) option) AS caregivers`
+      await sql`INSERT INTO public.audit_log(agency_id,table_name,action,performed_by_user_id,details)
+        VALUES(${actor.agencyId}::uuid,'visit_financials','READ',${actor.id}::uuid,
+          ${JSON.stringify({ operation: 'read_time_billing_filter_options' })}::jsonb)`
+      return { data: data ?? { clients: [], caregivers: [] }, error: null }
     })
-
-  return { rows }
+  } catch {
+    return { data: null, error: 'Unable to load filters.' }
+  }
 }

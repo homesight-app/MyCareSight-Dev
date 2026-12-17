@@ -9,6 +9,9 @@ import {
   type ManagerVisitEditSnapshot,
 } from '@/lib/schemas/manager-visit-edit'
 import { resolveVisitTimezoneFromZip } from '@/lib/visit-location-timezone'
+import type { VisitLocationExceptionReason } from '@/lib/visit-location-exceptions'
+import { enforceWeeklyScheduleLimits, lockScheduleClientByVisit, readWeeklyScheduleChanges, WeeklyScheduleReviewRequired } from '@/lib/repositories/weekly-scheduling-limits'
+import type { WeeklyScheduleLimitReview, WeeklyScheduleOverride } from '@/lib/schemas/weekly-scheduling-limits'
 
 type VisitRow = {
   id: string
@@ -37,6 +40,8 @@ type TimeRow = {
   actual_hours: number | null
   billable_hours: number | null
   entry_status: string
+  clock_in_location_exception: VisitLocationExceptionReason | null
+  clock_out_location_exception: VisitLocationExceptionReason | null
 }
 
 type FinancialRow = { id: string; status: string; visit_approval_id: string | null }
@@ -117,10 +122,12 @@ async function loadVisitForActor(agencyId: string, visitId: string, lock = false
 async function loadTime(agencyId: string, visitId: string, lock = false) {
   const rows = lock
     ? await sql<TimeRow[]>`SELECT id,caregiver_member_id,clock_in_time,clock_out_time,adjusted_start_time,
-        adjusted_end_time,actual_hours,billable_hours,entry_status FROM public.visit_time_entries
+        adjusted_end_time,actual_hours,billable_hours,entry_status,clock_in_location_exception,clock_out_location_exception
+        FROM public.visit_time_entries
         WHERE scheduled_visit_id=${visitId}::uuid AND agency_id=${agencyId}::uuid FOR UPDATE`
     : await sql<TimeRow[]>`SELECT id,caregiver_member_id,clock_in_time,clock_out_time,adjusted_start_time,
-        adjusted_end_time,actual_hours,billable_hours,entry_status FROM public.visit_time_entries
+        adjusted_end_time,actual_hours,billable_hours,entry_status,clock_in_location_exception,clock_out_location_exception
+        FROM public.visit_time_entries
         WHERE scheduled_visit_id=${visitId}::uuid AND agency_id=${agencyId}::uuid`
   return rows[0]
 }
@@ -171,6 +178,8 @@ export async function readManagerVisitEditSnapshot(scheduledVisitId: string): Pr
         actualHours: entry?.actual_hours === null || entry?.actual_hours === undefined ? null : Number(entry.actual_hours),
         timeSource: timeSource(entry),
         financialStatus: financial?.status ?? null,
+        clockInLocationException: entry?.clock_in_location_exception ?? null,
+        clockOutLocationException: entry?.clock_out_location_exception ?? null,
       } satisfies ManagerVisitEditSnapshot
     })
     return { data }
@@ -213,13 +222,17 @@ export async function prepareManagerVisitTimeSnapshot(scheduledVisitId: string):
   }
 }
 
-export async function updateManagerVisit(input: ManagerVisitEditInput): Promise<{ ok?: true; error?: string }> {
+export async function updateManagerVisit(input: ManagerVisitEditInput, override?: WeeklyScheduleOverride): Promise<{
+  ok?: true; error?: string; limitReview?: WeeklyScheduleLimitReview
+}> {
   const parsed = managerVisitEditSchema.safeParse(input)
   if (!parsed.success) return { error: parsed.error.issues[0]?.message ?? 'Check the visit details.' }
 
   try {
     await withCareOperationsManager(async actor => {
       const data = parsed.data
+      const checkHours = data.scope === 'schedule' || (data.scope === 'status' && data.status !== 'missed')
+      if (checkHours) await lockScheduleClientByVisit(actor.agencyId, data.scheduledVisitId)
       const visit = await loadVisitForActor(actor.agencyId, data.scheduledVisitId, true)
       if (new Date(visit.updated_at).getTime() !== new Date(data.expectedUpdatedAt).getTime()) {
         throw new ManagerVisitEditError('The visit changed. Refresh and review it before saving.')
@@ -312,6 +325,7 @@ export async function updateManagerVisit(input: ManagerVisitEditInput): Promise<
         }
       }
 
+      const before = checkHours ? await readWeeklyScheduleChanges(actor.agencyId, visit.patient_id, [visit.id]) : []
       let updatedRows: UpdatedVisitRow[]
       if (data.scope === 'schedule') {
         updatedRows = await sql<UpdatedVisitRow[]>`UPDATE public.scheduled_visits SET
@@ -341,6 +355,7 @@ export async function updateManagerVisit(input: ManagerVisitEditInput): Promise<
       }
       const updatedVisit = updatedRows[0]
       if (!updatedVisit) throw new Error('Visit was not updated')
+      if (checkHours) await enforceWeeklyScheduleLimits(actor,visit.patient_id,before,[visit.id],override)
       const correctedStatus = updatedVisit.status
 
       let entryId = entry?.id ?? null
@@ -430,6 +445,7 @@ export async function updateManagerVisit(input: ManagerVisitEditInput): Promise<
     })
     return { ok: true }
   } catch (error) {
+    if (error instanceof WeeklyScheduleReviewRequired) return { error: error.message, limitReview: error.limitReview }
     logSafeDatabaseFailure(error)
     return { error: publicError(error) }
   }

@@ -7,6 +7,9 @@ import { toast } from 'sonner'
 import Modal from '@/components/Modal'
 import Button from '@/components/ui/PrimaryButton'
 import { CaregiverAssignmentList } from '@/components/CaregiverAssignmentList'
+import VisitLocationExceptionDetails from '@/components/VisitLocationExceptionDetails'
+import WeeklyScheduleOverrideField from '@/components/WeeklyScheduleOverrideField'
+import type { WeeklyScheduleLimitReview, WeeklyScheduleOverride } from '@/lib/schemas/weekly-scheduling-limits'
 import { getCaregiverCandidatesForVisitAction } from '@/app/actions/visit-candidates'
 import type { CaregiverMatchOption } from '@/lib/caregiver-matching'
 import {
@@ -26,7 +29,7 @@ import {
   type ManagerVisitTimeEditInput,
 } from '@/lib/schemas/manager-visit-edit'
 
-type ActionResult = { success: boolean; error?: string; fieldErrors?: Record<string, string[]> }
+type ActionResult = { success: boolean; error?: string; fieldErrors?: Record<string, string[]>; limitReview?: WeeklyScheduleLimitReview }
 type Props = {
   scope: ManagerVisitEditScope | null
   snapshot: ManagerVisitEditSnapshot
@@ -34,7 +37,7 @@ type Props = {
   requiredSkills: string[]
   preferredSkills: string[]
   onClose: () => void
-  onSubmit: (input: ManagerVisitEditInput) => Promise<ActionResult>
+  onSubmit: (input: ManagerVisitEditInput, override?: WeeklyScheduleOverride) => Promise<ActionResult>
   onSaved: () => void
 }
 
@@ -108,14 +111,38 @@ function applyServerErrors<T extends FieldValues>(
   }
 }
 
-function FormActions({ saving, onClose }: { saving: boolean; onClose: () => void }) {
+function FormActions({ saving, onClose, overriding, requireReason }: {
+  saving: boolean; onClose: () => void; overriding?: boolean; requireReason?: boolean
+}) {
   return <div className="flex justify-end gap-2">
     <Button type="button" variant="secondary" onClick={onClose} disabled={saving}>Cancel</Button>
-    <Button type="submit" loading={saving}>Save change</Button>
+    <Button type="submit" loading={saving} disabled={requireReason}>{overriding ? 'Override and Save' : 'Save change'}</Button>
   </div>
 }
 
+function useWeeklyLimitReview(onSubmit: Props['onSubmit']) {
+  const [review, setReview] = useState<WeeklyScheduleLimitReview | null>(null)
+  const [reason, setReason] = useState('')
+  const clearReview = () => {
+    setReview(null)
+    setReason('')
+  }
+  const save = async (values: ManagerVisitEditInput) => {
+    const result = review ? await onSubmit(values, { reviewKey: review.reviewKey, reason }) : await onSubmit(values)
+    if (result.limitReview) {
+      if (!review && values.changeNote.length <= 500) setReason(values.changeNote)
+      setReview(result.limitReview)
+    }
+    return result
+  }
+  return {
+    save, clearReview, overriding: Boolean(review), requireReason: Boolean(review && !reason.trim()),
+    field: review && <WeeklyScheduleOverrideField review={review} reason={reason} onReasonChange={setReason} />,
+  }
+}
+
 function ScheduleForm({ snapshot, onClose, onSubmit, onSaved }: Pick<Props, 'snapshot' | 'onClose' | 'onSubmit' | 'onSaved'>) {
+  const override = useWeeklyLimitReview(onSubmit)
   const { register, handleSubmit, setError, formState: { errors, isSubmitting } } = useForm<ManagerVisitScheduleEditInput>({
     resolver: zodResolver(managerVisitScheduleEditSchema),
     mode: 'onBlur',
@@ -126,7 +153,8 @@ function ScheduleForm({ snapshot, onClose, onSubmit, onSaved }: Pick<Props, 'sna
     },
   })
   const submit = handleSubmit(async values => {
-    const result = await onSubmit(values)
+    const result = await override.save(values)
+    if (result.limitReview) return
     applyServerErrors(setError, result.fieldErrors)
     if (!result.success) return toast.error(result.error ?? 'Unable to update the visit schedule.')
     toast.success('Visit schedule updated')
@@ -136,14 +164,15 @@ function ScheduleForm({ snapshot, onClose, onSubmit, onSaved }: Pick<Props, 'sna
     <p className="rounded-lg border border-blue-200 bg-blue-50 p-3 text-xs text-blue-900">
       This changes only this visit occurrence. Edit the recurring series from the client Schedule.
     </p>
-    <div className="grid gap-4 sm:grid-cols-2">
+    <div className="grid gap-4 sm:grid-cols-2" onChange={override.clearReview}>
       <div><label htmlFor="visit-schedule-start-date" className="text-sm font-medium">Start date <span className="text-red-600">*</span></label><input id="visit-schedule-start-date" type="date" {...register('visitDate')} aria-invalid={!!errors.visitDate} className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2" /><FieldError message={errors.visitDate?.message} /></div>
       <div><label htmlFor="visit-schedule-end-date" className="text-sm font-medium">End date <span className="text-red-600">*</span></label><input id="visit-schedule-end-date" type="date" {...register('scheduledEndDate')} aria-invalid={!!errors.scheduledEndDate} className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2" /><FieldError message={errors.scheduledEndDate?.message} /></div>
       <div><label htmlFor="visit-schedule-start-time" className="text-sm font-medium">Start time <span className="text-red-600">*</span></label><input id="visit-schedule-start-time" type="time" {...register('scheduledStartTime')} aria-invalid={!!errors.scheduledStartTime} className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2" /><FieldError message={errors.scheduledStartTime?.message} /></div>
       <div><label htmlFor="visit-schedule-end-time" className="text-sm font-medium">End time <span className="text-red-600">*</span></label><input id="visit-schedule-end-time" type="time" {...register('scheduledEndTime')} aria-invalid={!!errors.scheduledEndTime} className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2" /><FieldError message={errors.scheduledEndTime?.message} /></div>
     </div>
     <NoteField register={register} error={errors.changeNote?.message} />
-    <FormActions saving={isSubmitting} onClose={onClose} />
+    {override.field}
+    <FormActions saving={isSubmitting} onClose={onClose} overriding={override.overriding} requireReason={override.requireReason} />
   </form>
 }
 
@@ -240,6 +269,7 @@ function CaregiverForm(props: Props) {
 }
 
 function StatusForm({ snapshot, onClose, onSubmit, onSaved }: Pick<Props, 'snapshot' | 'onClose' | 'onSubmit' | 'onSaved'>) {
+  const override = useWeeklyLimitReview(onSubmit)
   const { register, handleSubmit, setError, formState: { errors, isSubmitting } } = useForm<ManagerVisitStatusEditInput>({
     resolver: zodResolver(managerVisitStatusEditSchema), mode: 'onBlur',
     defaultValues: {
@@ -248,14 +278,15 @@ function StatusForm({ snapshot, onClose, onSubmit, onSaved }: Pick<Props, 'snaps
     },
   })
   const submit = handleSubmit(async values => {
-    const result = await onSubmit(values)
+    const result = await override.save(values)
+    if (result.limitReview) return
     applyServerErrors(setError, result.fieldErrors)
     if (!result.success) return toast.error(result.error ?? 'Unable to update the visit status.')
     toast.success('Visit status updated')
     onSaved()
   })
   return <form onSubmit={submit} noValidate className="space-y-5">
-    <div>
+    <div onChange={override.clearReview}>
       <label htmlFor="visit-status" className="text-sm font-medium">Status <span className="text-red-600">*</span></label>
       <select id="visit-status" {...register('status')} aria-invalid={!!errors.status} className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2">
         <option value="scheduled">{snapshot.status === 'on_hold' ? 'Resume as scheduled' : 'Scheduled'}</option>
@@ -266,7 +297,8 @@ function StatusForm({ snapshot, onClose, onSubmit, onSaved }: Pick<Props, 'snaps
       <FieldError message={errors.status?.message} />
     </div>
     <NoteField register={register} error={errors.changeNote?.message} />
-    <FormActions saving={isSubmitting} onClose={onClose} />
+    {override.field}
+    <FormActions saving={isSubmitting} onClose={onClose} overriding={override.overriding} requireReason={override.requireReason} />
   </form>
 }
 
@@ -357,7 +389,14 @@ export default function ManagerVisitScopedEditModal(props: Props) {
     if (props.scope === 'location') return <LocationForm {...props} />
     if (props.scope === 'caregiver') return <CaregiverForm {...props} />
     if (props.scope === 'status') return <StatusForm {...props} />
-    return <TimeForm {...props} />
+    return <div className="space-y-4">
+      <VisitLocationExceptionDetails
+        clockInLocationException={props.snapshot.clockInLocationException}
+        clockOutLocationException={props.snapshot.clockOutLocationException}
+        needsReview={props.snapshot.financialStatus !== 'approved' && props.snapshot.financialStatus !== 'voided'}
+      />
+      <TimeForm {...props} />
+    </div>
   }, [props])
   return <Modal isOpen={!!props.scope} onClose={props.onClose} title={props.scope ? titles[props.scope] : ''}
     size={props.scope === 'caregiver' || props.scope === 'time' ? 'xl' : 'md'}

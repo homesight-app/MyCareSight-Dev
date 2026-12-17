@@ -580,6 +580,63 @@
         "production",
         "environment-base"
       ]
+    },
+    {
+      "id": "067",
+      "name": "caregiver-clock-location-exceptions",
+      "file": "067-caregiver-clock-location-exceptions.sql",
+      "verifier": "067-verify-caregiver-clock-location-exceptions.sql",
+      "checksumSha256": "dc318425b5891a5cb520bf81447474d7fbd327488ea9e601ef859f14ca0fc3c0",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": []
+      },
+      "environments": [
+        "development",
+        "uat",
+        "production-staging",
+        "production",
+        "environment-base"
+      ]
+    },
+    {
+      "id": "068",
+      "name": "recurring-visit-refill-templates",
+      "file": "068-recurring-visit-refill-templates.sql",
+      "verifier": "068-verify-recurring-visit-refill-templates.sql",
+      "checksumSha256": "68d6cc7ae2ab85b46517dc3d75f198bd80c837d48ae294a54d4e20419d91ba03",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": []
+      },
+      "environments": [
+        "development",
+        "uat",
+        "production-staging",
+        "production",
+        "environment-base"
+      ]
+    },
+    {
+      "id": "069",
+      "name": "caregiver-request-queue-indexes",
+      "file": "069-caregiver-request-queue-indexes.sql",
+      "verifier": "069-verify-caregiver-request-queue-indexes.sql",
+      "checksumSha256": "b2a692e4cc83c7078f8e67e3cd55e51be362bf0470fa44a9984bbe29c7f78209",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": []
+      },
+      "environments": [
+        "development",
+        "uat",
+        "production-staging",
+        "production",
+        "environment-base"
+      ]
     }
   ]
 }

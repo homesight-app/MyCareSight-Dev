@@ -5,12 +5,14 @@ import { CACHE_TAG_CAREGIVER_VISIT_EXECUTION, caregiverVisitExecutionTag } from 
 import { getSession } from '@/lib/auth'
 import { fetchCaregiverPastVisitSummary } from '@/lib/caregiver-visit-execution'
 import type { CaregiverPastVisitSummaryDTO } from '@/lib/caregiver-visit-execution'
+import type { VisitLocationExceptionReason } from '@/lib/visit-location-exceptions'
 import {
   clockInCaregiverVisit,
   clockOutCaregiverVisit,
   saveCaregiverVisitNotes,
   setCaregiverVisitTaskCompleted,
   withAuditedActiveCaregiverRead,
+  type CaregiverClockResult,
 } from '@/lib/repositories/caregiver-visit-execution'
 
 const CAREGIVER_VISITS = '/pages/caregiver/my-care-visits'
@@ -26,25 +28,28 @@ function revalidateVisitPages(visitId: string) {
 export async function caregiverClockInAction(
   visitId: string,
   latitude: number | null,
-  longitude: number | null
-): Promise<{ ok?: true; error?: string }> {
-  const result = await clockInCaregiverVisit({ visitId, latitude, longitude })
+  longitude: number | null,
+  locationException?: VisitLocationExceptionReason
+): Promise<CaregiverClockResult> {
+  const result = await clockInCaregiverVisit({ visitId, latitude, longitude, locationException })
   if (!result.ok) return result
 
   revalidateVisitPages(visitId)
-  return { ok: true }
+  return result
 }
 
 export async function caregiverClockOutAction(
   visitId: string,
   latitude: number | null,
-  longitude: number | null
-): Promise<{ ok?: true; error?: string }> {
-  const result = await clockOutCaregiverVisit({ visitId, latitude, longitude })
+  longitude: number | null,
+  locationException?: VisitLocationExceptionReason
+): Promise<CaregiverClockResult> {
+  const result = await clockOutCaregiverVisit({ visitId, latitude, longitude, locationException })
   if (!result.ok) return result
 
   revalidateVisitPages(visitId)
-  return { ok: true }
+  revalidatePath('/pages/agency/time-billing')
+  return result
 }
 
 export async function caregiverSetTaskCompletedAction(

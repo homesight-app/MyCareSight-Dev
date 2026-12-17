@@ -1,7 +1,9 @@
 import zipcodes from 'zipcodes'
 import sql from '@/db'
 import * as q from '@/lib/supabase/query'
-import { managerGetSchedulesByIds } from '@/lib/repositories/manager-scheduling'
+import { withCareOperationsManager } from '@/lib/repositories/visit-financial-reads'
+import { readCaregiverRequestQueuePage, readPendingCaregiverRequestCounts, readResolvedCaregiverRequestCounts } from '@/lib/repositories/caregiver-request-queue'
+import type { CaregiverRequestKind } from '@/lib/schemas/visit-list'
 import type { ScheduleRow } from '@/lib/supabase/query/schedules'
 import { decodeVisitTaskCodes, extractVisitTaskToken, isUuidToken } from '@/lib/visit-task-codes'
 import { normalizeUsZipForLookup } from '@/lib/us-postal-code'
@@ -34,6 +36,7 @@ export type AssignmentVisitCardDTO = {
   timeLabel: string
   locationLabel: string
   requests: AssignmentRequestCardDTO[]
+  requestTotal: number
 }
 
 export type UnassignmentRequestListItemDTO = {
@@ -162,139 +165,64 @@ type StaffRow = {
   job_title?: string | null
 }
 
-export async function fetchVisitAssignmentDashboardData(agencyId: string | null): Promise<{
-  visits: AssignmentVisitCardDTO[]
-  unassignmentItems: UnassignmentRequestListItemDTO[]
-  resolved: ResolvedAssignmentRowDTO[]
-  assignmentApprovedTotal: number
-  assignmentDeclinedTotal: number
-  unassignmentApprovedTotal: number
-  unassignmentDeclinedTotal: number
-  error?: string
-}> {
+export async function fetchVisitAssignmentDashboardData(kind: CaregiverRequestKind, page: number) {
+  return withCareOperationsManager(async actor => {
+    const result = await loadRequestDashboard(actor.agencyId, kind, page)
+    await sql`INSERT INTO public.audit_log(agency_id,table_name,record_id,action,performed_by_user_id,details)
+      VALUES(${actor.agencyId}::uuid,'scheduled_visits',NULL,'READ',${actor.id}::uuid,
+        ${JSON.stringify({
+          operation: 'read_caregiver_request_page',
+          request_kind: kind,
+          pending_rows: result.unassignmentItems.length + result.visits.reduce((count, visit) => count + visit.requests.length, 0),
+          resolved_rows: result.resolved.length,
+        })}::jsonb)`
+    return result
+  })
+}
+
+async function loadRequestDashboard(agencyId: string, kind: CaregiverRequestKind, requestedPage: number) {
+  const assignment = kind === 'assignment'
+  const [queue, history, totals] = await Promise.all([
+    readCaregiverRequestQueuePage(agencyId, kind, requestedPage),
+    assignment ? q.getRecentResolvedScheduleAssignmentRequests(40, agencyId)
+      : q.getRecentResolvedScheduleUnassignmentRequests(40, agencyId),
+    readResolvedCaregiverRequestCounts(agencyId, kind),
+  ])
+  if (history.error) throw history.error
+
+  const base = {
+    page: queue.page,
+    pendingAssignmentTotal: assignment ? queue.totalCount : queue.otherCount,
+    pendingUnassignmentTotal: assignment ? queue.otherCount : queue.totalCount,
+    assignmentApprovedTotal: assignment ? totals.approved : 0,
+    assignmentDeclinedTotal: assignment ? totals.declined : 0,
+    unassignmentApprovedTotal: assignment ? 0 : totals.approved,
+    unassignmentDeclinedTotal: assignment ? 0 : totals.declined,
+  }
   const empty = {
+    ...base,
     visits: [] as AssignmentVisitCardDTO[],
     unassignmentItems: [] as UnassignmentRequestListItemDTO[],
     resolved: [] as ResolvedAssignmentRowDTO[],
-    assignmentApprovedTotal: 0,
-    assignmentDeclinedTotal: 0,
-    unassignmentApprovedTotal: 0,
-    unassignmentDeclinedTotal: 0,
   }
 
-  if (!agencyId) return empty
-
-  const [
-    pendingRes,
-    resolvedRes,
-    pendingUnassignRes,
-    resolvedUnassignRes,
-    assignApproved,
-    assignDeclined,
-    unassignApproved,
-    unassignDeclined,
-  ] = await Promise.all([
-    q.getPendingScheduleAssignmentRequests(agencyId),
-    q.getRecentResolvedScheduleAssignmentRequests(40, agencyId),
-    q.getPendingScheduleUnassignmentRequests(agencyId),
-    q.getRecentResolvedScheduleUnassignmentRequests(40, agencyId),
-    sql<[{ count: string }]>`
-      SELECT COUNT(*) AS count
-      FROM schedule_assignment_requests sar
-      WHERE sar.status = 'approved'
-        AND EXISTS (
-          SELECT 1 FROM scheduled_visits sv
-          WHERE sv.id = sar.schedule_id
-            AND sv.agency_id = ${agencyId}
-        )
-    `,
-    sql<[{ count: string }]>`
-      SELECT COUNT(*) AS count
-      FROM schedule_assignment_requests sar
-      WHERE sar.status = 'declined'
-        AND EXISTS (
-          SELECT 1 FROM scheduled_visits sv
-          WHERE sv.id = sar.schedule_id
-            AND sv.agency_id = ${agencyId}
-        )
-    `,
-    sql<[{ count: string }]>`
-      SELECT COUNT(*) AS count
-      FROM schedule_unassignment_requests sur
-      WHERE sur.status = 'approved'
-        AND EXISTS (
-          SELECT 1 FROM scheduled_visits sv
-          WHERE sv.id = sur.schedule_id
-            AND sv.agency_id = ${agencyId}
-        )
-    `,
-    sql<[{ count: string }]>`
-      SELECT COUNT(*) AS count
-      FROM schedule_unassignment_requests sur
-      WHERE sur.status = 'declined'
-        AND EXISTS (
-          SELECT 1 FROM scheduled_visits sv
-          WHERE sv.id = sur.schedule_id
-            AND sv.agency_id = ${agencyId}
-        )
-    `,
-  ])
-
-  if (pendingRes.error) return { ...empty, error: pendingRes.error.message }
-  if (resolvedRes.error) return { ...empty, error: resolvedRes.error.message }
-  if (pendingUnassignRes.error) return { ...empty, error: pendingUnassignRes.error.message }
-  if (resolvedUnassignRes.error) return { ...empty, error: resolvedUnassignRes.error.message }
-
-  const assignmentApprovedTotal = Number(assignApproved[0]?.count ?? 0)
-  const assignmentDeclinedTotal = Number(assignDeclined[0]?.count ?? 0)
-  const unassignmentApprovedTotal = Number(unassignApproved[0]?.count ?? 0)
-  const unassignmentDeclinedTotal = Number(unassignDeclined[0]?.count ?? 0)
-
-  const pendingRows = (pendingRes.data ?? []) as ScheduleAssignmentRequestRow[]
-  const resolvedRows = (resolvedRes.data ?? []) as ScheduleAssignmentRequestRow[]
-  const unassignRows = (pendingUnassignRes.data ?? []) as ScheduleUnassignmentRequestRow[]
-  const resolvedUnassignRows = (resolvedUnassignRes.data ?? []) as ScheduleUnassignmentRequestRow[]
+  const pendingRows = assignment ? queue.rows : []
+  const resolvedRows = assignment ? (history.data ?? []) as ScheduleAssignmentRequestRow[] : []
+  const unassignRows = assignment ? [] : queue.rows
+  const resolvedUnassignRows = assignment ? [] : (history.data ?? []) as ScheduleUnassignmentRequestRow[]
 
   const scheduleIds = sanitizeUuidList(pendingRows.map((r) => r.schedule_id))
   const resolvedScheduleIds = sanitizeUuidList(resolvedRows.map((r) => r.schedule_id))
   const unassignScheduleIds = sanitizeUuidList(unassignRows.map((r) => r.schedule_id))
   const resolvedUnassignScheduleIds = sanitizeUuidList(resolvedUnassignRows.map((r) => r.schedule_id))
 
-  if (
-    scheduleIds.length === 0 &&
-    resolvedScheduleIds.length === 0 &&
-    unassignScheduleIds.length === 0 &&
-    resolvedUnassignScheduleIds.length === 0
-  ) {
-    return {
-      visits: [],
-      unassignmentItems: [],
-      resolved: [],
-      assignmentApprovedTotal,
-      assignmentDeclinedTotal,
-      unassignmentApprovedTotal,
-      unassignmentDeclinedTotal,
-    }
-  }
-
   const allScheduleIds = sanitizeUuidList(
     scheduleIds.concat(resolvedScheduleIds).concat(unassignScheduleIds).concat(resolvedUnassignScheduleIds)
   )
 
-  const { data: schedulesData, error: schedErr } = await managerGetSchedulesByIds(allScheduleIds)
-
-  if (schedErr) {
-    return {
-      visits: [],
-      unassignmentItems: [],
-      resolved: [],
-      assignmentApprovedTotal,
-      assignmentDeclinedTotal,
-      unassignmentApprovedTotal,
-      unassignmentDeclinedTotal,
-      error: schedErr.message,
-    }
-  }
+  if (allScheduleIds.length === 0) return empty
+  const { data: schedulesData, error: schedErr } = await q.getScheduledVisitsByIdsAsScheduleRows(allScheduleIds)
+  if (schedErr) throw schedErr
 
   const schedules = (schedulesData ?? []) as ScheduleRow[]
   const scheduleById = new Map(schedules.map((s) => [s.id, s]))
@@ -345,13 +273,13 @@ export async function fetchVisitAssignmentDashboardData(agencyId: string | null)
       ? Promise.resolve([] as PatientRow[])
       : sql<PatientRow[]>`
           SELECT id, first_name, last_name, zip_code, state, city, street_address
-          FROM patients WHERE id = ANY(${patientIds}::uuid[])
+          FROM patients WHERE agency_id = ${agencyId}::uuid AND id = ANY(${patientIds}::uuid[])
         `,
     staffIdList.length === 0
       ? Promise.resolve([] as StaffRow[])
       : sql<StaffRow[]>`
           SELECT id, first_name, last_name, zip_code, skills, role, job_title
-          FROM caregiver_members WHERE id = ANY(${staffIdList}::uuid[])
+          FROM caregiver_members WHERE agency_id = ${agencyId}::uuid AND id = ANY(${staffIdList}::uuid[])
         `,
   ])
 
@@ -370,7 +298,7 @@ export async function fetchVisitAssignmentDashboardData(agencyId: string | null)
     }
   }
 
-  type PendingAgg = { scheduleId: string; requests: AssignmentRequestCardDTO[] }
+  type PendingAgg = { scheduleId: string; requests: AssignmentRequestCardDTO[]; requestTotal: number }
   const bySchedule = new Map<string, PendingAgg>()
 
   for (const row of pendingRows) {
@@ -423,7 +351,7 @@ export async function fetchVisitAssignmentDashboardData(agencyId: string | null)
     if (existing) {
       existing.requests.push(card)
     } else {
-      bySchedule.set(sched.id, { scheduleId: sched.id, requests: [card] })
+      bySchedule.set(sched.id, { scheduleId: sched.id, requests: [card], requestTotal: row.visit_total })
     }
   }
 
@@ -444,6 +372,7 @@ export async function fetchVisitAssignmentDashboardData(agencyId: string | null)
       timeLabel: formatTimeRange(sched.start_time, sched.end_time),
       locationLabel: patientLocationLabel(patient),
       requests: sortedReqs,
+      requestTotal: agg.requestTotal,
     })
   }
 
@@ -530,22 +459,17 @@ export async function fetchVisitAssignmentDashboardData(agencyId: string | null)
   }
 
   return {
+    ...base,
     visits,
     unassignmentItems,
     resolved,
-    assignmentApprovedTotal,
-    assignmentDeclinedTotal,
-    unassignmentApprovedTotal,
-    unassignmentDeclinedTotal,
   }
 }
 
 export async function getPendingAssignmentRequestCountForBadge(
   agencyId: string | null
-): Promise<{ count: number; error?: string }> {
-  const data = await fetchVisitAssignmentDashboardData(agencyId)
-  if (data.error) return { count: 0, error: data.error }
-  const assignmentCount = data.visits.reduce((sum, v) => sum + v.requests.length, 0)
-  const count = assignmentCount + data.unassignmentItems.length
-  return { count }
+): Promise<number> {
+  if (!agencyId) return 0
+  const counts = await readPendingCaregiverRequestCounts(agencyId)
+  return counts.assignment + counts.unassignment
 }

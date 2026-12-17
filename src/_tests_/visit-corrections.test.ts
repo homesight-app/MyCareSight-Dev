@@ -3,6 +3,8 @@ import { PGlite } from '@electric-sql/pglite'
 import { getSession } from '@/lib/auth'
 import { correctVisit } from '@/lib/repositories/visit-corrections'
 import { decideTimeBillingVisit } from '@/lib/repositories/visit-financial-writes'
+import { clockInCaregiverVisit, clockOutCaregiverVisit } from '@/lib/repositories/caregiver-visit-execution'
+import { fetchTimeBillingFilterOptions, fetchTimeBillingRows } from '@/lib/time-billing-dashboard'
 
 jest.mock('server-only', () => ({}), { virtual: true })
 jest.mock('@/lib/auth', () => ({ getSession: jest.fn() }))
@@ -66,11 +68,12 @@ beforeEach(async () => {
     DROP SCHEMA public CASCADE; CREATE SCHEMA public;
     CREATE TABLE public.user_profiles(id uuid PRIMARY KEY,role text,agency_id uuid,is_active boolean);
     CREATE TABLE public.user_agency_roles(user_id uuid,agency_id uuid,role text,status text);
-    CREATE TABLE public.patients(id uuid PRIMARY KEY,agency_id uuid);
-    CREATE TABLE public.caregiver_members(id uuid PRIMARY KEY,agency_id uuid,status text);
+    CREATE TABLE public.patients(id uuid PRIMARY KEY,agency_id uuid,first_name text,last_name text);
+    CREATE TABLE public.caregiver_members(id uuid PRIMARY KEY,agency_id uuid,status text,user_id uuid,first_name text,last_name text);
     CREATE TABLE public.scheduled_visits(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,
       caregiver_member_id uuid,service_type text,status text,status_reason text,
-      visit_date date DEFAULT '2026-10-19',updated_at timestamptz DEFAULT now(),contract_id uuid,scheduled_start_time time);
+      visit_date date DEFAULT '2026-10-19',updated_at timestamptz DEFAULT now(),contract_id uuid,scheduled_start_time time,
+      scheduled_end_time time,scheduled_end_date date,mileage_miles numeric);
     CREATE TABLE public.caregiver_pay_rates(caregiver_member_id uuid,pay_rate numeric,unit_type text,
       service_type text,agency_id uuid,effective_start date,effective_end date);
     CREATE TABLE public.patient_service_contracts(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,
@@ -81,7 +84,10 @@ beforeEach(async () => {
       scheduled_visit_id uuid UNIQUE,patient_id uuid,caregiver_member_id uuid,
       clock_in_time timestamptz,clock_out_time timestamptz,adjusted_start_time timestamptz,
       adjusted_end_time timestamptz,actual_hours numeric,billable_hours numeric,entry_status text,
-      adjustment_comment text,updated_at timestamptz DEFAULT now());
+      clock_in_latitude double precision,clock_in_longitude double precision,
+      clock_out_latitude double precision,clock_out_longitude double precision,
+      adjustment_comment text,clock_in_location_exception text,clock_out_location_exception text,
+      updated_at timestamptz DEFAULT now());
     CREATE TABLE public.visit_financials(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),agency_id uuid,
       scheduled_visit_id uuid UNIQUE,visit_time_entry_id uuid,visit_approval_id uuid,patient_id uuid,
       caregiver_member_id uuid,contract_id uuid,billing_code_id uuid,service_type text,status text,approved_actual_hours numeric,
@@ -108,14 +114,46 @@ beforeEach(async () => {
       performed_by_user_id uuid,details jsonb);
     INSERT INTO public.user_profiles VALUES ('${USER}','company_owner','${AGENCY}',true);
     INSERT INTO public.user_agency_roles VALUES ('${USER}','${AGENCY}','company_owner','active');
-    INSERT INTO public.patients VALUES ('${PATIENT}','${AGENCY}');
-    INSERT INTO public.caregiver_members VALUES ('${CAREGIVER}','${AGENCY}','active');
+    INSERT INTO public.patients VALUES ('${PATIENT}','${AGENCY}','Synthetic','Client');
+    INSERT INTO public.caregiver_members(id,agency_id,status,first_name,last_name) VALUES ('${CAREGIVER}','${AGENCY}','active','Synthetic','Caregiver');
     INSERT INTO public.scheduled_visits(id,agency_id,patient_id,caregiver_member_id,service_type,status)
       VALUES ('${VISIT}','${AGENCY}','${PATIENT}',NULL,'non_skilled','missed');
   `)
   jest.mocked(getSession).mockResolvedValue({
     user: { id: USER }, profile: { role: 'company_owner' },
   } as Awaited<ReturnType<typeof getSession>>)
+})
+
+test('assigned caregiver punches store separate reasons and return the original evidence on retries', async () => {
+  await db.exec(`UPDATE user_profiles SET role = 'staff_member' WHERE id = '${USER}';
+    UPDATE user_agency_roles SET role = 'staff_member' WHERE user_id = '${USER}';
+    UPDATE scheduled_visits SET caregiver_member_id = '${CAREGIVER}', status = 'scheduled' WHERE id = '${VISIT}';`)
+  const missingLocation = { visitId: VISIT, latitude: null, longitude: null, locationException: 'timed_out' }
+  expect(await clockInCaregiverVisit(missingLocation)).toMatchObject({ error: expect.stringMatching(/active caregiver/i) })
+  await db.query('UPDATE caregiver_members SET user_id = $1 WHERE id = $2', [USER, CAREGIVER])
+  failAudit = true
+  expect(await clockInCaregiverVisit(missingLocation)).toMatchObject({ error: expect.any(String) })
+  expect((await db.query('SELECT id FROM visit_time_entries')).rows).toEqual([])
+  failAudit = false
+
+  const clockIn = await clockInCaregiverVisit(missingLocation)
+  expect(clockIn).toMatchObject({ ok: true, recordedAt: expect.any(String), locationException: 'timed_out' })
+  expect(await clockInCaregiverVisit({ visitId: VISIT, latitude: 0, longitude: 0 })).toEqual(clockIn)
+  const clockOut = await clockOutCaregiverVisit({ ...missingLocation, locationException: 'permission_denied' })
+  expect(clockOut).toMatchObject({ ok: true, recordedAt: expect.any(String), locationException: 'permission_denied' })
+  expect(await clockOutCaregiverVisit({ visitId: VISIT, latitude: 0, longitude: 0 })).toEqual(clockOut)
+  expect(await clockInCaregiverVisit(missingLocation)).toEqual(clockIn)
+  const { rows } = await db.query(`SELECT entry_status,clock_in_latitude,clock_out_latitude,
+    clock_in_location_exception,clock_out_location_exception FROM visit_time_entries`)
+  expect(rows).toEqual([{ entry_status: 'pending_review', clock_in_latitude: null, clock_out_latitude: null,
+    clock_in_location_exception: 'timed_out', clock_out_location_exception: 'permission_denied' }])
+  const events = await db.query(`SELECT details->>'operation' AS operation, details->'geolocation_present' AS has_location
+    FROM audit_log ORDER BY ctid`)
+  expect(events.rows).toEqual([
+    { operation: 'clock_in', has_location: false }, { operation: 'clock_in_retry', has_location: null },
+    { operation: 'clock_out', has_location: false }, { operation: 'clock_out_retry', has_location: null },
+    { operation: 'clock_in_retry', has_location: null },
+  ])
 })
 
 test('manual completion preserves EVV fields and creates pending time and billing atomically', async () => {
@@ -134,6 +172,8 @@ test('manual completion preserves EVV fields and creates pending time and billin
   expect((await db.query('SELECT id FROM visit_corrections')).rows).toHaveLength(1)
   expect((await db.query('SELECT reason FROM visit_adjustment_history')).rows).toHaveLength(1)
   expect((await db.query('SELECT details FROM audit_log')).rows).toHaveLength(1)
+  const pending = await fetchTimeBillingRows({ month: 10, year: 2026 })
+  expect(pending.data?.rows).toEqual([expect.objectContaining({ scheduledVisitId: VISIT, status: 'pending', actualHours: 4 })])
 })
 
 test('audit failure rolls back the status, time, billing, and correction history', async () => {
@@ -240,6 +280,9 @@ test('Time & Billing preserves immutable rate and amount snapshots for approval 
         'pending',0,'hour',0,0,'hour',0);`)
 
   expect(await decideTimeBillingVisit(approvalInput)).toEqual({ ok: true })
+  const approvedPage = await fetchTimeBillingRows({ month: 10, year: 2026, status: 'approved' })
+  expect(approvedPage.data).toMatchObject({ counts: { pending: 0, approved: 1, voided: 0 }, approvedHours: 4,
+    rows: [expect.objectContaining({ scheduledVisitId: VISIT, actualHours: 4, billableHours: 4 })] })
   const approved = await db.query<{
     previous_pay_rate:number;current_pay_rate:number;previous_bill_rate:number;current_bill_rate:number;
     current_pay_amount:number;current_bill_amount:number;previous_financial_status:string;current_financial_status:string
@@ -266,4 +309,44 @@ test('Time & Billing preserves immutable rate and amount snapshots for approval 
     SELECT previous_financial_status,current_financial_status FROM visit_adjustment_history
     WHERE current_financial_status='voided' LIMIT 1`)
   expect(voided.rows[0]).toEqual({ previous_financial_status: 'approved', current_financial_status: 'voided' })
+  const voidedPage = await fetchTimeBillingRows({ month: 10, year: 2026, status: 'voided' })
+  expect(voidedPage.data).toMatchObject({ counts: { pending: 0, approved: 0, voided: 1 }, approvedHours: 0,
+    rows: [expect.objectContaining({ scheduledVisitId: VISIT, status: 'voided' })] })
+})
+
+test('Hours Approval pages monthly results with exact filtered totals and keeps incomplete data out', async () => {
+  await db.exec(`
+    INSERT INTO scheduled_visits(id,agency_id,patient_id,caregiver_member_id,service_type,status,
+      visit_date,scheduled_start_time,scheduled_end_time,scheduled_end_date,mileage_miles)
+    SELECT ('a0000000-0000-4000-8000-' || lpad(n::text,12,'0'))::uuid,
+      CASE WHEN n=154 THEN '${OTHER}'::uuid ELSE '${AGENCY}'::uuid END, '${PATIENT}', '${CAREGIVER}',
+      'skilled', 'completed', '2026-10-22', '23:45:45', '00:15:05', '2026-10-23', 12
+    FROM generate_series(100,155) n;
+    INSERT INTO visit_time_entries(agency_id,scheduled_visit_id,clock_in_location_exception)
+      SELECT agency_id,id,'timed_out' FROM scheduled_visits WHERE status = 'completed';
+    INSERT INTO visit_financials(agency_id,scheduled_visit_id,status,approved_billable_hours)
+      SELECT agency_id,id,CASE WHEN id='${id(153)}' THEN 'voided' ELSE 'pending' END,
+        CASE WHEN id='${id(152)}' THEN 2.75 ELSE NULL END
+      FROM scheduled_visits WHERE status = 'completed' AND id <> '${id(155)}';
+    INSERT INTO visit_approvals(agency_id,scheduled_visit_id,visit_time_entry_id,approval_status,approved_billable_hours)
+      SELECT agency_id,scheduled_visit_id,id,'approved',
+        CASE WHEN scheduled_visit_id='${id(152)}' THEN 8 ELSE NULL END
+      FROM visit_time_entries WHERE scheduled_visit_id IN ('${id(152)}','${id(153)}');
+  `)
+  const month = { month: 10, year: 2026 }
+  const first = (await fetchTimeBillingRows(month)).data
+  const last = (await fetchTimeBillingRows({ ...month, page: 9 })).data
+  expect(first).toMatchObject({ counts: { pending: 52, approved: 1, voided: 1 }, approvedHours: 2.75, totalMileage: 12, page: 0 })
+  expect(first?.rows).toHaveLength(50)
+  expect(first?.rows[0]).toMatchObject({ billableHours: 0.5, date: '2026-10-22', clockInLocationException: 'timed_out' })
+  expect(last).toMatchObject({ page: 1, rows: [expect.objectContaining({ id: id(150) }), expect.objectContaining({ id: id(151) })] })
+  expect((await fetchTimeBillingRows({ ...month, search: 'missing' })).data?.counts).toEqual({ pending: 0, approved: 0, voided: 0 })
+  expect((await fetchTimeBillingRows({ ...month, search: 'Synthetic Client', dateFrom: '2026-10-22', status: 'approved' })).data?.rows)
+    .toEqual([expect.objectContaining({ id: id(152), billableHours: 2.75 })])
+  expect((await fetchTimeBillingFilterOptions(month)).data).toEqual({
+    clients: [{ id: PATIENT, name: 'Synthetic Client' }], caregivers: [{ id: CAREGIVER, name: 'Synthetic Caregiver' }],
+  })
+  const audit = await db.query<{ result_count: number }>(`SELECT (details->>'result_count')::integer AS result_count
+    FROM audit_log WHERE details->>'operation'='read_time_billing_dashboard' ORDER BY ctid`)
+  expect(audit.rows.map(row => row.result_count)).toEqual([50, 2, 0, 1])
 })

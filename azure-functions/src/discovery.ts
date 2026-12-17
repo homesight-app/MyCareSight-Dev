@@ -1,31 +1,51 @@
 import type { Db } from './db.js'
-import { addUtcDays, utcDate, utcWeekday } from './dates.js'
+import { utcDate } from './dates.js'
 import { enqueueItem, finishRun, startRun, withRunFailure } from './job-control.js'
 
 const VERSION = process.env.WEBSITE_COMMIT_SHA ?? null
 
 export async function discoverVisitRefills(db: Db, now = new Date()) {
-  const today = utcDate(now)
-  const target = addUtcDays(today, 21)
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now)
   const runId = await startRun(db, 'discover-visit-series-refill', today, now, VERSION)
   if (!runId) return { duplicate: true, examined: 0, queued: 0 }
   return withRunFailure(db,runId,async()=>{
-    const series = await db<{ id: string; agency_id: string }[]>`
-    SELECT id, agency_id FROM visit_series
-    WHERE status='active' AND lower(coalesce(repeat_frequency,''))='weekly'
-      AND repeat_start <= ${today}::date
-      AND (${target}::date <= repeat_end OR repeat_end IS NULL)
-      AND ${utcWeekday(today)} = ANY(days_of_week)
-    ORDER BY agency_id, id
+    const [counts] = await db<{ examined: number; queued: number }[]>`
+    WITH occurrences AS (
+    SELECT series.id,series.agency_id,'refill-v2:'||series.id::text||':'||candidate.day::text||':'||${today}::text AS job_key
+    FROM visit_series series
+    CROSS JOIN LATERAL (
+      SELECT ${today}::date + days.offset_days AS day
+      FROM generate_series(0,20) days(offset_days)
+      WHERE public.refill_series_occurs_on(series.repeat_frequency,series.days_of_week::integer[],series.repeat_monthly_rules,
+        series.repeat_start,series.repeat_end,${today}::date + days.offset_days)
+    ) candidate
+    JOIN LATERAL (
+      SELECT template.storage_timezone,template.visit_timezone,template.start_time
+      FROM visit_series_refill_templates template WHERE template.series_id=series.id
+        AND template.effective_from<=candidate.day AND template.weekday IN (-1,extract(dow FROM candidate.day)::integer)
+      ORDER BY template.effective_from DESC,template.weekday DESC LIMIT 1
+    ) template ON true
+    WHERE series.status='active'
+      AND ((candidate.day+template.start_time) AT TIME ZONE template.visit_timezone)>${now.toISOString()}::timestamptz
+      AND NOT EXISTS (
+      SELECT 1 FROM scheduled_visits visit WHERE visit.visit_series_id=series.id
+        AND (visit.series_occurrence_date=candidate.day OR (visit.series_occurrence_date IS NULL AND visit.visit_date=
+          ((candidate.day+template.start_time) AT TIME ZONE template.storage_timezone AT TIME ZONE 'UTC')::date))
+    )
+    ORDER BY candidate.day,series.agency_id,series.id
     LIMIT 10000
+    ), items AS (
+      INSERT INTO background_job_items(run_id,job_name,agency_id,subject_type,subject_id,idempotency_key)
+      SELECT ${runId}::uuid,'refill-visit-series',agency_id,'visit_series',id,job_key FROM occurrences
+      ON CONFLICT(idempotency_key) DO NOTHING RETURNING id
+    ), outbox AS (
+      INSERT INTO background_job_outbox(job_item_id) SELECT id FROM items RETURNING id
+    )
+    SELECT (SELECT count(*)::integer FROM occurrences) AS examined,(SELECT count(*)::integer FROM outbox) AS queued
   `
-    let queued = 0
-    for (const row of series) {
-      if (await enqueueItem(db, { runId, jobName:'refill-visit-series', agencyId:row.agency_id,
-        subjectType:'visit_series', subjectId:row.id, key:`refill:${row.id}:${target}` })) queued++
-    }
-    await finishRun(db, runId, { examined: series.length, queued })
-    return { duplicate: false, examined: series.length, queued }
+    const result = counts ?? { examined: 0, queued: 0 }
+    await finishRun(db, runId, result)
+    return { duplicate: false, ...result }
   })
 }
 

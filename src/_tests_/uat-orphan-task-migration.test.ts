@@ -164,11 +164,14 @@ test('complete generated UAT rehearsal repairs data and calculates committed evi
   expect((await db.query("SELECT count(*)::int AS n FROM schema_migrations WHERE migration_id IN ('059a','060','061','062','063')")).rows).toEqual([{n:0}])
   expect(await counts()).toEqual({tasks:1,audits:1,policies:0})
 },30000)
-test('normal runner state includes repair before foundation only for UAT',()=>{
+test('normal runner state through foundation 063 includes repair before foundation only for UAT',()=>{
   const controlModule=pathToFileURL(resolve('scripts/database-migrations/migration-control.mjs')).href
   const result=execFileSync(process.execPath,['--input-type=module','-e',`
     import {loadManifest,assessMigrationState} from ${JSON.stringify(controlModule)};
-    const manifest=await loadManifest();
+    const loaded=await loadManifest();
+    // This scenario covers the repair/foundation release. Later migrations have
+    // independent ledger tests and must not change this fixture's expected tail.
+    const manifest={...loaded,managedMigrations:loaded.managedMigrations.filter(m=>m.id==='059a'||Number(m.id)<=63)};
     const receipt=m=>({migration_id:m.id,file_name:m.file,checksum_sha256:m.checksumSha256,is_baseline:false});
     const baseline={migration_id:manifest.legacyBaseline.recordId,is_baseline:true};
     const old=manifest.managedMigrations.filter(m=>m.id!=='059a'&&Number(m.id)<60).map(receipt);
@@ -177,5 +180,24 @@ test('normal runner state includes repair before foundation only for UAT',()=>{
       dev:assessMigrationState(manifest,[baseline,...all],'development').pending.map(m=>m.id),
       prod:assessMigrationState(manifest,[baseline,...old],'production').pending.map(m=>m.id)}));
   `],{encoding:'utf8',windowsHide:true})
-  expect(JSON.parse(result)).toEqual({uat:['059a','060','061','062','063','064','065'],dev:[],prod:['060','061','062','063','064','065']})
+  expect(JSON.parse(result)).toEqual({uat:['059a','060','061','062','063'],dev:[],prod:['060','061','062','063']})
+})
+
+test('066 remains pending in each environment until its own ledger contains a matching receipt',()=>{
+  const controlModule=pathToFileURL(resolve('scripts/database-migrations/migration-control.mjs')).href
+  const result=execFileSync(process.execPath,['--input-type=module','-e',`
+    import {loadManifest,assessMigrationState} from ${JSON.stringify(controlModule)};
+    const manifest=await loadManifest();
+    const receipt=m=>({migration_id:m.id,file_name:m.file,checksum_sha256:m.checksumSha256,is_baseline:false});
+    const baseline={migration_id:manifest.legacyBaseline.recordId,is_baseline:true};
+    const migration=manifest.managedMigrations.find(m=>m.id==='066');
+    process.stdout.write(JSON.stringify(['development','uat','production-staging','production'].map(environment=>{
+      const applied=[baseline,...manifest.managedMigrations.filter(m=>m.id!=='066'&&m.environments.includes(environment)).map(receipt)];
+      const pending=assessMigrationState(manifest,applied,environment);
+      const completed=assessMigrationState(manifest,[...applied,receipt(migration)],environment);
+      return {environment,pending:pending.pending.map(m=>m.id),completed:completed.pending.map(m=>m.id),drifted:completed.drifted};
+    })));
+  `],{encoding:'utf8',windowsHide:true})
+  expect(JSON.parse(result)).toEqual(['development','uat','production-staging','production']
+    .map(environment=>({environment,pending:['066'],completed:[],drifted:[]})))
 })

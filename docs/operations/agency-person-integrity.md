@@ -46,6 +46,30 @@ environment's preflight/receipts remain outstanding; retain the recovery branch.
 
 ### Contact Employment & Private Details (066)
 
+SSN-save troubleshooting: ordinary employment can save while encryption fails.
+The code now records fixed `personnel-save-*` stages and allowlisted key/SQL codes
+without private values, and displays a specific SSN/support message. Keep the
+open draft; unsuccessful combined saves retain the existing rollback boundary.
+UAT operator reports currently identify an existing vault and legacy key setting,
+with four direct Key Vault provider settings absent. That alone is not a defect:
+`AGENCY_SSN_KEY` remains supported. The operator's boolean checks subsequently
+confirmed a nonempty Base64 representation of 32 key bytes, explaining the old
+hex-only parser's rejection. The shared parser now accepts either 64 hexadecimal
+characters or canonical padded Base64 representing exactly 32 bytes, after trimming
+surrounding whitespace. Malformed/noncanonical/incorrect-length inputs still fail.
+It does not hash, regenerate, truncate, change key IDs or alter authenticated context.
+Existing JSON and legacy cipher compatibility is covered with synthetic keys.
+Deploy the compatibility fix and retest on a synthetic UAT record, leaving the
+existing key/provider/environment settings unchanged. Hosted acceptance is pending.
+
+Preserve existing encryption material, version mappings and authenticated
+deployment context. Do not generate replacement keys or change
+`SENSITIVE_DATA_ENVIRONMENT` just because a save failed: old JSON envelopes may
+use the previous `NODE_ENV` fallback, and legacy IDs need their matching key.
+The local key-management runbook is intentionally Git-ignored; it was not force
+added. Detailed operational/key inventory belongs with authorized operators,
+not source-control output. These diagnostics add no migration or key bootstrap.
+
 Contacts without logins use the same lazy Employment & Private Details tab and
 single General/private Save as credentialed people. The contact-only tab and its
 read/write API require a fresh active `company_owner` identity and active membership

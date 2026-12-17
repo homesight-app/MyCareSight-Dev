@@ -11,6 +11,7 @@ import {
 } from '@/lib/schemas/personnel-details'
 import { zodErrorToFieldErrors } from '@/lib/validation'
 import {readContactPersonnelDetails,saveContactPersonnelDetails} from './contact-personnel-details'
+import {reportDatabaseDiagnostic,type PersonnelSaveStage} from '@/lib/observability/database-diagnostics'
 
 export interface PersonnelDetailsView {
   birth_date: string
@@ -258,14 +259,17 @@ export async function savePersonnelDetails(
     parsedTarget.data.agencyId, parsedTarget.data.keyStaffId, parsedDetails.data,
   )
 
+  const progress:{stage:PersonnelSaveStage}={stage:'personnel-save-context'}
   try {
     const actor = await loadActor()
     return await withActorContext(actor.id, async () => {
       await sql`SELECT set_config('app.current_user_role',${actor.role},true),set_config('app.current_agency_id',${actor.agencyId ?? ''},true)`
+      progress.stage='personnel-save-authorization'
       const target = await resolveAuthorizedTarget(actor, parsedTarget.data)
       const data = parsedDetails.data
       const canEditSensitive =
         actor.role === 'admin' || actor.role === 'company_owner'
+      progress.stage='personnel-save-read'
       const [existing] = await sql<
         {
           id: string
@@ -339,6 +343,7 @@ export async function savePersonnelDetails(
       let last4 = existing?.ssn_last4 ?? null
       let keyId = existing?.ssn_key_id ?? null
       if (data.ssn_action === 'replace') {
+        progress.stage='personnel-save-encryption'
         const digits = data.ssn.replace(/\D/g, '')
         const result = await encryptSSNWithMetadata(digits, {
           agencyId: target.agencyId,
@@ -356,6 +361,7 @@ export async function savePersonnelDetails(
 
       // Update an existing row directly. An UPSERT would first run INSERT
       // guards and reject a coordinator preserving existing restricted values.
+      progress.stage='personnel-save-write'
       const [saved] = existing
         ? await sql<{ id: string }[]>`
         UPDATE public.agency_personnel_private SET
@@ -388,6 +394,7 @@ export async function savePersonnelDetails(
 
       // Preserve the existing caregiver location mirror used by proximity matching.
       // The private personnel table remains the authoritative structured address.
+      progress.stage='personnel-save-mirror'
       await sql`
         UPDATE public.caregiver_members
         SET address = ${data.home_address_street || null},
@@ -398,6 +405,7 @@ export async function savePersonnelDetails(
           AND agency_id = ${target.agencyId}::uuid
       `
 
+      progress.stage='personnel-save-audit'
       await sql`
         INSERT INTO public.audit_log
           (agency_id, table_name, record_id, action, performed_by_user_id, details)
@@ -418,6 +426,7 @@ export async function savePersonnelDetails(
           })}::jsonb)
       `
 
+      progress.stage='personnel-save-commit'
       return {
         success: true,
         data: {
@@ -438,6 +447,9 @@ export async function savePersonnelDetails(
       }
     })
   } catch (error) {
-    return failed(error)
+    if (!(error instanceof PersonnelAccessError)) reportDatabaseDiagnostic(progress.stage,'failed',error)
+    return progress.stage==='personnel-save-encryption'
+      ? {success:false,error:'Unable to securely save the SSN. Please try again or contact support.'}
+      : failed(error)
   }
 }

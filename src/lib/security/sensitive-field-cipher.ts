@@ -12,6 +12,17 @@ const TAG_BYTES = 16
 const KEY_VAULT_SCOPE = 'https://vault.azure.net/.default'
 const KEY_VAULT_API_VERSION = '7.4'
 
+export type SensitiveDataKeyFailureCode = 'KEY_CONFIGURATION_INVALID' | 'KEY_VERSION_UNAVAILABLE'
+  | 'KEY_AUTHENTICATION_UNAVAILABLE' | 'KEY_PERMISSION_DENIED' | 'KEY_SECRET_NOT_FOUND'
+  | 'KEY_THROTTLED' | 'KEY_SERVICE_UNAVAILABLE'
+
+/** Fixed codes only: never retain a provider response, credential error or key. */
+export class SensitiveDataKeyError extends Error {
+  constructor(readonly code: SensitiveDataKeyFailureCode) {
+    super('Sensitive-data key service is unavailable')
+  }
+}
+
 export type SensitiveFieldContext = {
   agencyId: string
   recordId: string
@@ -47,11 +58,16 @@ type TokenCredentialLike = {
 }
 
 function parseKey(value: string | undefined, source: string): Buffer {
-  if (!value) throw new Error(`${source} is not configured`)
-  if (!/^[0-9a-f]{64}$/i.test(value)) {
-    throw new Error(`${source} must contain a 32-byte hexadecimal key`)
+  const encoded=value?.trim()
+  if (!encoded) throw new Error(`${source} is not configured`)
+  if (/^[0-9a-f]{64}$/i.test(encoded)) return Buffer.from(encoded, 'hex')
+  // Buffer's Base64 decoder is permissive. Require the exact padded encoding
+  // and round trip so malformed input is never silently treated as key material.
+  if (/^[A-Za-z0-9+/]{43}=$/.test(encoded)) {
+    const decoded=Buffer.from(encoded,'base64')
+    if(decoded.length===KEY_BYTES && decoded.toString('base64')===encoded) return decoded
   }
-  return Buffer.from(value, 'hex')
+  throw new Error(`${source} must contain a 32-byte hexadecimal or canonical Base64 key`)
 }
 
 function validateKeyId(keyId: string): string {
@@ -176,14 +192,18 @@ export class EnvironmentSensitiveDataKeyProvider implements SensitiveDataKeyProv
   }
 
   async getActiveKey(): Promise<SensitiveDataKey> {
-    const { activeId, keys } = this.configured()
-    return { id: activeId, key: keys[activeId] }
+    try {
+      const { activeId, keys } = this.configured()
+      return { id: activeId, key: keys[activeId] }
+    } catch { throw new SensitiveDataKeyError('KEY_CONFIGURATION_INVALID') }
   }
 
   async getKey(keyId: string): Promise<SensitiveDataKey> {
-    const { keys } = this.configured()
+    let keys: Record<string,Buffer>
+    try { keys = this.configured().keys }
+    catch { throw new SensitiveDataKeyError('KEY_CONFIGURATION_INVALID') }
     const key = keys[validateKeyId(keyId)]
-    if (!key) throw new Error('Sensitive-data key version is unavailable')
+    if (!key) throw new SensitiveDataKeyError('KEY_VERSION_UNAVAILABLE')
     return { id: keyId, key }
   }
 }
@@ -214,18 +234,28 @@ export class AzureKeyVaultSensitiveDataKeyProvider implements SensitiveDataKeyPr
     const cached = this.cache.get(cacheKey)
     if (cached && (version || Date.now() < this.activeCacheExpiresAt)) return cached
 
+    let failureCode: SensitiveDataKeyFailureCode = 'KEY_AUTHENTICATION_UNAVAILABLE'
     try {
       const accessToken = await this.credential.getToken(KEY_VAULT_SCOPE)
       if (!accessToken) throw new Error('token unavailable')
+      failureCode = 'KEY_CONFIGURATION_INVALID'
       const useLegacySecret = version === 'legacy' && Boolean(this.legacySecretName)
       const requestedSecretName = useLegacySecret ? this.legacySecretName! : this.secretName
       const suffix = version && !useLegacySecret ? `/${encodeURIComponent(validateKeyId(version))}` : ''
       const endpoint = `${this.vaultUrl.replace(/\/$/, '')}/secrets/${encodeURIComponent(requestedSecretName)}${suffix}?api-version=${KEY_VAULT_API_VERSION}`
+      failureCode = 'KEY_SERVICE_UNAVAILABLE'
       const response = await fetch(endpoint, {
         headers: { Authorization: `Bearer ${accessToken.token}` },
         cache: 'no-store',
       })
-      if (!response.ok) throw new Error('secret unavailable')
+      if (!response.ok) {
+        failureCode = response.status === 401 ? 'KEY_AUTHENTICATION_UNAVAILABLE'
+          : response.status === 403 ? 'KEY_PERMISSION_DENIED'
+          : response.status === 404 ? 'KEY_SECRET_NOT_FOUND'
+          : response.status === 429 ? 'KEY_THROTTLED' : 'KEY_SERVICE_UNAVAILABLE'
+        throw new Error('secret unavailable')
+      }
+      failureCode = 'KEY_CONFIGURATION_INVALID'
       const body = await response.json() as { id?: string; value?: string }
       const resolvedVersion = body.id?.split('/').filter(Boolean).at(-1)
       if (!resolvedVersion) throw new Error('secret version unavailable')
@@ -240,7 +270,7 @@ export class AzureKeyVaultSensitiveDataKeyProvider implements SensitiveDataKeyPr
       }
       return key
     } catch {
-      throw new Error('Sensitive-data key service is unavailable')
+      throw new SensitiveDataKeyError(failureCode)
     }
   }
 
@@ -258,26 +288,29 @@ let providerSingleton: SensitiveDataKeyProvider | null = null
 
 export function getSensitiveDataKeyProvider(): SensitiveDataKeyProvider {
   if (providerSingleton) return providerSingleton
-  const mode = process.env.SENSITIVE_DATA_KEY_PROVIDER
-    ?? (process.env.AZURE_KEY_VAULT_URL ? 'azure-key-vault' : 'environment')
-  const provider = mode === 'azure-key-vault'
-    ? new AzureKeyVaultSensitiveDataKeyProvider(
-        process.env.AZURE_KEY_VAULT_URL ?? '',
-        process.env.SENSITIVE_DATA_KEY_SECRET_NAME ?? '',
-        new DefaultAzureCredential(),
-        process.env.SENSITIVE_DATA_LEGACY_KEY_SECRET_NAME,
-      )
-    : mode === 'environment'
-      ? new EnvironmentSensitiveDataKeyProvider()
-      : null
-  if (!provider) throw new Error('Unsupported sensitive-data key provider')
-  providerSingleton = provider
-  return providerSingleton
+  try {
+    const mode = process.env.SENSITIVE_DATA_KEY_PROVIDER
+      ?? (process.env.AZURE_KEY_VAULT_URL ? 'azure-key-vault' : 'environment')
+    const provider = mode === 'azure-key-vault'
+      ? new AzureKeyVaultSensitiveDataKeyProvider(
+          process.env.AZURE_KEY_VAULT_URL ?? '',
+          process.env.SENSITIVE_DATA_KEY_SECRET_NAME ?? '',
+          new DefaultAzureCredential(),
+          process.env.SENSITIVE_DATA_LEGACY_KEY_SECRET_NAME,
+        )
+      : mode === 'environment'
+        ? new EnvironmentSensitiveDataKeyProvider()
+        : null
+    if (!provider) throw new Error('Unsupported sensitive-data key provider')
+    providerSingleton = provider
+    return providerSingleton
+  } catch { throw new SensitiveDataKeyError('KEY_CONFIGURATION_INVALID') }
 }
 
 export function getSensitiveFieldCipher(): SensitiveFieldCipher {
   if (cipherSingleton) return cipherSingleton
-  cipherSingleton = createSensitiveFieldCipher(getSensitiveDataKeyProvider())
+  try { cipherSingleton = createSensitiveFieldCipher(getSensitiveDataKeyProvider()) }
+  catch(error) { throw error instanceof SensitiveDataKeyError ? error : new SensitiveDataKeyError('KEY_CONFIGURATION_INVALID') }
   return cipherSingleton
 }
 

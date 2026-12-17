@@ -171,6 +171,22 @@ test('private details load once, both drafts survive tab switches, and one Save 
   )
 })
 
+test('an SSN service error keeps the private and General drafts for a retry with local feedback',async()=>{
+  const {onSuccess,onClose}=open()
+  fireEvent.change(screen.getByLabelText(/First Name/),{target:{value:'Draft'}})
+  fireEvent.click(screen.getByRole('tab',{name:'Employment & Private Details'}))
+  const input=await screen.findByLabelText(/SSN/)
+  fireEvent.change(input,{target:{value:'000000000'}})
+  const error='Unable to securely save the SSN. Please try again or contact support.'
+  jest.mocked(saveAgencyPersonAction).mockResolvedValueOnce({success:false,error})
+  fireEvent.click(screen.getByRole('button',{name:'Save Changes'}))
+  expect(await screen.findByText(error)).toBeVisible()
+  expect(input).toHaveValue('000000000')
+  expect(onSuccess).not.toHaveBeenCalled();expect(onClose).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('tab',{name:'General'}))
+  expect(screen.getByLabelText(/First Name/)).toHaveValue('Draft')
+})
+
 test('removing an SSN alone is a dirty change included in the combined save', async () => {
   open()
   fireEvent.click(

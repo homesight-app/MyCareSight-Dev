@@ -257,6 +257,7 @@ export async function getPersonnelDetailsAction(target) {
 }
 export async function saveAgencyPersonAction(input) {
   state().saves.push(input)
+  if(state().failPersonnelSave) return {success:false,error:'Unable to securely save the SSN. Please try again or contact support.'}
   return { success: true }
 }
 export async function savePersonnelDetailsAction() {

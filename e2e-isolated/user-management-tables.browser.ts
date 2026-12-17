@@ -284,6 +284,21 @@ test('a refused private-data conversion keeps the contact and explains who can c
   expect(await page.evaluate(()=>(window as any).tableReview.people[0].userProfileId)).toBeNull()
   expect(await page.evaluate(()=>(window as any).tableReview.privateReads.length)).toBe(0)
 })
+
+test('an SSN key-service failure keeps the credentialed person editor and drafts available',async({page})=>{
+  await open(page)
+  await page.evaluate(()=>{(window as any).tableReview.failPersonnelSave=true})
+  await page.getByRole('button',{name:'Edit Synthetic Person 000'}).click()
+  await page.getByLabel('First Name',{exact:false}).fill('Synthetic Draft')
+  await page.getByRole('tab',{name:'Employment & Private Details'}).click()
+  await page.getByLabel('SSN',{exact:false}).fill('000000000')
+  await page.getByRole('button',{name:'Save Changes',exact:true}).click()
+  await expect(page.getByText('Unable to securely save the SSN. Please try again or contact support.',{exact:true})).toBeVisible()
+  await expect(page.getByRole('heading',{name:'Edit Person',exact:true})).toBeVisible()
+  await expect(page.getByLabel('SSN',{exact:false})).toHaveValue('000000000')
+  await page.getByRole('tab',{name:'General',exact:true}).click()
+  await expect(page.getByLabel('First Name',{exact:false})).toHaveValue('Synthetic Draft')
+})
 test('People status menu is independent of row opening and refreshes the authoritative filtered page', async ({
   page,
 }) => {

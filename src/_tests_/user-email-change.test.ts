@@ -18,7 +18,7 @@ import { createHash } from 'node:crypto'
 import { getSession } from '@/lib/auth'
 import { verifyPassword } from '@/lib/auth/password'
 import { decryptSSN,encryptSSNWithMetadata } from '@/lib/ssn-crypto'
-import {createSensitiveFieldCipher} from '@/lib/security/sensitive-field-cipher'
+import {createSensitiveFieldCipher,SensitiveDataKeyError} from '@/lib/security/sensitive-field-cipher'
 import {sendAccountSetupEmail} from '@/lib/email'
 import {
   createEmailChangeRequest,
@@ -1401,6 +1401,30 @@ test('contact private requests reject foreign agencies, multiple target kinds an
   await db.query("UPDATE user_agency_roles SET status='inactive' WHERE user_id=$1",[OWNER])
   expect((await readPersonnelDetails({agencyId:AGENCY,keyStaffId:id(15)})).success).toBe(false)
   expect((await savePersonnelDetails({agencyId:AGENCY,keyStaffId:id(15)},privateInput())).success).toBe(false)
+})
+
+test('SSN-key failure during credentialed editing is diagnosed safely and rolls back General while ordinary employment can save',async()=>{
+  actAsOwner()
+  const info=jest.spyOn(console,'info').mockImplementation(()=>{})
+  const privateFailure=Object.assign(new SensitiveDataKeyError('KEY_PERMISSION_DENIED'),{
+    query:'synthetic-private-query',value:'synthetic-private-key-material',ssn:'000000000',
+  })
+  jest.mocked(encryptSSNWithMetadata).mockRejectedValue(privateFailure)
+  try{
+    const input={...personInput(),values:{...personInput().values,firstName:'Changed'},
+      personnel:{...privateInput(),ssn:'000000000',ssn_action:'replace' as const}}
+    expect(await saveAgencyPerson(input)).toMatchObject({success:false,
+      error:'Unable to securely save the SSN. Please try again or contact support.'})
+    expect((await db.query('SELECT full_name FROM user_profiles WHERE id=$1',[OWNER])).rows[0]).toEqual({full_name:'Synthetic Owner'})
+    expect((await db.query('SELECT id FROM agency_personnel_private')).rows).toHaveLength(0)
+    const lines=info.mock.calls.map(([line])=>String(line)).filter(line=>line.startsWith('[database] '))
+    expect(lines.some(line=>{
+      const data=JSON.parse(line.replace('[database] ',''));return data.stage==='personnel-save-encryption'&&data.codes.includes('KEY_PERMISSION_DENIED')
+    })).toBe(true)
+    expect(JSON.stringify(lines)).not.toMatch(/000000000|synthetic-private-query|synthetic-private-key-material|owner@example/)
+    expect(await saveAgencyPerson({...input,personnel:{...privateInput(),ssn:'',ssn_action:'keep'}})).toEqual({success:true})
+    expect(encryptSSNWithMetadata).toHaveBeenCalledTimes(1)
+  }finally{info.mockRestore()}
 })
 
 test('legacy role saves retain one canonical contact across multiple role slots and refuse a stale cipher target',async()=>{

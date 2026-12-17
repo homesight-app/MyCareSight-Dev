@@ -198,6 +198,95 @@ test('shared diagnostic preserves Development query and rejects unknown targets'
   expect(()=>targetReview('uat;delete')).toThrow()
   expect(()=>targetReview('__proto__')).toThrow()
 })
+
+const preservationReview=()=>readFileSync(join(process.cwd(),'scripts/database-migrations/person-integrity-production-preservation-review.sql'),'utf8')
+// Only adapt PGlite's fixed local database name; exercise the literal guard below.
+const localPreservationReview=()=>preservationReview().replace("current_database() <> 'neondb'","current_database() <> 'postgres'")
+test('Production preservation review identifies conflict field names without returning contents or changing records',async()=>{
+  await db.query("SELECT set_config('neon.branch_id','br-raspy-sound-akbjvszs',false)")
+  await db.query(`INSERT INTO agency_key_staff(id,agency_id,email,full_legal_name,date_of_birth,home_address_city,ownership_percentage,ssn_encrypted) VALUES
+    ($1,$5,'person@example.invalid','Synthetic Person','1990-01-01','Synthetic City',NULL,NULL),
+    ($2,$5,' PERSON@EXAMPLE.INVALID ','Synthetic Person','1990-01-01',NULL,NULL,NULL),
+    ($3,$5,'other@example.invalid','Synthetic Other','1991-01-01',NULL,'10','synthetic-retained-envelope'),
+    ($4,$5,'other@example.invalid','Synthetic Other','1992-01-01',NULL,'20',NULL),
+    ($6,$7,'person@example.invalid','Synthetic Foreign',NULL,NULL,NULL,NULL)`,[id(10),id(11),id(12),id(13),A,id(14),B])
+  const before=(await db.query('SELECT * FROM agency_key_staff ORDER BY id')).rows
+  const rows=(await db.exec(localPreservationReview())).flatMap(result=>result.rows) as Record<string,unknown>[]
+  expect(rows).toHaveLength(2)
+  expect(rows[0]).toMatchObject({agency_id:A,duplicate_group_id:id(10),contact_count:2,total_duplicate_groups:2,
+    report_may_be_truncated:false,account_match_count:1,matching_account_ids:[TARGET],conflicting_other_fields:[],
+    populated_private_fields:['date_of_birth','home_address_city'],private_fields_with_multiple_values:[],private_identifier_review_required:false})
+  expect(rows[1]).toMatchObject({duplicate_group_id:id(12),account_match_count:0,conflicting_other_fields:['ownership_percentage'],
+    private_fields_with_multiple_values:['date_of_birth'],private_identifier_review_required:true})
+  expect(rows[1].contacts).toEqual([
+    {contact_id:id(12),linked_account_id:null,private_fields_present:['date_of_birth','ssn_encrypted']},
+    {contact_id:id(13),linked_account_id:null,private_fields_present:['date_of_birth']},
+  ])
+  for(const value of ['person@example.invalid','Synthetic Person','1990-01-01','Synthetic City','synthetic-retained-envelope','"10"','"20"'])
+    expect(JSON.stringify(rows)).not.toContain(value)
+  expect((await db.query('SELECT * FROM agency_key_staff ORDER BY id')).rows).toEqual(before)
+  expect((await db.query("SELECT 1 FROM audit_log WHERE action IN('RECONCILE_PERSON_CONTACT','ARCHIVE_DUPLICATE_CONTACT')")).rows).toEqual([])
+})
+test('Production preservation review limits groups/contact output and reports truncation',async()=>{
+  await db.query("SELECT set_config('neon.branch_id','br-raspy-sound-akbjvszs',false)")
+  await db.query(`INSERT INTO agency_key_staff(agency_id,email,full_legal_name) SELECT $1,'synthetic-group-'||g||'@example.invalid','Synthetic Person'
+    FROM generate_series(1,51) g CROSS JOIN generate_series(1,2) duplicates`,[A])
+  let rows=(await db.exec(localPreservationReview())).flatMap(result=>result.rows) as Record<string,unknown>[]
+  expect(rows).toHaveLength(50)
+  expect(rows.every(row=>row.total_duplicate_groups===51&&row.report_may_be_truncated===true)).toBe(true)
+  await db.query('DELETE FROM agency_key_staff')
+  await db.query(`INSERT INTO agency_key_staff(agency_id,email,full_legal_name) SELECT $1,'synthetic-many@example.invalid','Synthetic Person' FROM generate_series(1,105)`,[A])
+  rows=(await db.exec(localPreservationReview())).flatMap(result=>result.rows) as Record<string,unknown>[]
+  expect(rows[0]).toMatchObject({contact_count:105,report_may_be_truncated:true})
+  expect(rows[0].contacts).toHaveLength(100)
+})
+test('Production preservation review rejects wrong targets, databases and restricted operators',async()=>{
+  await db.query("SELECT set_config('neon.branch_id','br-orange-king-ak6x0qwa',false)")
+  await expect(db.exec(localPreservationReview())).rejects.toThrow('verified Production database')
+  await db.exec('ROLLBACK')
+  await db.query("SELECT set_config('neon.branch_id','br-raspy-sound-akbjvszs',false)")
+  await expect(db.exec(preservationReview())).rejects.toThrow('verified Production database')
+  await db.exec('ROLLBACK;SET ROLE mycaresight_app')
+  await expect(db.exec(localPreservationReview())).rejects.toThrow('authorized read-all')
+  await db.exec('ROLLBACK;RESET ROLE')
+})
+
+const operatorReview=()=>execFileSync(process.execPath,['--input-type=module','-e',
+  `import {buildProductionPersonOperatorReview} from ${JSON.stringify(pathToFileURL(join(process.cwd(),'scripts/database-migrations/prepare-production-person-operator-review.mjs')).href)};
+  process.stdout.write(buildProductionPersonOperatorReview());`,
+],{encoding:'utf8',windowsHide:true,stdio:['pipe','pipe','pipe']})
+test('private operator report identifies contacts/accounts and business conflicts while withholding private values',async()=>{
+  await db.query("SELECT set_config('neon.branch_id','br-raspy-sound-akbjvszs',false)")
+  await db.exec('ALTER TABLE agencies ADD COLUMN name text')
+  await db.query("UPDATE agencies SET name=CASE WHEN id=$1 THEN 'Synthetic Agency A' ELSE 'Synthetic Agency B' END",[A])
+  await db.query(`INSERT INTO agency_key_staff(id,agency_id,email,full_legal_name,telephone,user_profile_id,officer_roles,
+    ownership_percentage,date_of_birth,home_address_city,ssn_encrypted,ssn_last4) VALUES
+    ($1,$3,'person@example.invalid','Synthetic Person','2025550100',$4,ARRAY['president'],'10','1990-01-01','Synthetic Private City','synthetic-private-cipher','0000'),
+    ($2,$3,'person@example.invalid','Synthetic Person',NULL,NULL,ARRAY['member_owner'],'20',NULL,NULL,NULL,NULL)`,[id(10),id(11),A,TARGET])
+  const before=(await db.query('SELECT * FROM agency_key_staff ORDER BY id')).rows
+  const query=operatorReview().replace("current_database() <> 'neondb'","current_database() <> 'postgres'")
+  const rows=(await db.exec(query)).flatMap(result=>result.rows) as Record<string,unknown>[]
+  expect(rows).toHaveLength(2)
+  expect(rows[0]).toMatchObject({agency_id:A,agency_name:'Synthetic Agency A',contact_id:id(10),contact_name:'Synthetic Person',contact_email:'person@example.invalid',
+    contact_phone:'2025550100',record_kind:'CONTACT_LINKED_TO_LOGIN',linked_account_id:TARGET,linked_login_email:'person@example.invalid',
+    officer_roles:['president'],business_fields_for_local_review:{ownership_percentage:'10'},
+    conflicting_other_fields:['ownership_percentage'],private_identifier_review_required:true,review_step:'RESOLVE_BUSINESS_FIELD_CONFLICT',
+    total_visible_contact_rows:2,report_may_be_truncated:false})
+  expect(rows[1]).toMatchObject({record_kind:'CONTACT_WITH_EMAIL_MATCH_TO_LOGIN',officer_roles:['member_owner']})
+  expect(rows.every(row=>row.agency_name==='Synthetic Agency A')).toBe(true)
+  expect(rows[0].matching_login_accounts).toEqual([{account_id:TARGET,login_name:'Synthetic Person',login_email:'person@example.invalid',
+    login_role:'care_coordinator',login_active:true}])
+  for(const forbidden of ['1990-01-01','Synthetic Private City','synthetic-private-cipher','"0000"','synthetic-target-hash'])
+    expect(JSON.stringify(rows)).not.toContain(forbidden)
+  expect((await db.query('SELECT * FROM agency_key_staff ORDER BY id')).rows).toEqual(before)
+  await db.query('UPDATE agencies SET name=NULL WHERE id=$1',[A])
+  const missingNames=(await db.exec(query)).flatMap(result=>result.rows) as Record<string,unknown>[]
+  expect(missingNames).toHaveLength(2)
+  expect(missingNames.every(row=>row.agency_id===A&&row.agency_name===null)).toBe(true)
+  await db.query("SELECT set_config('neon.branch_id','br-orange-king-ak6x0qwa',false)")
+  await expect(db.exec(query)).rejects.toThrow('verified Production database')
+  await db.exec('ROLLBACK')
+})
 test('normalized-email guard blocks duplicates, account bypasses and reactivation; allows different agencies and empty emails',async()=>{
   await managed('065-agency-person-email-integrity')
   await db.query("INSERT INTO agency_key_staff(id,agency_id,email) VALUES($1,$2,'new@example.invalid')",[id(10),A])

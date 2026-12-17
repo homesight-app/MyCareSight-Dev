@@ -1,5 +1,17 @@
 # Future production port impact register
 
+2026-12-16 contact-personnel addendum: managed migration 066 adds bounded nullable
+contact employment fields and a protected-write trigger, without creating accounts
+or transforming existing private data. The shared editor supports contact UUID
+targets for active same-agency agency administrators only; credentialed-person
+access rules remain. Login provisioning preserves employment/private fields and
+rebinds SSN encryption through the existing cipher boundary. Apply the managed
+migration/verifier through the approved target runner before this application
+revision; earlier migrations and real-record reconciliation gates remain mandatory.
+This is a local change/port record, not authorization for a production import,
+connection, data copy or deployment. See the person-integrity operations runbook
+for acceptance, existing legacy-mirror/read-grant limits and additive rollback.
+
 2026-12-07 feature addendum: managed migration 057 adds normalized client-document metadata, synchronizes existing client/incident/lead uploads and supports service-contract attachments. Existing blobs remain in their private Azure locations; no source-object copy or container move is part of this feature. Apply through the normal verified target runner/workflow. Retain the registry after new uploads; a JSON-only UI rollback would hide normalized attachments. See [client document design and acceptance](../plans/client-document-library.md). This addendum does not authorize a production data import or deployment; the historical migration context below is not fresh evidence of any environment's current state.
 
 Status: tracking artifact only. This document records UAT changes that a future, separately approved production migration must reconcile. It does not authorize production access, data copying, credential changes, a production freeze, or cutover work.

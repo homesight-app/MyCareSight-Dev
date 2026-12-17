@@ -83,7 +83,8 @@ export default function AgencyPersonEditor({
       credential: person.credential ?? "",
     },
   });
-  const canReadPersonnel = !!person.userProfileId && !!viewer?.canReadPersonnel;
+  const canReadPersonnel = !!viewer?.canReadPersonnel &&
+    (!!person.userProfileId || (!!person.keyStaffId && viewer.role === "company_owner"));
   const canManageAccess =
     !!viewer?.canManageAccess && viewer.id !== person.userProfileId;
   const isSelf = viewer?.id === person.userProfileId;
@@ -411,7 +412,9 @@ export default function AgencyPersonEditor({
               <div hidden={tab !== "details"}>
                 <PersonnelDetailsEditor
                   ref={details}
-                  target={{ agencyId, userProfileId: person.userProfileId! }}
+                  target={person.userProfileId
+                    ? { agencyId, userProfileId: person.userProfileId }
+                    : { agencyId, keyStaffId: person.keyStaffId! }}
                   personName={person.fullName}
                   busy={busy || emailOpen}
                 />

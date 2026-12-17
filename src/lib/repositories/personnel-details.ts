@@ -10,6 +10,7 @@ import {
   type PersonnelTarget,
 } from '@/lib/schemas/personnel-details'
 import { zodErrorToFieldErrors } from '@/lib/validation'
+import {readContactPersonnelDetails,saveContactPersonnelDetails} from './contact-personnel-details'
 
 export interface PersonnelDetailsView {
   birth_date: string
@@ -147,6 +148,7 @@ export async function readPersonnelDetails(
   const parsedTarget = personnelTargetSchema.safeParse(targetInput)
   if (!parsedTarget.success)
     return { success: false, error: 'Invalid personnel record' }
+  if (parsedTarget.data.keyStaffId) return readContactPersonnelDetails(parsedTarget.data.agencyId, parsedTarget.data.keyStaffId)
   try {
     const actor = await loadActor()
     return await withUserContext(
@@ -251,6 +253,10 @@ export async function savePersonnelDetails(
       fieldErrors: zodErrorToFieldErrors(parsedDetails.error),
     }
   }
+
+  if (parsedTarget.data.keyStaffId) return saveContactPersonnelDetails(
+    parsedTarget.data.agencyId, parsedTarget.data.keyStaffId, parsedDetails.data,
+  )
 
   try {
     const actor = await loadActor()

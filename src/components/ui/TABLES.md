@@ -51,6 +51,22 @@ Search waits 400 ms; changing filters/sort resets the server page, paging preser
 
 ## Legacy building-block recipe
 
+### Archived People contact visibility correction (December 16)
+
+The bounded People query now includes archived unlinked key-staff contacts in
+Inactive and its count. Status filtering does not require a login credential.
+Active-only contacts retain their Contact badge; archived contacts show Inactive
+and cannot start Give System Access. Existing current-account credential grouping
+is unchanged: historical inactive linked mirrors are not added back as duplicate
+current identities. The authorized query still filters/searches/sorts before a
+stable 50-row server page, excludes private personnel fields and audits the read.
+No mutation, migration, authorization change, new editor, Archive/Restore action
+or shared DataTable API is introduced. Legacy full-directory callers retain their
+old active-contact contract for rolling compatibility. Synthetic SQL covers 123
+archived contacts, disjoint pages, counts, filters, private-field exclusion,
+foreign-agency denial and audit failure; browser coverage verifies the tab/badge
+and absence of provisioning/activation actions for an archived contact.
+
 ### Approved Clients adoption (November 25)
 
 `ClientsContent.tsx` now uses the existing shell without changing its public API. Active/Intake/Inactive/All remain feature-owned status controls above the table; the shared toolbar contains search, the branch filter, Refresh and the existing Add New Client workflow. With branches enabled, Branch replaces Representative #2 in the list only; both representative records and profile editing remain intact. Feature-off retains Representative #2 and makes no branch-options request.

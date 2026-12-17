@@ -389,7 +389,7 @@ function CredentialBadge({ credential }: { credential: string | null }) {
 }
 
 function StatusBadge({ row }: { row: PersonRow }) {
-  if (!row.credential) {
+  if (!row.credential && row.status === 'active') {
     return <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-gray-100 text-gray-500">Contact</span>
   }
   const isActive = row.status === 'active'
@@ -685,7 +685,7 @@ export default function AgencyPeopleTab({ agencyId }: { agencyId: string }) {
             label: 'Give System Access',
             icon: KeyRound,
             onClick: () => setAccessPerson(row),
-            hidden: !row.keyStaffId || !!row.credential,
+            hidden: !row.keyStaffId || !!row.credential || row.status !== 'active',
           },
           {
             label: row.status === 'active' ? 'Deactivate' : 'Activate',

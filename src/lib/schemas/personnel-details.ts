@@ -57,12 +57,14 @@ export const personnelTargetSchema = z
     agencyId: z.uuid(),
     userProfileId: z.uuid().optional(),
     caregiverMemberId: z.uuid().optional(),
+    keyStaffId: z.uuid().optional(),
   })
   .strict()
   .refine(
     (target) =>
       Number(Boolean(target.userProfileId)) +
-        Number(Boolean(target.caregiverMemberId)) ===
+        Number(Boolean(target.caregiverMemberId)) +
+        Number(Boolean(target.keyStaffId)) ===
       1,
     'Select exactly one personnel record'
   )

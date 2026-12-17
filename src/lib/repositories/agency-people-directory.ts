@@ -36,7 +36,11 @@ export async function readAgencyPeopleDirectory(
           s.ownership_percentage,s.status,p.id AS account_id,p.full_name AS account_name,p.phone AS account_phone,p.email AS account_email
         FROM public.agency_key_staff s LEFT JOIN public.user_profiles p ON p.id=s.user_profile_id
           AND p.agency_id=s.agency_id AND p.role IN('company_owner','care_coordinator','staff_member')
-        WHERE s.agency_id=${agencyId}::uuid AND s.status='active' AND (s.user_profile_id IS NULL OR p.id IS NOT NULL)
+        -- Include archived contact-only rows without reintroducing historical
+        -- linked mirrors as duplicate current account identities.
+        WHERE s.agency_id=${agencyId}::uuid
+          AND (s.status='active' OR (s.status='inactive' AND s.user_profile_id IS NULL))
+          AND (s.user_profile_id IS NULL OR p.id IS NOT NULL)
       ), admins AS MATERIALIZED (
         SELECT DISTINCT ON(coalesce(a.user_id,a.id)) a.id,a.user_id,a.status,
           CASE WHEN p.id IS NOT NULL THEN p.full_name ELSE a.contact_name END AS name,
@@ -79,7 +83,7 @@ export async function readAgencyPeopleDirectory(
         SELECT * FROM people WHERE ("fullName" ILIKE ${term} OR coalesce(email,'') ILIKE ${term})
           AND (${params.role}='' OR (${params.role}='__none__' AND cardinality("officerRoles")=0) OR ${params.role}=ANY("officerRoles"))
           AND (${params.credential}='' OR (${params.credential}='__none__' AND credential IS NULL) OR credential=${params.credential})
-          AND CASE WHEN ${params.status}='active' THEN credential IS NULL OR status='active' ELSE credential IS NOT NULL AND status<>'active' END
+          AND CASE WHEN ${params.status}='active' THEN status='active' ELSE status<>'active' END
       ), totals AS (
         SELECT count(*)::integer AS total_count FROM filtered
       ), paging AS (
@@ -87,7 +91,7 @@ export async function readAgencyPeopleDirectory(
       ), current_page AS (
         SELECT * FROM filtered ORDER BY ${column} ${direction} NULLS LAST,"rowKey" ${direction}
         LIMIT 50 OFFSET (SELECT page*50 FROM paging)
-      ) SELECT total_count,page,(SELECT count(*)::integer FROM people WHERE credential IS NOT NULL AND status<>'active') AS inactive_count,
+      ) SELECT total_count,page,(SELECT count(*)::integer FROM people WHERE status<>'active') AS inactive_count,
         coalesce((SELECT jsonb_agg(to_jsonb(p) ORDER BY ${column} ${direction} NULLS LAST,"rowKey" ${direction}) FROM current_page p),'[]'::jsonb) AS rows
         FROM paging`
     const rows = result.rows.map((row) => {

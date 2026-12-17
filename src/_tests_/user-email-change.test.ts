@@ -1,13 +1,13 @@
 /** @jest-environment node */
 import { PGlite } from '@electric-sql/pglite'
 import { saveAgencyPerson } from '@/lib/repositories/agency-person-editor'
-import {provisionAgencyPersonLogin} from '@/lib/repositories/agency-person-provisioning'
+import {provisionAgencyPersonLogin,ContactProvisioningRequiresAdministratorError} from '@/lib/repositories/agency-person-provisioning'
 import {upsertKeyStaffMember} from '@/lib/supabase/query/agency-onboarding'
 import {readAgencyPeopleDirectory} from '@/lib/repositories/agency-people-directory'
 import { getPeopleForAgency } from '@/app/actions/agency-people'
 import { getStaffMembersByAgencyIdPaginated } from '@/lib/supabase/query/users'
-import {updateAgencyAdminStatus,getAgencyUserDirectory} from '@/app/actions/agency-users'
-import {removeKeyStaff,updateKeyStaffById,addKeyStaffWithRoles,updateMemberOwner} from '@/app/actions/agency-onboarding'
+import {updateAgencyAdminStatus,getAgencyUserDirectory,promoteKeyStaffToUser} from '@/app/actions/agency-users'
+import {removeKeyStaff,updateKeyStaffById,addKeyStaffWithRoles,updateMemberOwner,saveKeyStaffAdmin} from '@/app/actions/agency-onboarding'
 import {
   readPersonnelDetails,
   savePersonnelDetails,
@@ -17,6 +17,9 @@ import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { getSession } from '@/lib/auth'
 import { verifyPassword } from '@/lib/auth/password'
+import { decryptSSN,encryptSSNWithMetadata } from '@/lib/ssn-crypto'
+import {createSensitiveFieldCipher} from '@/lib/security/sensitive-field-cipher'
+import {sendAccountSetupEmail} from '@/lib/email'
 import {
   createEmailChangeRequest,
   recordEmailChangeDelivery,
@@ -26,9 +29,11 @@ import {
 jest.mock('server-only', () => ({}), { virtual: true })
 jest.mock('next/cache',()=>({revalidatePath:jest.fn()}))
 jest.mock('@/lib/email',()=>({sendAccountSetupEmail:jest.fn()}))
+jest.mock('@/lib/auth/url',()=>({getAuthOrigin:()=> 'https://app.example.invalid'}))
 jest.mock('@/lib/feature-access',()=>({getAgencyAllowedCapabilities:jest.fn(async()=>['caregiver_management'])}))
 jest.mock('@/lib/auth', () => ({ getSession: jest.fn() }))
 jest.mock('@/lib/ssn-crypto', () => ({
+  decryptSSN: jest.fn(async () => '000000000'),
   encryptSSNWithMetadata: jest.fn(async () => ({
     ciphertext: 'synthetic-ciphertext',
     keyId: 'synthetic-key',
@@ -107,7 +112,7 @@ jest.mock('postgres', () => {
         transactionStarts++
         return db.transaction(async (tx) => {
           await tx.exec('SET LOCAL ROLE mycaresight_app')
-          return fn(makeTag(() => tx))
+          return fn(Object.assign(makeTag(() => tx),{json:(value:unknown)=>JSON.stringify(value)}))
         })
       },
     }
@@ -139,6 +144,7 @@ beforeAll(async () => {
  CREATE TABLE caregiver_members(id uuid PRIMARY KEY,user_id uuid,agency_id uuid,first_name text,last_name text,phone text,address text,state text,zip_code text,email text,status text,role text,job_title text,employee_id text,created_at timestamptz DEFAULT now(),updated_at timestamptz DEFAULT now());
  CREATE TABLE agencies(id uuid PRIMARY KEY,agency_admin_ids uuid[] DEFAULT '{}',updated_at timestamptz DEFAULT now());
  CREATE TABLE agency_key_staff(id uuid PRIMARY KEY,user_profile_id uuid,agency_id uuid,full_legal_name text,telephone text,email text,ownership_percentage text,officer_role text NOT NULL DEFAULT '',officer_roles text[] NOT NULL DEFAULT '{}',date_of_birth date,date_of_hire date,ssn_encrypted text,ssn_last4 char(4),ssn_key_id text,home_address_street text,home_address_city text,home_address_state text,home_address_zip text,status text DEFAULT 'active',created_at timestamptz DEFAULT now(),updated_at timestamptz DEFAULT now());
+ ALTER TABLE agency_key_staff ADD COLUMN is_licensed boolean, ADD COLUMN license_type text, ADD COLUMN professional_license_number text, ADD COLUMN employment_type text;
  CREATE TABLE licensing_experts(id uuid PRIMARY KEY,user_id uuid,agency_id uuid,first_name text,last_name text,phone text,email text,status text,updated_at timestamptz DEFAULT now());`)
   await db.exec(
     readFileSync(
@@ -185,6 +191,9 @@ beforeAll(async () => {
     )
   })
   await db.exec('ALTER TABLE care_coordinators ALTER COLUMN id SET DEFAULT gen_random_uuid();ALTER TABLE agency_admins ALTER COLUMN id SET DEFAULT gen_random_uuid();ALTER TABLE agency_admins ADD COLUMN company_owner_id uuid;')
+  await db.transaction(async tx=>{
+    await tx.exec(readFileSync(join(process.cwd(),'scripts/migrations/066-contact-personnel-employment.sql'),'utf8'))
+  })
 }, 60000)
 afterAll(async () => {
   await db.close()
@@ -195,6 +204,9 @@ beforeEach(async () => {
   failAudit = false
   failPrivateAudit = false
   jest.clearAllMocks()
+  jest.mocked(encryptSSNWithMetadata).mockReset().mockResolvedValue({ciphertext:'synthetic-ciphertext',keyId:'synthetic-key'})
+  jest.mocked(decryptSSN).mockReset().mockResolvedValue('000000000')
+  jest.mocked(sendAccountSetupEmail).mockReset().mockResolvedValue({success:true})
   await db.exec(
     'RESET ROLE;TRUNCATE agency_personnel_private,agencies,user_email_change_requests,auth_sessions,password_reset_tokens,auth_rate_limit_events,user_agency_roles,agency_key_staff,agency_admins,care_coordinators,caregiver_members,licensing_experts,audit_log,user_profiles CASCADE'
   )
@@ -725,6 +737,16 @@ const privateInput = () => ({
   home_address_zip: '',
 })
 
+async function contactForConversion(){
+  actAsOwner()
+  await db.query(`INSERT INTO agency_key_staff(id,agency_id,email,full_legal_name,telephone,officer_role,officer_roles,is_licensed,license_type,ownership_percentage)
+    VALUES($1,$2,'conversion@example.invalid','Original Synthetic','2025550100','president',ARRAY['president','secretary'],true,'rn','25')`,[id(1080),AGENCY])
+  const target={agencyId:AGENCY,keyStaffId:id(1080)}
+  expect((await savePersonnelDetails(target,{...privateInput(),birth_date:'1980-01-01',ssn:'000000000',ssn_action:'replace',
+    home_address_street:'Synthetic Street',home_address_city:'Synthetic City',home_address_state:'CA',home_address_zip:'90001'})).success).toBe(true)
+  return {target,input:{firstName:'Converted',lastName:'Synthetic',email:'conversion@example.invalid'}}
+}
+
 test('unchanged General identity preserves archived contact mirrors and cannot directly change login email', async () => {
   actAsOwner()
   await db.query(
@@ -1138,6 +1160,249 @@ test('granting contact system access is atomic and duplicate retries do not crea
   expect((await db.query("SELECT 1 FROM audit_log WHERE action='GRANT_SYSTEM_ACCESS'")).rows).toHaveLength(1)
 })
 
+test('066 verifier passes and the new employment fields reject direct coordinator writes and oversize values',async()=>{
+  await db.transaction(async tx=>{
+    await tx.exec('SET LOCAL ROLE mycaresight_schema_owner')
+    const row=(await tx.query<Record<string,boolean>>(readFileSync(join(process.cwd(),'scripts/migrations/066-verify-contact-personnel-employment.sql'),'utf8'))).rows[0]
+    expect(Object.values(row).every(Boolean)).toBe(true)
+  })
+  await db.query("UPDATE user_profiles SET role='care_coordinator' WHERE id=$1",[OWNER])
+  await db.query("UPDATE user_agency_roles SET role='care_coordinator' WHERE user_id=$1",[OWNER])
+  await expect(db.transaction(async tx=>{
+    await tx.exec('SET LOCAL ROLE mycaresight_app')
+    await tx.query("SELECT set_config('app.current_user_id',$1,true)",[OWNER])
+    await tx.query("UPDATE agency_key_staff SET job_title='Denied' WHERE id=$1",[id(15)])
+  })).rejects.toThrow('Contact employment changes require agency administration')
+  await expect(db.transaction(async tx=>{
+    await tx.exec('SET LOCAL ROLE mycaresight_app')
+    await tx.query("SELECT set_config('app.current_user_id',$1,true)",[OWNER])
+    await tx.query("INSERT INTO agency_key_staff(id,agency_id,job_title) VALUES($1,$2,'Denied')",[id(1070),AGENCY])
+  })).rejects.toThrow('Contact employment changes require agency administration')
+  await db.query("UPDATE user_profiles SET role='company_owner' WHERE id=$1",[OWNER])
+  await db.query("UPDATE user_agency_roles SET role='company_owner' WHERE user_id=$1",[OWNER])
+  await expect(db.transaction(async tx=>{
+    await tx.exec('SET LOCAL ROLE mycaresight_app')
+    await tx.query("SELECT set_config('app.current_user_id',$1,true)",[OWNER])
+    await tx.query('UPDATE agency_key_staff SET job_title=$1 WHERE id=$2',['x'.repeat(201),id(15)])
+  })).rejects.toThrow()
+})
+
+test('contact personnel saves with General atomically, keeps encrypted identifiers private, and carries forward on login provisioning',async()=>{
+  actAsOwner()
+  await db.query(`INSERT INTO agency_key_staff(id,agency_id,email,full_legal_name,officer_role,officer_roles,date_of_birth)
+    VALUES($1,$2,'contact-personnel@example.invalid','Synthetic Contact','president',ARRAY['president'],'1980-01-01')`,[id(1070),AGENCY])
+  const target={agencyId:AGENCY,keyStaffId:id(1070)}
+  const before=(await readPersonnelDetails(target))
+  expect(before).toMatchObject({success:true,data:{birth_date:'1980-01-01',can_edit_sensitive:true,job_title:''}})
+  const count=(await db.query('SELECT id FROM user_profiles')).rows.length
+  const input={...personInput(),userProfileId:null,keyStaffId:id(1070),values:{...personInput().values,
+    firstName:'Updated',lastName:'Contact',contactEmail:'contact-personnel@example.invalid',credential:'',officerRoles:['president']},
+    personnel:{...privateInput(),birth_date:'1980-01-01',ssn:'000000000',ssn_action:'replace' as const,
+      home_address_street:'Synthetic Contact Street',home_address_city:'Synthetic City',home_address_state:'CA',home_address_zip:'90001'}}
+  expect(await saveAgencyPerson(input)).toEqual({success:true})
+  expect(encryptSSNWithMetadata).toHaveBeenCalledWith('000000000',{agencyId:AGENCY,recordId:id(1070),field:'key_staff_ssn'})
+  expect((await db.query('SELECT id FROM user_profiles')).rows).toHaveLength(count)
+  expect((await db.query('SELECT user_profile_id,full_legal_name FROM agency_key_staff WHERE id=$1',[id(1070)])).rows[0])
+    .toEqual({user_profile_id:null,full_legal_name:'Updated Contact'})
+  const saved=await readPersonnelDetails(target)
+  expect(saved).toMatchObject({success:true,data:{job_title:'Reviewed title',department:'Synthetic Team',work_location:'Synthetic Office',
+    birth_date:'1980-01-01',hire_date:'2026-01-02',home_address_street:'Synthetic Contact Street',ssn_last4:'0000'}})
+  expect(JSON.stringify(saved)).not.toContain('synthetic-ciphertext')
+  expect(JSON.stringify(saved)).not.toContain('000000000')
+  expect((await savePersonnelDetails(target,{...input.personnel,ssn:'',ssn_action:'keep'})).success).toBe(true)
+  expect(encryptSSNWithMetadata).toHaveBeenCalledTimes(1)
+  // Adding another responsibility must preserve these newly editable person fields too.
+  expect((await saveKeyStaffAdmin(AGENCY,'secretary',{email:'contact-personnel@example.invalid',is_licensed:false})).error).toBeNull()
+  expect((await readPersonnelDetails(target)).data).toEqual(saved.data)
+  expect((await provisionAgencyPersonLogin(AGENCY,id(1070),'care_coordinator',{
+    firstName:'Updated',lastName:'Contact',email:'contact-personnel@example.invalid'})).email).toBe('contact-personnel@example.invalid')
+  const linked=(await db.query<{user_profile_id:string}>('SELECT user_profile_id FROM agency_key_staff WHERE id=$1',[id(1070)])).rows[0]
+  expect(encryptSSNWithMetadata).toHaveBeenLastCalledWith('000000000',{agencyId:AGENCY,recordId:linked.user_profile_id,field:'personnel_ssn'})
+  expect((await readPersonnelDetails({agencyId:AGENCY,userProfileId:linked.user_profile_id})).data).toMatchObject(saved.data!)
+  expect((await readPersonnelDetails(target)).success).toBe(false)
+  expect((await savePersonnelDetails(target,privateInput())).success).toBe(false)
+})
+
+test.each([
+  ['company_owner','company_owner'],['company_owner','care_coordinator'],
+  ['admin','company_owner'],['admin','care_coordinator'],
+])('real encrypted contact details survive %s provisioning a %s account and remain editable',async(actorRole,targetRole)=>{
+  const key={id:'synthetic_review_key',key:Buffer.alloc(32,7)}
+  const cipher=createSensitiveFieldCipher({getActiveKey:async()=>key,getKey:async kid=>{
+    if(kid!==key.id) throw Error('Synthetic key unavailable')
+    return key
+  }},'development')
+  jest.mocked(encryptSSNWithMetadata).mockImplementation(async(value,context)=>({ciphertext:await cipher.encrypt(value,context),keyId:key.id}))
+  jest.mocked(decryptSSN).mockImplementation((value,context)=>cipher.decrypt(value,context))
+  const {target,input}=await contactForConversion()
+  const original=(await db.query<{ssn_encrypted:string}>('SELECT ssn_encrypted FROM agency_key_staff WHERE id=$1',[target.keyStaffId])).rows[0]
+  if(actorRole==='admin') jest.mocked(getSession).mockResolvedValue({user:{id:ADMIN},profile:{role:'admin'}} as Awaited<ReturnType<typeof getSession>>)
+  await provisionAgencyPersonLogin(AGENCY,target.keyStaffId,targetRole,input)
+  const linked=(await db.query<{user_profile_id:string;officer_roles:string[];is_licensed:boolean;license_type:string;ownership_percentage:string;full_legal_name:string}>
+    ('SELECT user_profile_id,officer_roles,is_licensed,license_type,ownership_percentage,full_legal_name FROM agency_key_staff WHERE id=$1',[target.keyStaffId])).rows[0]
+  expect(linked).toMatchObject({officer_roles:['president','secretary'],is_licensed:true,license_type:'rn',ownership_percentage:'25',full_legal_name:'Converted Synthetic'})
+  const account=(await db.query('SELECT full_name,phone,role,password_hash FROM user_profiles WHERE id=$1',[linked.user_profile_id])).rows[0]
+  expect(account).toEqual({full_name:'Converted Synthetic',phone:'2025550100',role:targetRole,password_hash:null})
+  const privateRow=(await db.query<{ssn_encrypted:string;ssn_key_id:string;employment_reviewed_at:string}>('SELECT ssn_encrypted,ssn_key_id,employment_reviewed_at FROM agency_personnel_private WHERE user_id=$1',[linked.user_profile_id])).rows[0]
+  expect(privateRow.ssn_encrypted).not.toBe(original.ssn_encrypted)
+  const newContext={agencyId:AGENCY,recordId:linked.user_profile_id,field:'personnel_ssn'}
+  await expect(cipher.decrypt(privateRow.ssn_encrypted,newContext)).resolves.toBe('000000000')
+  await expect(cipher.decrypt(privateRow.ssn_encrypted,{agencyId:AGENCY,recordId:target.keyStaffId,field:'key_staff_ssn'})).rejects.toThrow()
+  expect(privateRow.ssn_key_id).toBe(key.id);expect(privateRow.employment_reviewed_at).not.toBeNull()
+  const accountTarget={agencyId:AGENCY,userProfileId:linked.user_profile_id}
+  expect((await readPersonnelDetails(accountTarget)).data).toMatchObject({job_title:'Reviewed title',department:'Synthetic Team',work_location:'Synthetic Office',
+    birth_date:'1980-01-01',hire_date:'2026-01-02',home_address_street:'Synthetic Street',home_address_city:'Synthetic City',home_address_state:'CA',home_address_zip:'90001',ssn_last4:'0000'})
+  expect((await savePersonnelDetails(accountTarget,{...privateInput(),birth_date:'1980-01-01',job_title:'After conversion title'})).success).toBe(true)
+  expect((await readPersonnelDetails(accountTarget)).data?.job_title).toBe('After conversion title')
+  expect((await readPersonnelDetails(target)).success).toBe(false)
+  expect((await saveAgencyPerson({...personInput(),userProfileId:null,keyStaffId:target.keyStaffId,
+    values:{...personInput().values,credential:'',contactEmail:input.email},personnel:privateInput()})).success).toBe(false)
+  expect((await readPersonnelDetails(accountTarget)).data?.job_title).toBe('After conversion title')
+  await expect(provisionAgencyPersonLogin(AGENCY,target.keyStaffId,targetRole,input)).rejects.toThrow()
+  expect((await db.query("SELECT id FROM user_profiles WHERE email='conversion@example.invalid'")).rows).toHaveLength(1)
+  const audits=(await db.query<{details:{private_details_copied:boolean}}>("SELECT details FROM audit_log WHERE action='GRANT_SYSTEM_ACCESS'")).rows
+  expect(audits).toHaveLength(1);expect(audits[0].details.private_details_copied).toBe(true)
+})
+
+test.each(['company_owner','care_coordinator'])('failed private transfer or audit rolls back the complete %s conversion',async targetRole=>{
+  const {target,input}=await contactForConversion()
+  const original=(await db.query('SELECT * FROM agency_key_staff WHERE id=$1',[target.keyStaffId])).rows[0]
+  failAudit=true
+  await expect(provisionAgencyPersonLogin(AGENCY,target.keyStaffId,targetRole,input)).rejects.toThrow()
+  failAudit=false
+  expect((await db.query('SELECT * FROM agency_key_staff WHERE id=$1',[target.keyStaffId])).rows[0]).toEqual(original)
+  expect((await db.query("SELECT id FROM user_profiles WHERE email='conversion@example.invalid'")).rows).toHaveLength(0)
+  expect((await db.query('SELECT id FROM agency_personnel_private')).rows).toHaveLength(0)
+  expect((await db.query('SELECT agency_admin_ids FROM agencies WHERE id=$1',[AGENCY])).rows[0]).toEqual({agency_admin_ids:[]})
+  await db.exec(`CREATE FUNCTION synthetic_skip_private_transfer() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER synthetic_skip_private_transfer BEFORE INSERT ON agency_personnel_private FOR EACH ROW EXECUTE FUNCTION synthetic_skip_private_transfer()`)
+  try{
+    await expect(provisionAgencyPersonLogin(AGENCY,target.keyStaffId,targetRole,input)).rejects.toThrow('Private personnel transfer was not recorded')
+    expect((await db.query('SELECT * FROM agency_key_staff WHERE id=$1',[target.keyStaffId])).rows[0]).toEqual(original)
+    expect((await db.query("SELECT id FROM user_profiles WHERE email='conversion@example.invalid'")).rows).toHaveLength(0)
+    expect((await db.query("SELECT 1 FROM audit_log WHERE action='GRANT_SYSTEM_ACCESS'")).rows).toHaveLength(0)
+  }finally{await db.exec('DROP TRIGGER synthetic_skip_private_transfer ON agency_personnel_private;DROP FUNCTION synthetic_skip_private_transfer()')}
+})
+
+test.each(['decrypt','encrypt'])('a %s provider failure leaves the original contact and private data intact',async stage=>{
+  const {target,input}=await contactForConversion()
+  const original=(await db.query('SELECT * FROM agency_key_staff WHERE id=$1',[target.keyStaffId])).rows[0]
+  if(stage==='decrypt') jest.mocked(decryptSSN).mockRejectedValueOnce(new Error('Synthetic key unavailable'))
+  else jest.mocked(encryptSSNWithMetadata).mockRejectedValueOnce(new Error('Synthetic key unavailable'))
+  await expect(provisionAgencyPersonLogin(AGENCY,target.keyStaffId,'company_owner',input)).rejects.toThrow()
+  expect((await db.query('SELECT * FROM agency_key_staff WHERE id=$1',[target.keyStaffId])).rows[0]).toEqual(original)
+  expect((await db.query("SELECT id FROM user_profiles WHERE email='conversion@example.invalid'")).rows).toHaveLength(0)
+})
+
+test.each(['job_title','date_of_birth','date_of_hire','home_address_city','ssn_encrypted'])('expert cannot strand a contact with %s by granting a login',async field=>{
+  actAsOwner()
+  await db.query("INSERT INTO agency_key_staff(id,agency_id,email) VALUES($1,$2,'expert-conversion@example.invalid')",[id(1080),AGENCY])
+  const privateData={...privateInput(),hire_date:'',job_title:'',department:'',work_location:''}
+  if(field==='job_title') privateData.job_title='Synthetic title'
+  if(field==='date_of_birth') privateData.birth_date='1980-01-01'
+  if(field==='date_of_hire') privateData.hire_date='2020-01-01'
+  if(field==='home_address_city') privateData.home_address_city='Synthetic City'
+  expect((await savePersonnelDetails({agencyId:AGENCY,keyStaffId:id(1080)},field==='ssn_encrypted'
+    ? {...privateData,ssn:'000000000',ssn_action:'replace'}:privateData)).success).toBe(true)
+  const original=(await db.query('SELECT * FROM agency_key_staff WHERE id=$1',[id(1080)])).rows[0]
+  await db.query("UPDATE user_profiles SET role='expert',agency_id=NULL WHERE id=$1",[OWNER])
+  jest.mocked(getSession).mockResolvedValue({user:{id:OWNER},profile:{role:'expert',agency_id:null}} as Awaited<ReturnType<typeof getSession>>)
+  jest.mocked(encryptSSNWithMetadata).mockClear();jest.mocked(decryptSSN).mockClear()
+  const input={firstName:'Synthetic',lastName:'Person',email:'expert-conversion@example.invalid'}
+  await expect(provisionAgencyPersonLogin(AGENCY,id(1080),'care_coordinator',input)).rejects.toBeInstanceOf(ContactProvisioningRequiresAdministratorError)
+  expect(await promoteKeyStaffToUser(id(1080),AGENCY,'care_coordinator',input)).toEqual({error:'Ask an agency administrator to grant system access to this contact.'})
+  expect((await db.query('SELECT * FROM agency_key_staff WHERE id=$1',[id(1080)])).rows[0]).toEqual(original)
+  expect((await db.query("SELECT id FROM user_profiles WHERE email='expert-conversion@example.invalid'")).rows).toHaveLength(0)
+  expect(encryptSSNWithMetadata).not.toHaveBeenCalled();expect(decryptSSN).not.toHaveBeenCalled()
+  expect(sendAccountSetupEmail).not.toHaveBeenCalled()
+})
+
+test('expert can still provision a contact that has no private details',async()=>{
+  await db.query("INSERT INTO agency_key_staff(id,agency_id,email) VALUES($1,$2,'expert-empty@example.invalid')",[id(1080),AGENCY])
+  await db.query("UPDATE user_profiles SET role='expert',agency_id=NULL WHERE id=$1",[OWNER])
+  jest.mocked(getSession).mockResolvedValue({user:{id:OWNER},profile:{role:'expert',agency_id:null}} as Awaited<ReturnType<typeof getSession>>)
+  expect(await provisionAgencyPersonLogin(AGENCY,id(1080),'care_coordinator',{firstName:'Synthetic',lastName:'Person',email:'expert-empty@example.invalid'}))
+    .toMatchObject({email:'expert-empty@example.invalid'})
+  expect((await db.query('SELECT id FROM agency_personnel_private')).rows).toHaveLength(0)
+})
+
+test.each(['inactive','foreign','revoked'])('conversion rejects an %s target or access state without touching private details',async state=>{
+  const {target,input}=await contactForConversion()
+  if(state==='inactive') await db.query("UPDATE agency_key_staff SET status='inactive' WHERE id=$1",[target.keyStaffId])
+  if(state==='revoked') await db.query("UPDATE user_agency_roles SET status='inactive' WHERE user_id=$1",[OWNER])
+  const original=(await db.query('SELECT * FROM agency_key_staff WHERE id=$1',[target.keyStaffId])).rows[0]
+  await expect(provisionAgencyPersonLogin(state==='foreign'?OTHER:AGENCY,target.keyStaffId,'company_owner',input)).rejects.toThrow()
+  expect((await db.query('SELECT * FROM agency_key_staff WHERE id=$1',[target.keyStaffId])).rows[0]).toEqual(original)
+  expect((await db.query("SELECT id FROM user_profiles WHERE email='conversion@example.invalid'")).rows).toHaveLength(0)
+})
+
+test('intentionally blank contact employment remains blank after granting access instead of using legacy profile defaults',async()=>{
+  const {target,input}=await contactForConversion()
+  expect((await savePersonnelDetails(target,{...privateInput(),job_title:'',department:'',work_location:''})).success).toBe(true)
+  await provisionAgencyPersonLogin(AGENCY,target.keyStaffId,'company_owner',input)
+  const linked=(await db.query<{user_profile_id:string}>('SELECT user_profile_id FROM agency_key_staff WHERE id=$1',[target.keyStaffId])).rows[0]
+  expect((await readPersonnelDetails({agencyId:AGENCY,userProfileId:linked.user_profile_id})).data)
+    .toMatchObject({job_title:'',department:'',work_location:'',employment_needs_review:false})
+})
+
+test.each(['company_owner','care_coordinator'])('setup-mail failure retains the complete %s account/private transfer and prevents a duplicate retry',async role=>{
+  const {target,input}=await contactForConversion()
+  jest.mocked(sendAccountSetupEmail).mockResolvedValue({success:false})
+  expect(await promoteKeyStaffToUser(target.keyStaffId,AGENCY,role as 'company_owner'|'care_coordinator',input))
+    .toEqual({error:'The account was created, but the setup email could not be sent. Ask the user to use Forgot password.'})
+  expect(sendAccountSetupEmail).toHaveBeenCalledTimes(1)
+  const linked=(await db.query<{user_profile_id:string}>('SELECT user_profile_id FROM agency_key_staff WHERE id=$1',[target.keyStaffId])).rows[0]
+  expect(linked.user_profile_id).not.toBeNull()
+  expect((await readPersonnelDetails({agencyId:AGENCY,userProfileId:linked.user_profile_id})).data)
+    .toMatchObject({job_title:'Reviewed title',department:'Synthetic Team',work_location:'Synthetic Office',birth_date:'1980-01-01',hire_date:'2026-01-02',ssn_last4:'0000'})
+  expect((await promoteKeyStaffToUser(target.keyStaffId,AGENCY,role as 'company_owner'|'care_coordinator',input)).error).not.toBeNull()
+  expect((await db.query("SELECT id FROM user_profiles WHERE email='conversion@example.invalid'")).rows).toHaveLength(1)
+  expect(sendAccountSetupEmail).toHaveBeenCalledTimes(1)
+})
+
+test('private contact audit failure rolls back General and employment; failed read returns no private fields',async()=>{
+  actAsOwner()
+  await db.query("INSERT INTO agency_key_staff(id,agency_id,email,full_legal_name) VALUES($1,$2,'private-failure@example.invalid','Original Synthetic')",[id(1070),AGENCY])
+  const input={...personInput(),userProfileId:null,keyStaffId:id(1070),values:{...personInput().values,
+    contactEmail:'private-failure@example.invalid',credential:''},personnel:privateInput()}
+  failAudit=true
+  expect((await saveAgencyPerson(input)).success).toBe(false)
+  const read=await readPersonnelDetails({agencyId:AGENCY,keyStaffId:id(1070)})
+  expect(read.success).toBe(false);expect(read.data).toBeUndefined()
+  failAudit=false
+  expect((await db.query('SELECT full_legal_name,job_title,date_of_hire FROM agency_key_staff WHERE id=$1',[id(1070)])).rows[0])
+    .toEqual({full_legal_name:'Original Synthetic',job_title:null,date_of_hire:null})
+})
+
+test('contact identifier clear removes all encryption metadata without decrypting or creating an account',async()=>{
+  actAsOwner()
+  await db.query("INSERT INTO agency_key_staff(id,agency_id,email,ssn_encrypted,ssn_last4,ssn_key_id) VALUES($1,$2,'clear-contact@example.invalid','synthetic-old-envelope','0000','synthetic-old-key')",[id(1070),AGENCY])
+  expect((await savePersonnelDetails({agencyId:AGENCY,keyStaffId:id(1070)},{...privateInput(),ssn_action:'clear'})).success).toBe(true)
+  expect((await db.query('SELECT ssn_encrypted,ssn_last4,ssn_key_id,user_profile_id FROM agency_key_staff WHERE id=$1',[id(1070)])).rows[0])
+    .toEqual({ssn_encrypted:null,ssn_last4:null,ssn_key_id:null,user_profile_id:null})
+  expect(encryptSSNWithMetadata).not.toHaveBeenCalled()
+})
+
+test.each(['care_coordinator','expert','admin','staff_member'])('contact private read/write rejects %s even with forged editor visibility',async role=>{
+  await db.query('UPDATE user_profiles SET role=$1 WHERE id=$2',[role,OWNER])
+  await db.query('UPDATE user_agency_roles SET role=$1 WHERE user_id=$2',[role,OWNER])
+  jest.mocked(getSession).mockResolvedValue({user:{id:OWNER},profile:{role,agency_id:AGENCY},
+    agencyRoles:[{agency_id:AGENCY,role,status:'active'}]} as Awaited<ReturnType<typeof getSession>>)
+  const target={agencyId:AGENCY,keyStaffId:id(15)}
+  expect((await readPersonnelDetails(target)).success).toBe(false)
+  expect((await savePersonnelDetails(target,{...privateInput(),ssn:'000000000',ssn_action:'replace'})).success).toBe(false)
+  expect(encryptSSNWithMetadata).not.toHaveBeenCalled()
+})
+
+test('contact private requests reject foreign agencies, multiple target kinds and revoked membership',async()=>{
+  actAsOwner()
+  expect((await readPersonnelDetails({agencyId:OTHER,keyStaffId:id(15)})).success).toBe(false)
+  expect((await readPersonnelDetails({agencyId:AGENCY,keyStaffId:id(15),userProfileId:OWNER})).success).toBe(false)
+  await db.query("UPDATE user_agency_roles SET status='inactive' WHERE user_id=$1",[OWNER])
+  expect((await readPersonnelDetails({agencyId:AGENCY,keyStaffId:id(15)})).success).toBe(false)
+  expect((await savePersonnelDetails({agencyId:AGENCY,keyStaffId:id(15)},privateInput())).success).toBe(false)
+})
+
 test('legacy role saves retain one canonical contact across multiple role slots and refuse a stale cipher target',async()=>{
   await db.query("INSERT INTO agency_key_staff(id,agency_id,email,full_legal_name,officer_role,officer_roles) VALUES($1,$2,'multi@example.invalid','Synthetic Multi','president',ARRAY['president','secretary'])",[id(1060),AGENCY])
   const saved=await upsertKeyStaffMember(AGENCY,'secretary',{full_legal_name:'Updated Synthetic Multi',email:' MULTI@EXAMPLE.INVALID '},id(1060))
@@ -1147,6 +1412,69 @@ test('legacy role saves retain one canonical contact across multiple role slots 
   expect(owner.data?.officer_roles.sort()).toEqual(['member_owner','president','secretary'])
   expect((await upsertKeyStaffMember(AGENCY,'secretary',{ssn_encrypted:'synthetic-envelope'},id(1061))).error).not.toBeNull()
   expect((await db.query("SELECT id FROM agency_key_staff WHERE lower(btrim(email))='multi@example.invalid'")).rows).toEqual([{id:id(1060)}])
+})
+
+test('adding and retrying a role preserves all existing person fields, while explicit edits update shared licensing',async()=>{
+  actAsOwner()
+  await db.query(`INSERT INTO agency_key_staff(id,agency_id,email,full_legal_name,officer_role,officer_roles,
+    is_licensed,license_type,professional_license_number,date_of_birth,date_of_hire,home_address_street,
+    ssn_encrypted,ssn_last4,ssn_key_id,telephone,ownership_percentage,employment_type)
+    VALUES($1,$2,'licensed@example.invalid','Synthetic Licensed','rn_supervisor',ARRAY[]::text[],
+    true,'rn','synthetic-license','1980-01-01','2020-01-01','Synthetic Street',
+    'synthetic-existing-envelope','0000','synthetic-existing-key','2025550100','25','full_time')`,[id(1060),AGENCY])
+  const readPerson=async()=>{
+    const row=(await db.query<Record<string,unknown>>('SELECT * FROM agency_key_staff WHERE id=$1',[id(1060)])).rows[0]
+    const {officer_roles: _roles,updated_at: _updated,...fields}=row
+    return fields
+  }
+  const original=await readPerson()
+  const defaults={email:' LICENSED@EXAMPLE.INVALID ',full_legal_name:'Different Synthetic',is_licensed:false,
+    license_type:'',professional_license_number:'',date_of_birth:'',home_address_street:'',ownership_percentage:''}
+  for(let attempt=0;attempt<2;attempt++){
+    const result=await saveKeyStaffAdmin(AGENCY,'administrator',defaults)
+    expect(result.error).toBeNull()
+    expect(result.notice).toContain('personal and licensing details were retained')
+    expect(await readPerson()).toEqual(original)
+  }
+  expect((await db.query('SELECT officer_roles FROM agency_key_staff WHERE id=$1',[id(1060)])).rows[0])
+    .toEqual({officer_roles:['administrator','rn_supervisor']})
+  expect((await db.query("SELECT id FROM agency_key_staff WHERE lower(btrim(email))='licensed@example.invalid'")).rows).toHaveLength(1)
+  const audit=(await db.query<{details:{changed_fields:string[]}}>("SELECT details FROM audit_log WHERE action='ADD_OFFICER_ROLE'")).rows
+  expect(audit).toHaveLength(2)
+  expect(audit.every(row=>JSON.stringify(row.details.changed_fields)==='["officer_roles"]')).toBe(true)
+  expect((await saveKeyStaffAdmin(AGENCY,'administrator',defaults,id(1061))).error).toContain('Person changed')
+  expect(await readPerson()).toEqual(original)
+  const edited=await saveKeyStaffAdmin(AGENCY,'administrator',{
+    email:'licensed@example.invalid',full_legal_name:'Synthetic Licensed',is_licensed:true,
+    license_type:'physician',professional_license_number:'synthetic-updated-license',
+  },id(1060))
+  expect(edited.error).toBeNull();expect(edited.notice).toBeUndefined()
+  expect(edited.data).toMatchObject({id:id(1060),is_licensed:true,license_type:'physician',
+    professional_license_number:'synthetic-updated-license',officer_roles:['administrator','rn_supervisor']})
+  expect((await db.query("SELECT 1 FROM audit_log WHERE action='UPDATE_KEY_STAFF'")).rows).toHaveLength(1)
+})
+
+test('role assignment refuses another agency and stale explicit person targets without changing licensing',async()=>{
+  actAsOwner()
+  expect((await saveKeyStaffAdmin(AGENCY,'invalid-role',{})).error).toBe('Invalid person or officer role.')
+  expect((await saveKeyStaffAdmin(AGENCY,'president',{},'invalid-id')).error).toBe('Invalid person or officer role.')
+  expect((await saveKeyStaffAdmin(OTHER,'administrator',{email:'owner@example.invalid',is_licensed:false})).error).toBe('Forbidden')
+  expect((await upsertKeyStaffMember(AGENCY,'administrator',{email:'owner@example.invalid'},id(9999),'edit-person')).error).not.toBeNull()
+  expect((await db.query("SELECT 1 FROM audit_log WHERE action IN ('ADD_OFFICER_ROLE','CREATE_KEY_STAFF')")).rows).toEqual([])
+})
+
+test('role assignment rolls back on audit failure and rejects revoked membership',async()=>{
+  actAsOwner()
+  await db.query(`INSERT INTO agency_key_staff(id,agency_id,email,officer_role,officer_roles,is_licensed,license_type)
+    VALUES($1,$2,'audit-role@example.invalid','rn_supervisor',ARRAY['rn_supervisor'],true,'rn')`,[id(1060),AGENCY])
+  failAudit=true
+  expect((await saveKeyStaffAdmin(AGENCY,'administrator',{email:'audit-role@example.invalid',is_licensed:false})).error).not.toBeNull()
+  failAudit=false
+  expect((await db.query('SELECT officer_roles,is_licensed,license_type FROM agency_key_staff WHERE id=$1',[id(1060)])).rows[0])
+    .toEqual({officer_roles:['rn_supervisor'],is_licensed:true,license_type:'rn'})
+  await db.query("UPDATE user_agency_roles SET status='inactive' WHERE user_id=$1",[OWNER])
+  expect((await saveKeyStaffAdmin(AGENCY,'administrator',{email:'audit-role@example.invalid'})).error).toBe('Forbidden')
+  expect((await db.query("SELECT 1 FROM audit_log WHERE action='ADD_OFFICER_ROLE'")).rows).toEqual([])
 })
 
 test('removing the owner responsibility keeps the same person and their remaining officer roles active',async()=>{
@@ -1192,6 +1520,51 @@ test('People directory keeps account role/status authoritative, isolates agencie
   await expect(readAgencyPeopleDirectory(id(1000))).rejects.toThrow('Forbidden')
   failAudit=true
   await expect(readAgencyPeopleDirectory(AGENCY)).rejects.toThrow()
+})
+
+test('archived contacts without logins appear only in Inactive with bounded pages, accurate totals and private-field exclusion',async()=>{
+  actAsOwner()
+  await db.exec('DELETE FROM agency_key_staff;DELETE FROM agency_admins;DELETE FROM care_coordinators')
+  for(let n=0;n<123;n++) await db.query(`INSERT INTO agency_key_staff(id,agency_id,full_legal_name,email,officer_roles,status,ssn_encrypted)
+    VALUES($1,$2,$3,$4,$5,'inactive','synthetic-private-not-in-directory')`,[id(4000+n),AGENCY,
+    'Archived Synthetic '+String(n).padStart(3,'0'),`archived-${n}@example.invalid`,n%2?['secretary']:['president']])
+  await db.query("INSERT INTO agency_key_staff(id,agency_id,full_legal_name,email) VALUES($1,$2,'Active Synthetic','active-only@example.invalid')",[id(5000),AGENCY])
+  await db.query('INSERT INTO agencies(id) VALUES($1)',[id(6000)])
+  await db.query("INSERT INTO agency_key_staff(id,agency_id,full_legal_name,email,status) VALUES($1,$2,'Foreign Archived','foreign-archived@example.invalid','inactive')",[id(6001),id(6000)])
+  const active=await readAgencyPeopleDirectory(AGENCY)
+  expect(active.totalCount).toBe(1);expect(active.inactiveCount).toBe(123)
+  expect(active.rows.map(row=>row.keyStaffId)).toEqual([id(5000)])
+  const first=await readAgencyPeopleDirectory(AGENCY,{status:'inactive'})
+  const next=await readAgencyPeopleDirectory(AGENCY,{status:'inactive',page:1})
+  const last=await readAgencyPeopleDirectory(AGENCY,{status:'inactive',page:99})
+  expect(first.totalCount).toBe(123);expect(first.inactiveCount).toBe(123);expect(first.rows).toHaveLength(50)
+  expect(first.rows.every(row=>row.status==='inactive'&&row.credential===null&&row.userProfileId===null)).toBe(true)
+  expect(next.rows).toHaveLength(50);expect(last.rows).toHaveLength(23);expect(last.page).toBe(2)
+  expect(new Set([...first.rows,...next.rows,...last.rows].map(row=>row.rowKey)).size).toBe(123)
+  const filtered=await readAgencyPeopleDirectory(AGENCY,{status:'inactive',role:'secretary',credential:'__none__',search:'Archived Synthetic',sortKey:'email',sortDir:'desc'})
+  expect(filtered.totalCount).toBe(61);expect(filtered.inactiveCount).toBe(123)
+  expect((await readAgencyPeopleDirectory(AGENCY,{status:'inactive',credential:'company_owner'})).totalCount).toBe(0)
+  expect(JSON.stringify(first)).not.toContain('synthetic-private-not-in-directory')
+  expect(JSON.stringify(first)).not.toContain('foreign-archived@example.invalid')
+  expect((await db.query("SELECT status FROM agency_key_staff WHERE id=$1",[id(4000)])).rows[0]).toEqual({status:'inactive'})
+  failAudit=true
+  await expect(readAgencyPeopleDirectory(AGENCY,{status:'inactive'})).rejects.toThrow('synthetic audit outage')
+})
+
+test('archived unlinked contacts do not alter live account identity, credential grouping or login state',async()=>{
+  actAsOwner()
+  await db.query("UPDATE agency_key_staff SET status='inactive' WHERE id=$1",[id(15)])
+  // An inactive historical mirror must not become another active login row.
+  await db.query("INSERT INTO agency_key_staff(id,agency_id,user_profile_id,email,status) VALUES($1,$2,$3,'owner@example.invalid','inactive')",[id(7000),AGENCY,OWNER])
+  const active=await readAgencyPeopleDirectory(AGENCY)
+  expect(active.rows.filter(row=>row.userProfileId===OWNER)).toHaveLength(1)
+  expect(active.rows.find(row=>row.userProfileId===OWNER)?.keyStaffId).toBe(id(14))
+  const inactive=await readAgencyPeopleDirectory(AGENCY,{status:'inactive'})
+  expect(inactive.inactiveCount).toBe(1);expect(inactive.totalCount).toBe(1)
+  expect(inactive.rows[0]).toMatchObject({keyStaffId:id(15),credential:null,userProfileId:null,status:'inactive'})
+  expect((await db.query('SELECT is_active FROM user_profiles WHERE id=$1',[OWNER])).rows[0]).toEqual({is_active:true})
+  expect((await db.query('SELECT status FROM agency_admins WHERE id=$1',[id(10)])).rows[0]).toEqual({status:'active'})
+  expect((await db.query('SELECT revoked_at FROM auth_sessions WHERE user_id=$1',[OWNER])).rows[0]).toEqual({revoked_at:null})
 })
 
 test('caregiver directory sorts the full scoped result before limiting each server page',async()=>{

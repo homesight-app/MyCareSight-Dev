@@ -259,65 +259,78 @@ export async function saveKeyStaffAdmin(
     ownership_percentage?: string
     professional_license_number?: string
     employment_type?: string
-  }
-) {
+  },
+  existingPersonId?: string,
+): Promise<{error: string | null; data: q.AgencyKeyStaff | null; notice?: string}> {
   const { error: authErr, session } = await requirePlatformStaffOrAgencyRole(agencyId)
   if (authErr || !session) return { error: authErr ?? 'Forbidden', data: null }
   if (session.profile?.role !== 'admin' && session.profile?.role !== 'company_owner') {
     return { error: 'Forbidden', data: null }
   }
+  if (!agencyPersonContactCreateSchema.shape.officer_roles.element.safeParse(officerRole).success
+    || (existingPersonId !== undefined && !z.uuid().safeParse(existingPersonId).success)) {
+    return { error: 'Invalid person or officer role.', data: null }
+  }
 
   try {
-    const existingResult = await q.getKeyStaffByAgencyId(agencyId)
-    if (existingResult.error) return { error: existingResult.error.message, data: null }
-    const normalizedEmail=payload.email?.trim().toLowerCase()
-    const existing = existingResult.data?.find(staff=>normalizedEmail&&staff.email?.trim().toLowerCase()===normalizedEmail)
-      ?? existingResult.data?.find(staff => staff.officer_role === officerRole || staff.officer_roles.includes(officerRole))
-    const recordId = existing?.id ?? randomUUID()
-    const clean: Record<string, unknown> = {
-      full_legal_name: payload.full_legal_name?.trim() || null,
-      telephone: payload.telephone?.trim() || null,
-      email: payload.email?.trim() || null,
-      date_of_birth: payload.date_of_birth || null,
-      home_address_street: payload.home_address_street?.trim() || null,
-      home_address_city: payload.home_address_city?.trim() || null,
-      home_address_state: payload.home_address_state?.trim() || null,
-      home_address_zip: payload.home_address_zip?.trim() || null,
-      date_of_hire: payload.date_of_hire || null,
-      is_licensed: payload.is_licensed ?? null,
-      license_type: payload.license_type?.trim() || null,
-      ownership_percentage: payload.ownership_percentage?.trim() || null,
-      professional_license_number: payload.professional_license_number?.trim() || null,
-      employment_type: payload.employment_type?.trim() || null,
-    }
+    return await withAgencyStaffAccess(agencyId, async (actor) => {
+      if (actor.role !== 'admin' && actor.role !== 'company_owner') throw new Error('Forbidden')
+      const existing = await q.findKeyStaffForRole(agencyId, officerRole, payload.email)
+      const recordId = existing?.id ?? randomUUID()
+      if (existingPersonId && existingPersonId !== existing?.id) {
+        return { error: 'Person changed. Refresh before saving.', data: null }
+      }
+      const clean: Record<string, unknown> = {
+        full_legal_name: payload.full_legal_name?.trim() || null,
+        telephone: payload.telephone?.trim() || null,
+        email: payload.email?.trim() || null,
+        date_of_birth: payload.date_of_birth || null,
+        home_address_street: payload.home_address_street?.trim() || null,
+        home_address_city: payload.home_address_city?.trim() || null,
+        home_address_state: payload.home_address_state?.trim() || null,
+        home_address_zip: payload.home_address_zip?.trim() || null,
+        date_of_hire: payload.date_of_hire || null,
+        is_licensed: payload.is_licensed ?? null,
+        license_type: payload.license_type?.trim() || null,
+        ownership_percentage: payload.ownership_percentage?.trim() || null,
+        professional_license_number: payload.professional_license_number?.trim() || null,
+        employment_type: payload.employment_type?.trim() || null,
+      }
 
-    const rawSsn = payload.ssn?.replace(/\D/g, '')
-    if (rawSsn && rawSsn.length !== 9) return { error: 'Enter a valid 9-digit SSN', data: null }
-    if (rawSsn) {
-      const encrypted = await encryptSSNWithMetadata(rawSsn, {
-        agencyId,
-        recordId,
-        field: 'key_staff_ssn',
+      const rawSsn = payload.ssn?.replace(/\D/g, '')
+      if (rawSsn && rawSsn.length !== 9) return { error: 'Enter a valid 9-digit SSN', data: null }
+      if (rawSsn && (!existing || existingPersonId)) {
+        const encrypted = await encryptSSNWithMetadata(rawSsn, {
+          agencyId,
+          recordId,
+          field: 'key_staff_ssn',
+        })
+        clean.ssn_encrypted = encrypted.ciphertext
+        clean.ssn_last4 = ssnToLast4(rawSsn)
+        clean.ssn_key_id = encrypted.keyId
+      }
+
+      const { data, error, personDetailsPreserved } = await q.upsertKeyStaffMember(
+        agencyId, officerRole, clean, recordId, existingPersonId ? 'edit-person' : 'assign-role',
+      )
+      if (error) return { error: error.message, data: null }
+
+      const audit = await q.insertAuditLog({
+        agency_id: agencyId,
+        table_name: 'agency_key_staff',
+        record_id: data?.id ?? null,
+        action: personDetailsPreserved ? 'ADD_OFFICER_ROLE' : existing ? 'UPDATE_KEY_STAFF' : 'CREATE_KEY_STAFF',
+        performed_by_user_id: actor.id,
+        details: { officer_role: officerRole, changed_fields: personDetailsPreserved
+          ? ['officer_roles'] : Object.keys(clean).filter(key => !key.startsWith('ssn_')) },
       })
-      clean.ssn_encrypted = encrypted.ciphertext
-      clean.ssn_last4 = ssnToLast4(rawSsn)
-      clean.ssn_key_id = encrypted.keyId
-    }
+      if (audit.error) throw new Error('Unable to record person changes. Try again.')
 
-    const { data, error } = await q.upsertKeyStaffMember(agencyId, officerRole, clean, recordId)
-    if (error) return { error: error.message, data: null }
-
-    await q.insertAuditLog({
-      agency_id: agencyId,
-      table_name: 'agency_key_staff',
-      record_id: data?.id ?? null,
-      action: 'CREATE_KEY_STAFF',
-      performed_by_user_id: session.user.id,
-      details: { officer_role: officerRole, changed_fields: Object.keys(clean).filter(key => !key.startsWith('ssn_')) },
+      revalidateAgencyDetailPages(agencyId)
+      return { error: null, data, notice: personDetailsPreserved
+        ? 'Role added to the existing person. Their personal and licensing details were retained. Edit the person to change those details.'
+        : undefined }
     })
-
-    revalidateAgencyDetailPages(agencyId)
-    return { error: null, data }
   } catch (err: unknown) {
     return { error: err instanceof Error ? err.message : 'Failed to save key staff', data: null }
   }

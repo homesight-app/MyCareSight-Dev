@@ -7,6 +7,7 @@ import { saveKeyStaffAdmin, removeKeyStaff, addMemberOwner, updateMemberOwner } 
 import type { AgencyKeyStaff } from '@/app/actions/query-bridge'
 import Button from '@/components/ui/PrimaryButton'
 import {officerRoleRows} from '@/lib/constants/agency-people'
+import { toast } from 'sonner'
 
 const OFFICER_ROLES = [
   { key: 'president', label: 'President' },
@@ -196,6 +197,7 @@ export default function AgencyKeyStaffSection({ agencyId, keyStaff }: AgencyKeyS
 
   // Officer roles state
   const [editingRole, setEditingRole] = useState<OfficerRoleKey | null>(null)
+  const [editingPersonId, setEditingPersonId] = useState<string | undefined>()
   const [editForm, setEditForm] = useState<StaffEditForm>(emptyOfficerForm())
   const [isSavingOfficer, setIsSavingOfficer] = useState(false)
   const [officerSaveError, setOfficerSaveError] = useState<string | null>(null)
@@ -238,6 +240,7 @@ export default function AgencyKeyStaffSection({ agencyId, keyStaff }: AgencyKeyS
   const startEditOfficer = (roleKey: OfficerRoleKey) => {
     const existing = staffByRole.get(roleKey)
     setEditForm(existing ? staffToOfficerForm(existing) : emptyOfficerForm())
+    setEditingPersonId(existing?.id)
     setEditingRole(roleKey)
     setOfficerSaveError(null)
     setExpandedRoles(prev => new Set([...prev, roleKey]))
@@ -256,9 +259,10 @@ export default function AgencyKeyStaffSection({ agencyId, keyStaff }: AgencyKeyS
       ...editForm,
       ssn: editForm.ssn || undefined,
       license_type: editForm.is_licensed ? editForm.license_type : '',
-    })
+    }, editingPersonId)
     setIsSavingOfficer(false)
     if (result.error) { setOfficerSaveError(result.error); return }
+    if (result.notice) toast.success(result.notice)
     setEditingRole(null)
     router.refresh()
   }
@@ -401,6 +405,12 @@ export default function AgencyKeyStaffSection({ agencyId, keyStaff }: AgencyKeyS
 
               {(isExpanded || isEditing) && (
                 <div className="mt-4 space-y-4">
+                  {isEditing && !editingPersonId && (
+                    <p className="text-sm text-gray-500">
+                      Adding a role to someone already listed keeps their existing personal and licensing details.
+                      To change those details, edit the person.
+                    </p>
+                  )}
                   {officerSaveError && isEditing && (
                     <div className="bg-red-50 border border-red-200 text-red-700 px-3 py-2 rounded text-sm">{officerSaveError}</div>
                   )}

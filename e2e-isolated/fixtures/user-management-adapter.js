@@ -1,6 +1,17 @@
 import React from 'react'
 const uuid = (n) => '65000000-0000-4000-8000-' + String(n).padStart(12, '0')
 export const agencyId = uuid(1)
+export const organizationPerson = {id:uuid(9000),agency_id:agencyId,officer_role:'rn_supervisor',
+  officer_roles:['rn_supervisor'],full_legal_name:'Synthetic Licensed Person',email:'licensed@example.invalid',
+  is_licensed:true,license_type:'rn',status:'active'}
+export async function saveKeyStaffAdmin(agencyId,officerRole,payload,existingPersonId){
+  state().saves.push({agencyId,officerRole,payload,existingPersonId})
+  return {error:null,data:organizationPerson,notice:existingPersonId?undefined:
+    'Role added to the existing person. Their personal and licensing details were retained.'}
+}
+export async function removeKeyStaff(){return {error:null}}
+export async function addMemberOwner(){return {error:null}}
+export async function updateMemberOwner(){return {error:null}}
 const person = (n) => ({
   rowKey: 'ks-' + uuid(100 + n),
   keyStaffId: uuid(100 + n),
@@ -40,6 +51,9 @@ window.tableReview = {
   failMutation: false,
   people: Array.from({ length: 119 }, (_, n) => person(n)),
   caregivers: Array.from({ length: 119 }, (_, n) => caregiver(n)),
+}
+if(new URLSearchParams(location.search).get('view')==='contact'){
+  Object.assign(window.tableReview.people[0],{userProfileId:null,credential:null,adminRecordId:null})
 }
 const state = () => window.tableReview
 export default function Link({ prefetch, ...props }) {
@@ -256,8 +270,10 @@ export async function createAndLinkAgencyAdmin() {
 }
 export const addCareCoordinatorForAgency = createAndLinkAgencyAdmin,
   addCaregiverForAgency = createAndLinkAgencyAdmin,
-  promoteKeyStaffToUser = createAndLinkAgencyAdmin,
   updateCaregiverProfile = createAndLinkAgencyAdmin
+export async function promoteKeyStaffToUser(){
+  return {error:state().denyPrivateConversion?'Ask an agency administrator to grant system access to this contact.':null}
+}
 export async function requestUserEmailChangeAction() {
   return { success: true }
 }

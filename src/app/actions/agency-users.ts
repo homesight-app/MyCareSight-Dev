@@ -11,7 +11,7 @@ import sql, { withActorContext } from '@/db'
 import { withAgencyStaffAccess } from '@/lib/repositories/agency-staff-access'
 import * as q from '@/lib/supabase/query'
 import { getAgencyAllowedCapabilities } from '@/lib/feature-access'
-import {provisionAgencyPersonLogin} from '@/lib/repositories/agency-person-provisioning'
+import {provisionAgencyPersonLogin,ContactProvisioningRequiresAdministratorError} from '@/lib/repositories/agency-person-provisioning'
 import {personEmailConflict,DUPLICATE_PERSON_EMAIL} from '@/lib/repositories/agency-person-email'
 
 function revalidateAgencyDetailPages(agencyId: string) {
@@ -658,6 +658,7 @@ export async function promoteKeyStaffToUser(
     revalidateAgencyDetailPages(agencyId)
     return {error:setupEmailSent?null:'The account was created, but the setup email could not be sent. Ask the user to use Forgot password.'}
   } catch(error) {
+    if(error instanceof ContactProvisioningRequiresAdministratorError) return {error:error.message}
     return {error:personEmailConflict(error)?DUPLICATE_PERSON_EMAIL:'Unable to grant system access. Refresh and try again.'}
   }
 }

@@ -145,40 +145,69 @@ export async function insertKeyStaffMember(
   }
 }
 
+export async function findKeyStaffForRole(agencyId: string, officerRole: string, email: unknown) {
+  const normalizedEmail = typeof email === 'string' ? (email.trim().toLowerCase() || null) : null
+  const rows = await sql`
+    SELECT id, officer_role, officer_roles FROM agency_key_staff
+    WHERE agency_id = ${agencyId}
+      AND ((${normalizedEmail}::text IS NOT NULL AND lower(btrim(email))=${normalizedEmail})
+        OR (${officerRole}<>'member_owner' AND (officer_role=${officerRole} OR ${officerRole}=ANY(officer_roles))))
+      AND status = 'active'
+    ORDER BY (lower(btrim(email))=${normalizedEmail}) DESC NULLS LAST,created_at,id
+    LIMIT 1
+  `
+  return rows[0] as Pick<AgencyKeyStaff, 'id' | 'officer_role' | 'officer_roles'> | undefined
+}
+
 export async function upsertKeyStaffMember(
   agencyId: string,
   officerRole: string,
   payload: Record<string, unknown>,
   insertId?: string,
+  intent?: 'assign-role' | 'edit-person',
 ) {
   try {
-    const normalizedEmail=typeof payload.email==='string'?(payload.email.trim().toLowerCase()||null):null
-    const existingRows = await sql`
-      SELECT id, officer_roles FROM agency_key_staff
-      WHERE agency_id = ${agencyId}
-        AND ((${normalizedEmail}::text IS NOT NULL AND lower(btrim(email))=${normalizedEmail})
-          OR (${officerRole}<>'member_owner' AND (officer_role = ${officerRole} OR ${officerRole}=ANY(officer_roles))))
-        AND status = 'active'
-      ORDER BY (lower(btrim(email))=${normalizedEmail}) DESC NULLS LAST,created_at,id
-      LIMIT 1
-    `
-    const existing = existingRows[0] as any | undefined
+    const existing = await findKeyStaffForRole(agencyId, officerRole, payload.email)
+
+    if (intent === 'edit-person' && existing?.id !== insertId) {
+      throw new Error('Person changed. Refresh before saving.')
+    }
 
     if (existing?.id) {
       if(payload.ssn_encrypted && insertId!==existing.id) throw new Error('Person changed. Refresh before saving private details.')
-      // Ensure this role is in the array (may have been backfilled as empty)
-      const existingRoles = existing.officer_roles as unknown as string[]
-      const mergedRoles = existingRoles.includes(officerRole) ? existingRoles : [...existingRoles, officerRole]
-      const updateData = { ...payload, officer_roles: mergedRoles, updated_at: new Date().toISOString() }
+      const existingRoles = [existing.officer_role, ...(existing.officer_roles ?? [])]
+      const personDetailsPreserved = intent === 'assign-role' || !existingRoles.includes(officerRole)
+      // Attaching a responsibility is not an edit of the existing person. New-role
+      // forms contain blank/default personal fields, including unlicensed=false.
+      // Build the role union from the live row so concurrent additions are retained.
+      if (personDetailsPreserved) {
+        const rows = await sql`
+          UPDATE agency_key_staff
+          SET officer_roles = ARRAY(
+            SELECT DISTINCT role FROM unnest(
+              coalesce(officer_roles, ARRAY[]::text[]) || ARRAY[officer_role, ${officerRole}::text]
+            ) AS roles(role) WHERE role IS NOT NULL AND role <> '' ORDER BY role
+          ), updated_at = now()
+          WHERE id = ${existing.id} AND agency_id = ${agencyId} AND status = 'active'
+          RETURNING *
+        `
+        if (!rows[0]) throw new Error('Person changed. Refresh before saving.')
+        return { data: rows[0] as AgencyKeyStaff, error: null, personDetailsPreserved: true }
+      }
+      const updateData = { ...payload, updated_at: new Date().toISOString() }
       const updateKeys = Object.keys(updateData) as unknown as any[]
       const rows = await sql`
         UPDATE agency_key_staff
-        SET ${sql(updateData, ...updateKeys)}
-        WHERE id = ${existing.id} AND agency_id=${agencyId}
+        SET ${sql(updateData, ...updateKeys)}, officer_roles = ARRAY(
+          SELECT DISTINCT role FROM unnest(
+            coalesce(officer_roles, ARRAY[]::text[]) || ARRAY[officer_role, ${officerRole}::text]
+          ) AS roles(role) WHERE role IS NOT NULL AND role <> '' ORDER BY role
+        )
+        WHERE id = ${existing.id} AND agency_id=${agencyId} AND status = 'active'
         RETURNING *
       `
       if (!rows[0]) throw new Error('Update returned no rows')
-      return { data: rows[0] as AgencyKeyStaff, error: null }
+      return { data: rows[0] as AgencyKeyStaff, error: null, personDetailsPreserved: false }
     }
 
     const insertData = { ...(insertId ? { id: insertId } : {}), agency_id: agencyId, officer_role: officerRole, officer_roles: [officerRole], ...payload }

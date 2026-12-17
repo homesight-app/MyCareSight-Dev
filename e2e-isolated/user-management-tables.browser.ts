@@ -36,8 +36,8 @@ test.beforeAll(async () => {
   )
   fs.writeFileSync(
     entry,
-    `import React,{useEffect,useState} from 'react';import {createRoot} from 'react-dom/client';import AgencyPeopleTab from '@/components/AgencyPeopleTab';import AgencyCaregiversTab from '@/components/AgencyCaregiversTab';import StaffManagementClient from '@/components/StaffManagementClient';import {agencyId,staffPage} from ${JSON.stringify(adapter.replaceAll('\\', '/'))};
-    function App(){const[,update]=useState(0);useEffect(()=>{const run=()=>update(value=>value+1);window.addEventListener('table-route',run);window.addEventListener('popstate',run);return()=>{window.removeEventListener('table-route',run);window.removeEventListener('popstate',run)}},[]);const view=new URLSearchParams(location.search).get('view');return <main className="p-4 sm:p-6 min-w-0"><h1 className="text-xl font-semibold mb-4">Synthetic User Management</h1>{view==='staff'?<StaffManagementClient {...staffPage()}/>:view==='admin'?<AgencyCaregiversTab agencyId={agencyId}/>:<AgencyPeopleTab agencyId={agencyId}/>}</main>};createRoot(document.getElementById('root')).render(<App/>);`
+    `import React,{useEffect,useState} from 'react';import {createRoot} from 'react-dom/client';import {Toaster} from 'sonner';import AgencyKeyStaffSection from '@/components/AgencyKeyStaffSection';import AgencyPeopleTab from '@/components/AgencyPeopleTab';import AgencyCaregiversTab from '@/components/AgencyCaregiversTab';import StaffManagementClient from '@/components/StaffManagementClient';import {agencyId,staffPage,organizationPerson} from ${JSON.stringify(adapter.replaceAll('\\', '/'))};
+    function App(){const[,update]=useState(0);useEffect(()=>{const run=()=>update(value=>value+1);window.addEventListener('table-route',run);window.addEventListener('popstate',run);return()=>{window.removeEventListener('table-route',run);window.removeEventListener('popstate',run)}},[]);const view=new URLSearchParams(location.search).get('view');return <main className="p-4 sm:p-6 min-w-0"><Toaster/><h1 className="text-xl font-semibold mb-4">Synthetic User Management</h1>{view==='organization'?<AgencyKeyStaffSection agencyId={agencyId} keyStaff={[organizationPerson]}/>:view==='staff'?<StaffManagementClient {...staffPage()}/>:view==='admin'?<AgencyCaregiversTab agencyId={agencyId}/>:<AgencyPeopleTab agencyId={agencyId}/>}</main>};createRoot(document.getElementById('root')).render(<App/>);`
   )
   const labels: Record<string, string> = {
     AddStaffMemberModal: 'Add caregiver',
@@ -146,11 +146,31 @@ async function open(page: Page, view = 'people') {
   await page.addScriptTag({ content: bundle })
   await expect(
     page.getByText(
-      view === 'people' ? 'Synthetic Person 000' : 'Synthetic Caregiver 000',
+      view === 'organization' ? 'Synthetic Licensed Person' : ['people','contact'].includes(view) ? 'Synthetic Person 000' : 'Synthetic Caregiver 000',
       { exact: true }
     )
   ).toBeVisible()
 }
+
+test('Organization role save confirms shared person preservation and retains the edit target',async({page})=>{
+  await open(page,'organization')
+  const role=page.locator('div.px-6.py-4').filter({has:page.getByRole('button',{name:'Administrator',exact:true})})
+  await role.getByRole('button',{name:'Add',exact:true}).click()
+  await expect(role.getByText('Adding a role to someone already listed keeps their existing personal and licensing details.',{exact:false})).toBeVisible()
+  await page.screenshot({path:path.resolve('node_modules/.cache/organization-add-role-preservation.png')})
+  await role.getByRole('button',{name:'Save',exact:true}).focus()
+  await page.keyboard.press('Enter')
+  await expect(page.getByText('Role added to the existing person. Their personal and licensing details were retained.')).toBeVisible()
+  await expect.poll(()=>page.evaluate(()=>(window as any).tableReview.saves.length)).toBe(1)
+  expect(await page.evaluate(()=>(window as any).tableReview.saves[0].existingPersonId)).toBeUndefined()
+  const rn=page.locator('div.px-6.py-4').filter({has:page.getByRole('button',{name:'RN Supervisor',exact:true})})
+  await rn.getByRole('button',{name:'Edit',exact:true}).click()
+  await expect(rn.getByText('Registered Nurse (RN)',{exact:true})).toBeAttached()
+  await rn.getByRole('button',{name:'Save',exact:true}).click()
+  await expect.poll(()=>page.evaluate(()=>(window as any).tableReview.saves.length)).toBe(2)
+  expect(await page.evaluate(()=>(window as any).tableReview.saves[1].existingPersonId))
+    .toBe('65000000-0000-4000-8000-000000009000')
+})
 test('visual review of all three table toolbars and narrow layouts', async ({
   page,
 }) => {
@@ -200,6 +220,26 @@ test('People keyboard row opening keeps private details deferred until the priva
     )
     .toBe(1)
 })
+
+test('agency administrator edits a contact private tab with one Save and no account controls',async({page})=>{
+  await open(page,'contact')
+  await page.getByRole('button',{name:'Edit Synthetic Person 000'}).click()
+  await expect(page.getByRole('tab',{name:'Employment & Private Details'})).toBeVisible()
+  await expect(page.getByRole('tab',{name:'Access & Security'})).toHaveCount(0)
+  expect(await page.evaluate(()=>(window as any).tableReview.privateReads.length)).toBe(0)
+  await page.getByRole('tab',{name:'Employment & Private Details'}).click()
+  await page.getByLabel('Job title',{exact:true}).fill('Synthetic contact title')
+  const target=await page.evaluate(()=>(window as any).tableReview.privateReads[0])
+  expect(target.keyStaffId).toBe('65000000-0000-4000-8000-000000000100')
+  expect(target.userProfileId).toBeUndefined()
+  await page.setViewportSize({width:320,height:900})
+  await expect(page.getByRole('button',{name:'Save Changes',exact:true})).toHaveCount(1)
+  await page.screenshot({path:path.resolve('node_modules/.cache/contact-private-details-320.png')})
+  await page.getByRole('button',{name:'Save Changes',exact:true}).click()
+  await expect.poll(()=>page.evaluate(()=>(window as any).tableReview.saves.length)).toBe(1)
+  expect(await page.evaluate(()=>(window as any).tableReview.saves[0])).toMatchObject({userProfileId:null,
+    keyStaffId:target.keyStaffId,personnel:{job_title:'Synthetic contact title'}})
+})
 test('People search, sorting and pagination use server page requests without idle polling', async ({
   page,
 }) => {
@@ -231,6 +271,18 @@ test('People search, sorting and pagination use server page requests without idl
   expect(
     await page.evaluate(() => (window as any).tableReview.requests.length)
   ).toBe(count)
+})
+
+test('a refused private-data conversion keeps the contact and explains who can complete it',async({page})=>{
+  await open(page,'contact')
+  await page.evaluate(()=>{(window as any).tableReview.denyPrivateConversion=true})
+  await page.getByRole('button',{name:'Actions for Synthetic Person 000'}).click()
+  await page.getByRole('menuitem',{name:'Give System Access',exact:true}).click()
+  await page.getByRole('button',{name:'Create Login',exact:true}).click()
+  await expect(page.getByText('Ask an agency administrator to grant system access to this contact.',{exact:true})).toBeVisible()
+  await expect(page.getByRole('heading',{name:'Give System Access',exact:true})).toBeVisible()
+  expect(await page.evaluate(()=>(window as any).tableReview.people[0].userProfileId)).toBeNull()
+  expect(await page.evaluate(()=>(window as any).tableReview.privateReads.length)).toBe(0)
 })
 test('People status menu is independent of row opening and refreshes the authoritative filtered page', async ({
   page,
@@ -278,6 +330,26 @@ test('agency caregiver rows retain profile and document actions with one Add but
   await expect(
     page.getByRole('heading', { name: 'Caregiver profile', exact: true })
   ).toHaveCount(0)
+})
+
+test('archived contact without a login remains visible in Inactive with the correct badge and no provisioning action',async({page})=>{
+  await open(page)
+  await page.evaluate(()=>{
+    const row=(window as any).tableReview.people[0]
+    Object.assign(row,{status:'inactive',credential:null,userProfileId:null,adminRecordId:null,coordinatorRecordId:null})
+  })
+  await page.getByRole('button',{name:'Refresh',exact:true}).click()
+  await expect(page.getByRole('button',{name:'Edit Synthetic Person 000'})).toHaveCount(0)
+  await page.getByRole('button',{name:'Inactive (1)',exact:true}).click()
+  const row=page.getByRole('row').filter({has:page.getByRole('button',{name:'Edit Synthetic Person 000'})})
+  await expect(row.getByText('Inactive',{exact:true})).toBeVisible()
+  await page.getByRole('button',{name:'Actions for Synthetic Person 000'}).click()
+  await expect(page.getByRole('menuitem',{name:'Give System Access'})).toHaveCount(0)
+  await expect(page.getByRole('menuitem',{name:'Activate',exact:true})).toHaveCount(0)
+  expect(await page.evaluate(()=>(window as any).tableReview.privateReads.length)).toBe(0)
+  expect(await page.evaluate(()=>(window as any).tableReview.mutations.length)).toBe(0)
+  await page.keyboard.press('Escape')
+  await page.screenshot({path:path.resolve('node_modules/.cache/people-inactive-contact.png')})
 })
 test('agency caregiver sorting and filters navigate once, preserve parent URL state and recover through history', async ({
   page,

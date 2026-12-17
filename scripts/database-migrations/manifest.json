@@ -561,6 +561,25 @@
         "production",
         "environment-base"
       ]
+    },
+    {
+      "id": "066",
+      "name": "contact-personnel-employment",
+      "file": "066-contact-personnel-employment.sql",
+      "verifier": "066-verify-contact-personnel-employment.sql",
+      "checksumSha256": "899779d78ef572f3f0c8915f5363307d9aabb49c65e6217f4a280cf8525f7d0c",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": []
+      },
+      "environments": [
+        "development",
+        "uat",
+        "production-staging",
+        "production",
+        "environment-base"
+      ]
     }
   ]
 }

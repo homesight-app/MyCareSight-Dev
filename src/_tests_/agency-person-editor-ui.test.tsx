@@ -312,7 +312,7 @@ test('the email modal pauses the person editor without discarding its draft or c
   expect(screen.getByRole('button', { name: 'Save Changes' })).toBeEnabled()
 })
 
-test('an unlinked contact keeps its contact-email editor without account or private-data controls', async () => {
+test('an unlinked contact keeps its contact-email editor and defers its available private tab', async () => {
   open(true, false, { ...person, userProfileId: null, credential: null })
   expect(screen.getByLabelText('Email', { exact: true })).toHaveValue(
     person.email
@@ -322,7 +322,7 @@ test('an unlinked contact keeps its contact-email editor without account or priv
   ).not.toBeInTheDocument()
   expect(
     screen.queryByRole('tab', { name: 'Employment & Private Details' })
-  ).not.toBeInTheDocument()
+  ).toBeInTheDocument()
   fireEvent.change(screen.getByLabelText('Email', { exact: true }), {
     target: { value: 'contact@example.invalid' },
   })
@@ -337,6 +337,31 @@ test('an unlinked contact keeps its contact-email editor without account or priv
       })
     )
   )
+  expect(getPersonnelDetailsAction).not.toHaveBeenCalled()
+})
+
+test('agency administrator edits contact personnel in the same lazy tab and single Save without creating access',async()=>{
+  const {onSuccess}=open(true,false,{...person,userProfileId:null,credential:null})
+  expect(getPersonnelDetailsAction).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('tab',{name:'Employment & Private Details'}))
+  fireEvent.change(await screen.findByLabelText('Job title'),{target:{value:'Contact job title'}})
+  expect(getPersonnelDetailsAction).toHaveBeenCalledWith(expect.objectContaining({agencyId,keyStaffId:person.keyStaffId,userProfileId:undefined}))
+  fireEvent.click(screen.getByRole('tab',{name:'General'}))
+  fireEvent.change(screen.getByLabelText(/First Name/),{target:{value:'Updated'}})
+  fireEvent.click(screen.getByRole('tab',{name:'Employment & Private Details'}))
+  expect(screen.getByLabelText('Job title')).toHaveValue('Contact job title')
+  expect(getPersonnelDetailsAction).toHaveBeenCalledTimes(1)
+  expect(screen.getAllByRole('button',{name:'Save Changes'})).toHaveLength(1)
+  fireEvent.click(screen.getByRole('button',{name:'Save Changes'}))
+  await waitFor(()=>expect(onSuccess).toHaveBeenCalledTimes(1))
+  expect(saveAgencyPersonAction).toHaveBeenCalledWith(expect.objectContaining({keyStaffId:person.keyStaffId,userProfileId:null,
+    values:expect.objectContaining({firstName:'Updated',credential:''}),personnel:expect.objectContaining({job_title:'Contact job title'})}))
+  expect(savePersonnelDetailsAction).not.toHaveBeenCalled()
+})
+
+test('coordinators do not see or load the private tab for an unlinked contact',()=>{
+  open(false,false,{...person,userProfileId:null,credential:null})
+  expect(screen.queryByRole('tab',{name:'Employment & Private Details'})).not.toBeInTheDocument()
   expect(getPersonnelDetailsAction).not.toHaveBeenCalled()
 })
 

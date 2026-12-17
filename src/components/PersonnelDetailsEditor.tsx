@@ -38,7 +38,7 @@ const PersonnelDetailsEditor = forwardRef<
   PersonnelDetailsEditorHandle,
   { target: PersonnelTarget; personName: string; busy?: boolean }
 >(function PersonnelDetailsEditor({ target, personName, busy = false }, ref) {
-  const { agencyId, userProfileId, caregiverMemberId } = target
+  const { agencyId, userProfileId, caregiverMemberId, keyStaffId } = target
   const [loading, setLoading] = useState(true),
     [loadError, setLoadError] = useState<string | null>(null),
     [ssnLast4, setSsnLast4] = useState<string | null>(null),
@@ -64,7 +64,7 @@ const PersonnelDetailsEditor = forwardRef<
     let active = true
     setLoading(true)
     setLoadError(null)
-    getPersonnelDetailsAction({ agencyId, userProfileId, caregiverMemberId })
+    getPersonnelDetailsAction({ agencyId, userProfileId, caregiverMemberId, keyStaffId })
       .then((result) => {
         if (!active) return
         if (!result.success || !result.data) {
@@ -98,7 +98,7 @@ const PersonnelDetailsEditor = forwardRef<
     return () => {
       active = false
     }
-  }, [agencyId, userProfileId, caregiverMemberId, reset])
+  }, [agencyId, userProfileId, caregiverMemberId, keyStaffId, reset])
   useImperativeHandle(
     ref,
     () => ({

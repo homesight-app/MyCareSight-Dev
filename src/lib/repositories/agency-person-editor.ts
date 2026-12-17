@@ -186,12 +186,8 @@ export async function saveAgencyPerson(input: unknown): Promise<{
           'Use Give System Access to provision a contact account.'
         )
       if (personnel) {
-        if (!person)
-          throw new PersonEditError(
-            'Private personnel details require a linked account.'
-          )
         const saved = await savePersonnelDetails(
-          { agencyId, userProfileId: person.id },
+          person ? { agencyId, userProfileId: person.id } : { agencyId, keyStaffId: staff!.id },
           personnel
         )
         if (!saved.success)

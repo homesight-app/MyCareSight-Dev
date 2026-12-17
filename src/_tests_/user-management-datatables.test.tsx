@@ -209,6 +209,28 @@ test('People pagination, filtering and sorting request server pages instead of s
   )
 })
 
+test('Inactive shows archived contacts without credentials, labels them Inactive and hides login provisioning',async()=>{
+  const contact:AgencyPersonRow={...person,rowKey:'archived-contact',fullName:'Archived Synthetic Contact',
+    userProfileId:null,credential:null,adminRecordId:null,coordinatorRecordId:null,status:'inactive'}
+  jest.mocked(getAgencyPeopleDirectory).mockImplementation(async(_agency,input)=>{
+    const inactive=(input as {status?:string}).status==='inactive'
+    const result=people(inactive?[contact]:[])
+    result.data.inactiveCount=1
+    return result
+  })
+  render(<AgencyPeopleTab agencyId={A}/> )
+  const inactive=await screen.findByRole('button',{name:'Inactive (1)'})
+  expect(screen.queryByText('Archived Synthetic Contact')).toBeNull()
+  fireEvent.click(inactive)
+  const row=(await screen.findByRole('button',{name:'Edit Archived Synthetic Contact'})).closest('tr')!
+  expect(row).toHaveTextContent('Inactive')
+  expect(row).not.toHaveTextContent('Give System Access')
+  fireEvent.click(screen.getByRole('button',{name:'Actions for Archived Synthetic Contact'}))
+  expect(screen.queryByRole('menuitem',{name:'Give System Access'})).toBeNull()
+  expect(screen.queryByRole('menuitem',{name:'Activate'})).toBeNull()
+  expect(getAgencyPeopleDirectory).toHaveBeenLastCalledWith(A,expect.objectContaining({status:'inactive'}))
+})
+
 test('People debounces search, preserves a failed status change, and does not open the editor from its menu', async () => {
   render(<AgencyPeopleTab agencyId={A} />)
   await screen.findByRole('button', { name: 'Edit Synthetic Person' })

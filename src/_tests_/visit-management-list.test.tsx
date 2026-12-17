@@ -4,6 +4,7 @@ import { readManagerVisitEditAction, updateManagerVisitAction } from '@/app/acti
 import { getCaregiverCandidatesForVisitAction } from '@/app/actions/visit-candidates'
 import { readVisitCorrectionHistoryAction } from '@/app/actions/visit-corrections'
 import { readVisitCalendarPageAction, readVisitListPageAction } from '@/app/actions/visit-list'
+import { readManagerVisitTaskNotesAction, readManagerVisitTaskPageAction, updateManagerVisitTaskAction } from '@/app/actions/manager-visit-tasks'
 import type { AllVisitCardDTO } from '@/lib/visit-all-visits-dashboard'
 import { addCalendarDays, todayPacificDate } from '@/lib/pct-week-horizon'
 
@@ -11,6 +12,13 @@ const mockReplace = jest.fn()
 const mockRefresh = jest.fn()
 let mockRoute = new URLSearchParams()
 jest.mock('@/app/actions/visit-list', () => ({ readVisitCalendarPageAction: jest.fn(), readVisitListPageAction: jest.fn() }))
+jest.mock('@/app/actions/manager-visit-tasks', () => ({
+  readManagerVisitTaskPageAction: jest.fn(async () => ({ data: { canDocument: false, hasNext: false, tasks: [{
+    id: 'synthetic-task', name: 'Meal Preparation', instructions: null, completed: false, completedByManager: false,
+  }] } })),
+  readManagerVisitTaskNotesAction: jest.fn(),
+  updateManagerVisitTaskAction: jest.fn(),
+}))
 jest.mock('next/navigation', () => ({
   useRouter: () => ({ replace: mockReplace, refresh: mockRefresh }),
   useSearchParams: () => mockRoute,
@@ -165,6 +173,7 @@ test('the requests queue shows full totals, pages the selected queue and labels 
 test('patient-first button opens the existing details view', async () => {
   jest.mocked(readManagerVisitEditAction).mockClear()
   jest.mocked(readVisitCorrectionHistoryAction).mockClear()
+  jest.mocked(readManagerVisitTaskPageAction).mockClear()
   renderList(visit('unassigned'))
   const row = screen.getByRole('button', { name: /View visit details for Synthetic Client/i })
   expect(row).toHaveAttribute('type', 'button')
@@ -177,14 +186,49 @@ test('patient-first button opens the existing details view', async () => {
   expect(screen.getByRole('dialog', { name: 'Visit Details' })).toBeInTheDocument()
   expect(readManagerVisitEditAction).not.toHaveBeenCalled()
   expect(readVisitCorrectionHistoryAction).not.toHaveBeenCalled()
+  expect(readManagerVisitTaskPageAction).not.toHaveBeenCalled()
   expect(screen.getByRole('button', { name: 'Close visit details' })).toHaveFocus()
   expect(screen.getByRole('tabpanel', { name: 'Overview' })).toHaveTextContent('Meal Preparation')
   expect(screen.getByRole('tab', { name: 'Tasks' })).toBeInTheDocument()
-  fireEvent.click(screen.getByRole('tab', { name: 'Tasks' }))
+  await act(async () => { fireEvent.click(screen.getByRole('tab', { name: 'Tasks' })) })
   expect(screen.getByRole('tabpanel', { name: 'Tasks' })).toHaveTextContent('Meal Preparation')
   await act(async () => { fireEvent.click(screen.getByRole('tab', { name: 'History' })) })
   expect(readVisitCorrectionHistoryAction).toHaveBeenCalledWith('80000000-0000-4000-8000-000000000001')
   expect(screen.getByRole('tabpanel', { name: 'History' })).toHaveTextContent('No corrections recorded.')
+})
+
+test('documents a task on a corrected, completed visit and loads notes only after opening that task', async () => {
+  const completedVisit = { ...visit('completed', 'Synthetic Caregiver'), correctionCount: 1 }
+  const task = { id: 'synthetic-task', name: 'Meal Preparation', instructions: 'Synthetic instructions.', completed: false, completedByManager: false }
+  jest.mocked(readManagerVisitTaskPageAction).mockResolvedValueOnce({ data: { canDocument: true, hasNext: false, tasks: [task] } })
+  jest.mocked(readManagerVisitTaskNotesAction).mockClear()
+  jest.mocked(readManagerVisitTaskNotesAction).mockResolvedValueOnce({ data: { notes: [], next: null } })
+    .mockResolvedValueOnce({ data: { notes: [{
+      id: 'synthetic-note', note: 'Synthetic completion note.', recordedAt: '2026-12-01T12:00:00Z',
+      recordedByRole: 'care_coordinator', recordedByName: 'Synthetic Coordinator',
+    }], next: null } })
+  jest.mocked(updateManagerVisitTaskAction).mockResolvedValueOnce({ success: true, completed: true, completedByManager: true })
+
+  renderList(completedVisit)
+  fireEvent.click(screen.getByRole('button', { name: /View visit details for Synthetic Client/i }))
+  fireEvent.click(screen.getByRole('tab', { name: 'Tasks' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Update Meal Preparation' }))
+  expect(readManagerVisitTaskNotesAction).toHaveBeenCalledTimes(1)
+  expect(await screen.findByText('No task notes yet.')).toBeVisible()
+  expect(screen.getByText('Synthetic instructions.')).toBeVisible()
+  fireEvent.click(screen.getByRole('checkbox', { name: /Mark complete on behalf/ }))
+  fireEvent.change(screen.getByRole('textbox', { name: 'Add task note' }), { target: { value: 'Synthetic completion note.' } })
+  fireEvent.click(screen.getByRole('tab', { name: 'Overview' }))
+  fireEvent.click(screen.getByRole('tab', { name: 'Tasks' }))
+  expect(screen.getByRole('textbox', { name: 'Add task note' })).toHaveValue('Synthetic completion note.')
+  fireEvent.click(screen.getByRole('button', { name: 'Save task update' }))
+  expect(await screen.findByText('Completed by agency staff on behalf of the caregiver')).toBeVisible()
+  expect(await screen.findByText('Synthetic completion note.')).toBeVisible()
+  expect(updateManagerVisitTaskAction).toHaveBeenCalledWith({
+    visitId: completedVisit.id, taskId: task.id,
+    values: { complete: true, note: 'Synthetic completion note.' },
+  })
+  expect(screen.queryByRole('checkbox', { name: /Mark complete on behalf/ })).not.toBeInTheDocument()
 })
 
 test('manager actions use scoped pencil editors instead of a competing action menu or global edit mode', async () => {

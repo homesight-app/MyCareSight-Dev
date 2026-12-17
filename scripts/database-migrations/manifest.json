@@ -637,6 +637,25 @@
         "production",
         "environment-base"
       ]
+    },
+    {
+      "id": "070",
+      "name": "manager-visit-task-documentation",
+      "file": "070-manager-visit-task-documentation.sql",
+      "verifier": "070-verify-manager-visit-task-documentation.sql",
+      "checksumSha256": "b4db190d0e5e05586fe1268311ec13024be084cd07082ce2c5506b3cea124a33",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": []
+      },
+      "environments": [
+        "development",
+        "uat",
+        "production-staging",
+        "production",
+        "environment-base"
+      ]
     }
   ]
 }

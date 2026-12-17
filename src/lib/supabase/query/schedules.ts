@@ -737,12 +737,17 @@ export async function updateSchedule(
       requestedCodes.length !== currentCodes.length || requestedCodes.some((code, index) => code !== currentCodes[index])
     )
     if (replaceTasks) {
-      const [timeEntry] = await sql`
-        SELECT 1 FROM visit_time_entries
-        WHERE agency_id = ${existing.agency_id} AND scheduled_visit_id = ${id}
-        LIMIT 1
+      const [evidence] = await sql<{ exists: boolean }[]>`
+        SELECT EXISTS (
+          SELECT 1 FROM visit_time_entries WHERE agency_id = ${existing.agency_id} AND scheduled_visit_id = ${id}
+        ) OR EXISTS (
+          SELECT 1 FROM scheduled_visit_tasks task
+          JOIN visit_task_documentation documentation
+            ON documentation.scheduled_visit_task_id = task.id AND documentation.agency_id = task.agency_id
+          WHERE task.agency_id = ${existing.agency_id} AND task.scheduled_visit_id = ${id}
+        ) AS exists
       `
-      if (!['scheduled', 'unassigned', 'on_hold'].includes(existing.status) || timeEntry || taskRows.some((task) => task.has_evidence)) {
+      if (!['scheduled', 'unassigned', 'on_hold'].includes(existing.status) || evidence?.exists || taskRows.some((task) => task.has_evidence)) {
         return { data: null, error: { message: 'This checklist contains recorded visit details. Save the other changes without replacing its tasks.' } }
       }
     }

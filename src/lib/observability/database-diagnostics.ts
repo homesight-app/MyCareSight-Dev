@@ -15,6 +15,10 @@ const categories = {
   '57014':'canceled', '55P03':'lock', '40P01':'deadlock', '40001':'serialization',
   '28000':'credentials', '28P01':'credentials', '42501':'permission', '42P01':'schema', '42703':'schema',
   '22023':'query',
+  '23502':'constraint', '23503':'constraint', '23505':'constraint', '23514':'constraint',
+  KEY_CONFIGURATION_INVALID:'configuration', KEY_VERSION_UNAVAILABLE:'key_service',
+  KEY_AUTHENTICATION_UNAVAILABLE:'key_service', KEY_PERMISSION_DENIED:'key_service',
+  KEY_SECRET_NOT_FOUND:'key_service', KEY_THROTTLED:'key_service', KEY_SERVICE_UNAVAILABLE:'key_service',
 } as const
 type KnownCode = keyof typeof categories
 type Category = typeof categories[KnownCode]
@@ -64,7 +68,9 @@ export function classifyDatabaseFailure(error: unknown): DatabaseFailureDiagnost
     ...(operations.size?{transportOperations:[...operations].sort()}:{}),}
 }
 
-type Stage = 'query-bridge' | 'lead-report-read' | 'agency-lead-report-read' | 'admin-agency-shell' | 'license-document-upload' | 'license-document-delete' | 'license-document-commit'
+export type PersonnelSaveStage = 'personnel-save-context' | 'personnel-save-authorization' | 'personnel-save-read'
+  | 'personnel-save-encryption' | 'personnel-save-write' | 'personnel-save-mirror' | 'personnel-save-audit' | 'personnel-save-commit'
+type Stage = PersonnelSaveStage | 'query-bridge' | 'lead-report-read' | 'agency-lead-report-read' | 'admin-agency-shell' | 'license-document-upload' | 'license-document-delete' | 'license-document-commit'
   | 'agency-certification-create' | 'caregiver-document-access' | 'caregiver-document-upload' | 'caregiver-document-commit' | 'caregiver-document-delete'
   | 'session-validity-read' | 'current-identity-read' | 'session-context'
   | 'client-status-context' | 'client-status-capability' | 'client-status-read' | 'client-status-plan-read'

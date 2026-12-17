@@ -4,6 +4,8 @@ jest.mock('server-only', () => ({}), { virtual: true })
 
 import {
   AzureKeyVaultSensitiveDataKeyProvider,
+  EnvironmentSensitiveDataKeyProvider,
+  SensitiveDataKeyError,
   createSensitiveFieldCipher,
   type SensitiveDataKey,
   type SensitiveDataKeyProvider,
@@ -34,6 +36,65 @@ class RotatingProvider implements SensitiveDataKeyProvider {
 }
 
 describe('sensitive field cipher', () => {
+  test('invalid environment key configuration and unavailable key versions have fixed codes',async()=>{
+    const priorKeys=process.env.SENSITIVE_DATA_KEYS,priorActive=process.env.SENSITIVE_DATA_ACTIVE_KEY_ID
+    try{
+      process.env.SENSITIVE_DATA_KEYS='not valid key configuration'
+      const provider=new EnvironmentSensitiveDataKeyProvider()
+      await expect(provider.getActiveKey()).rejects.toMatchObject({code:'KEY_CONFIGURATION_INVALID'})
+      process.env.SENSITIVE_DATA_KEYS=JSON.stringify({synthetic:Buffer.alloc(32,1).toString('hex')})
+      process.env.SENSITIVE_DATA_ACTIVE_KEY_ID='synthetic'
+      await expect(provider.getActiveKey()).resolves.toMatchObject({id:'synthetic',key:Buffer.alloc(32,1)})
+      await expect(provider.getKey('missing_version')).rejects.toMatchObject({code:'KEY_VERSION_UNAVAILABLE'})
+    }finally{
+      if(priorKeys===undefined) delete process.env.SENSITIVE_DATA_KEYS;else process.env.SENSITIVE_DATA_KEYS=priorKeys
+      if(priorActive===undefined) delete process.env.SENSITIVE_DATA_ACTIVE_KEY_ID;else process.env.SENSITIVE_DATA_ACTIVE_KEY_ID=priorActive
+    }
+  })
+
+  test('a successful vault response containing invalid key material is configuration failure without raw content',async()=>{
+    const request=jest.spyOn(global,'fetch').mockResolvedValue(new Response(JSON.stringify({id:'https://synthetic-vault.vault.azure.net/secrets/synthetic-key/version-1',value:'synthetic-invalid-secret-content'}),{status:200}))
+    try{
+      const provider=new AzureKeyVaultSensitiveDataKeyProvider('https://synthetic-vault.vault.azure.net','synthetic-key',
+        {getToken:jest.fn().mockResolvedValue({token:'synthetic-token'})})
+      const error=await provider.getActiveKey().catch(error=>error)
+      expect(error.code).toBe('KEY_CONFIGURATION_INVALID')
+      expect(String(error)+JSON.stringify(error)).not.toContain('synthetic-invalid-secret-content')
+    }finally{request.mockRestore()}
+  })
+
+  test.each([[401,'KEY_AUTHENTICATION_UNAVAILABLE'],[403,'KEY_PERMISSION_DENIED'],[404,'KEY_SECRET_NOT_FOUND'],
+    [429,'KEY_THROTTLED'],[503,'KEY_SERVICE_UNAVAILABLE']])('classifies Key Vault HTTP %s without retaining its body, URL or credentials',async(status,code)=>{
+    const credential={getToken:jest.fn().mockResolvedValue({token:'synthetic-secret-token'})}
+    const request=jest.spyOn(global,'fetch').mockResolvedValue(new Response('synthetic-private-key-response',{status:Number(status)}))
+    try{
+      const provider=new AzureKeyVaultSensitiveDataKeyProvider('https://synthetic-vault.vault.azure.net','synthetic-key',credential)
+      const error=await provider.getActiveKey().catch(error=>error)
+      expect(error).toBeInstanceOf(SensitiveDataKeyError);expect(error.code).toBe(code)
+      expect(error.cause).toBeUndefined()
+      expect(String(error)+JSON.stringify(error)).not.toMatch(/synthetic-secret-token|synthetic-private-key-response|synthetic-vault|synthetic-key/)
+    }finally{request.mockRestore()}
+  })
+
+  test('classifies a managed-credential failure without keeping the original authentication error',async()=>{
+    const provider=new AzureKeyVaultSensitiveDataKeyProvider('https://synthetic-vault.vault.azure.net','synthetic-key',
+      {getToken:jest.fn().mockRejectedValue(new Error('synthetic-private-credential-error'))})
+    const error=await provider.getActiveKey().catch(error=>error)
+    expect(error).toMatchObject({code:'KEY_AUTHENTICATION_UNAVAILABLE'})
+    expect(error.cause).toBeUndefined();expect(String(error)+JSON.stringify(error)).not.toContain('synthetic-private-credential-error')
+  })
+
+  test('a failed key lookup does not cache a denial and succeeds after access is restored',async()=>{
+    const request=jest.spyOn(global,'fetch').mockResolvedValueOnce(new Response('',{status:403}))
+      .mockResolvedValueOnce(new Response(JSON.stringify({id:'https://synthetic-vault.vault.azure.net/secrets/synthetic-key/version-1',value:Buffer.alloc(32,3).toString('hex')}),{status:200}))
+    try{
+      const provider=new AzureKeyVaultSensitiveDataKeyProvider('https://synthetic-vault.vault.azure.net','synthetic-key',
+        {getToken:jest.fn().mockResolvedValue({token:'synthetic-token'})})
+      await expect(provider.getActiveKey()).rejects.toMatchObject({code:'KEY_PERMISSION_DENIED'})
+      await expect(provider.getActiveKey()).resolves.toMatchObject({id:'version-1',key:Buffer.alloc(32,3)})
+    }finally{request.mockRestore()}
+  })
+
   test('uses a unique nonce and decrypts an authenticated envelope', async () => {
     const cipher = createSensitiveFieldCipher(new RotatingProvider(), 'uat')
     const first = await cipher.encrypt('123456789', context)

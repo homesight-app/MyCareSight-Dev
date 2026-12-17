@@ -21,6 +21,18 @@ test('report JSON query failures expose only their allowlisted code and category
   } finally {info.mockRestore()}
 })
 
+test('personnel save diagnostics expose stage and fixed key/constraint codes without content',()=>{
+  const info=jest.spyOn(console,'info').mockImplementation(()=>{})
+  try{
+    reportDatabaseDiagnostic('personnel-save-encryption','failed',failure('KEY_PERMISSION_DENIED'))
+    reportDatabaseDiagnostic('personnel-save-write','failed',failure('23514'))
+    const lines=info.mock.calls.map(([line])=>JSON.parse(line.replace('[database] ','')))
+    expect(lines[0]).toMatchObject({stage:'personnel-save-encryption',codes:['KEY_PERMISSION_DENIED'],categories:['key_service']})
+    expect(lines[1]).toMatchObject({stage:'personnel-save-write',codes:['23514'],categories:['constraint']})
+    expect(JSON.stringify(info.mock.calls)).not.toMatch(/private message|private query|private detail|password|patient content/)
+  }finally{info.mockRestore()}
+})
+
 test('unknown code strings, raw messages and accessors cannot become diagnostic content',()=>{
   let read=false
   const input=Object.defineProperty({code:'secret@example.test'},'cause',{get(){read=true;throw Error('private')}})

@@ -22,6 +22,7 @@ jest.mock('@/lib/supabase/query/schedules',()=>({
   insertSchedule:jest.fn(),insertRecurringSchedulesFromSeries:jest.fn(),updateSchedule:jest.fn(),
   updateRecurringSchedulesByScope:jest.fn(),deleteSchedule:jest.fn(),getSchedulesByPatientId:jest.fn(),
   getSchedulesByPatientIdAndDateRange:jest.fn(),getScheduledVisitsAsScheduleRowsForAgencyAndDateRange:jest.fn(),
+  getScheduledVisitsByIdsAsScheduleRows:jest.fn(),
 }))
 
 let db:PGlite
@@ -63,10 +64,11 @@ beforeEach(async()=>{failAudit=false;jest.clearAllMocks();await db.exec(`
   CREATE TABLE patient_service_contracts(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,effective_date date DEFAULT '2020-01-01',end_date date,status text DEFAULT 'active',service_type text DEFAULT 'non_skilled',contract_type text DEFAULT 'Private Pay',contract_name text,weekly_hours_limit numeric);
   CREATE TABLE patient_addresses(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,zip_code text,
     is_primary boolean DEFAULT false,created_at timestamptz DEFAULT now());
-  CREATE TABLE visit_series(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,status text);
+  CREATE TABLE visit_series(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,status text,task_assignment_mode text DEFAULT 'fixed');
   CREATE TABLE scheduled_visits(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,visit_series_id uuid,status text,
     caregiver_member_id uuid,visit_date date,scheduled_start_time time,scheduled_end_time time,scheduled_end_date date,
-    status_reason text,updated_at timestamptz,patient_address_id uuid,visit_timezone text,contract_id uuid,service_type text,mileage_miles numeric);
+    status_reason text,updated_at timestamptz,patient_address_id uuid,visit_timezone text,contract_id uuid,service_type text,mileage_miles numeric,
+    care_plan_managed_tasks boolean DEFAULT false);
   CREATE TABLE visit_time_entries(scheduled_visit_id uuid,agency_id uuid);
   CREATE TABLE visit_approvals(scheduled_visit_id uuid,agency_id uuid);
   CREATE TABLE visit_financials(scheduled_visit_id uuid,agency_id uuid);
@@ -240,6 +242,49 @@ test('a bulk contract reassignment cannot leave future refill on the previous se
   const result=await managerUpdateRecurringSchedules({seed_schedule_id:VISIT,scope:'this_and_future',patch:{contract_id:id(80)}})
   expect(result.error?.message).toContain('new recurring series')
   expect(scheduleQueries.updateRecurringSchedulesByScope).not.toHaveBeenCalled()
+})
+
+test('explicitly refreshing one automatic visit restores its checklist and preserves recorded task evidence',async()=>{
+  const future = addCalendarDays(todayPacificDate(),3)
+  await db.exec(`
+    CREATE TABLE scheduled_visit_tasks(id uuid DEFAULT gen_random_uuid(),agency_id uuid,scheduled_visit_id uuid,
+      legacy_task_code text,sort_order integer,task_id uuid,notes text,completed_at timestamptz);
+    CREATE TABLE visit_task_documentation(agency_id uuid,scheduled_visit_task_id uuid);
+    CREATE FUNCTION resolve_recurring_care_tasks(uuid,uuid,text,date,time,time,integer,text,uuid,uuid[])
+      RETURNS text[] LANGUAGE sql AS 'SELECT ARRAY[''morning::Refreshed task'']';
+  `)
+  await db.query("UPDATE visit_series SET task_assignment_mode='care_plan' WHERE id=$1",[SERIES])
+  await db.query("UPDATE scheduled_visits SET visit_date=$1,visit_timezone='America/Los_Angeles' WHERE id=$2",[future,VISIT])
+  await db.query("INSERT INTO scheduled_visit_tasks(agency_id,scheduled_visit_id,legacy_task_code,sort_order) VALUES($1,$2,'Manual task',0)",[AGENCY,VISIT])
+  jest.mocked(scheduleQueries.updateSchedule).mockResolvedValue({data:{id:VISIT} as never,error:null})
+  jest.mocked(scheduleQueries.getScheduledVisitsByIdsAsScheduleRows).mockResolvedValue({
+    data:[{id:VISIT,adl_codes:['morning::Refreshed task']} as never],error:null,
+  })
+  expect(await managerUpdateSchedule(VISIT,{refresh_care_plan_tasks:true,adl_codes:['ambiguous']}))
+    .toMatchObject({error:{message:expect.stringMatching(/either/i)}})
+  const result=await managerUpdateSchedule(VISIT,{refresh_care_plan_tasks:true})
+  expect(result).toMatchObject({error:null,data:{adl_codes:['morning::Refreshed task']}})
+  expect((await db.query("SELECT legacy_task_code FROM scheduled_visit_tasks")).rows).toEqual([{legacy_task_code:'morning::Refreshed task'}])
+  expect((await db.query("SELECT care_plan_managed_tasks FROM scheduled_visits WHERE id=$1",[VISIT])).rows)
+    .toEqual([{care_plan_managed_tasks:true}])
+  await db.exec(`CREATE OR REPLACE FUNCTION resolve_recurring_care_tasks(uuid,uuid,text,date,time,time,integer,text,uuid,uuid[])
+    RETURNS text[] LANGUAGE sql AS 'SELECT ARRAY[''morning::Moved task'']'`)
+  jest.mocked(scheduleQueries.updateSchedule).mockImplementation(async (visitId,patch)=>{
+    if (patch.date) await sql`UPDATE scheduled_visits SET visit_date=${patch.date}::date WHERE id=${visitId}::uuid`
+    return {data:{id:VISIT} as never,error:null}
+  })
+  jest.mocked(scheduleQueries.getScheduledVisitsByIdsAsScheduleRows).mockResolvedValue({
+    data:[{id:VISIT,adl_codes:['morning::Moved task']} as never],error:null,
+  })
+  expect((await managerUpdateSchedule(VISIT,{date:addCalendarDays(future,1)})).error).toBeNull()
+  expect((await db.query("SELECT legacy_task_code FROM scheduled_visit_tasks")).rows).toEqual([{legacy_task_code:'morning::Moved task'}])
+  await db.query('UPDATE scheduled_visits SET care_plan_managed_tasks=false WHERE id=$1',[VISIT])
+  expect((await managerUpdateSchedule(VISIT,{date:addCalendarDays(future,2)})).error).toBeNull()
+  expect((await db.query("SELECT legacy_task_code FROM scheduled_visit_tasks")).rows).toEqual([{legacy_task_code:'morning::Moved task'}])
+  await db.exec("INSERT INTO visit_task_documentation SELECT agency_id,id FROM scheduled_visit_tasks")
+  const blocked=await managerUpdateSchedule(VISIT,{refresh_care_plan_tasks:true})
+  expect(blocked.error?.message).toMatch(/recorded care/i)
+  expect((await db.query("SELECT legacy_task_code FROM scheduled_visit_tasks")).rows).toEqual([{legacy_task_code:'morning::Moved task'}])
 })
 
 test('confirming legacy refill requires a series-wide schedule and starts after existing occurrences', async () => {

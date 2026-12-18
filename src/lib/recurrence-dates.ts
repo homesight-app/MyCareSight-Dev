@@ -12,10 +12,10 @@ export function toYmdFromUtcDate(d: Date): string {
 }
 
 /** Anchor a new recurring series to the visit date selected by the scheduler. */
-export function recurrenceDateDefaults(visitDate: string, frequency: 'daily' | 'weekly') {
+export function recurrenceDateDefaults(visitDate: string, _frequency: 'daily' | 'weekly') {
   return {
     repeatStart: visitDate,
-    repeatEnd: frequency === 'daily' ? visitDate : '',
+    repeatEnd: '',
   }
 }
 

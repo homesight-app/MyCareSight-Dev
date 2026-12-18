@@ -6,6 +6,7 @@ import * as schedules from '@/lib/supabase/query/schedules'
 import { resolveVisitTimezoneFromZip } from '@/lib/visit-location-timezone'
 import { addCalendarDays, todayPacificDate } from '@/lib/pct-week-horizon'
 import { writeRecurringVisitTemplate } from '@/lib/repositories/recurring-visit-templates'
+import { refreshMovedManagedCarePlanTasks, refreshScheduledCarePlanTasks, type ManagedVisitSchedule, type TaskAssignmentMode } from '@/lib/repositories/recurring-care-plan-tasks'
 import {
   enforceWeeklyScheduleLimits, lockScheduleClientByVisit, readWeeklyScheduleChanges, WeeklyScheduleReviewRequired,
 } from '@/lib/repositories/weekly-scheduling-limits'
@@ -47,7 +48,8 @@ async function requirePatient(actor:{agencyId:string},patientId:string){
   if(!row)throw new SchedulingError('Patient not found in your agency.')
 }
 async function requireVisit(actor:{agencyId:string},visitId:string){
-  const [row]=await sql<{id:string;patient_id:string;visit_series_id:string|null;caregiver_member_id:string|null;status:string;visit_date:string;patient_address_id:string|null;contract_id:string|null;mileage_miles:number|null}[]>`SELECT id,patient_id,visit_series_id,caregiver_member_id,status,visit_date,patient_address_id,contract_id,mileage_miles
+  const [row]=await sql<(ManagedVisitSchedule & {patient_id:string;visit_series_id:string|null;caregiver_member_id:string|null;status:string;patient_address_id:string|null;contract_id:string|null;mileage_miles:number|null})[]>`SELECT id,patient_id,visit_series_id,caregiver_member_id,status,visit_date,patient_address_id,contract_id,mileage_miles,
+      scheduled_start_time,scheduled_end_time,scheduled_end_date,service_type,care_plan_managed_tasks
     FROM public.scheduled_visits WHERE id=${visitId}::uuid AND agency_id=${actor.agencyId}::uuid FOR UPDATE`
   if(!row)throw new SchedulingError('Visit not found in your agency.')
   return row
@@ -291,8 +293,18 @@ export async function managerUpdateSchedule(id:string,input:Parameters<typeof sc
   if(!parsedId.success||!parsed.success)return {data:null,error:new Error(parsed.success?'Invalid visit.':parsed.error.issues[0]?.message??'Invalid visit.')}
   try{return await withCareOperationsManager(async actor=>{
     const checkHours = affectsWeeklyHours(parsed.data)
-    if (checkHours) await lockScheduleClientByVisit(actor.agencyId, id)
+    const refreshTasks = parsed.data.refresh_care_plan_tasks === true
+    if (checkHours || parsed.data.adl_codes !== undefined || parsed.data.service_type !== undefined || refreshTasks) await lockScheduleClientByVisit(actor.agencyId, id)
     const visit=await requireVisit(actor,id)
+    if (refreshTasks) {
+      if (!visit.visit_series_id || parsed.data.adl_codes !== undefined) {
+        throw new SchedulingError('Choose either the recurring care plan or a manual checklist for this visit.')
+      }
+      const [series] = await sql`SELECT id FROM public.visit_series
+        WHERE id=${visit.visit_series_id}::uuid AND agency_id=${actor.agencyId}::uuid
+          AND task_assignment_mode='care_plan' AND status='active'`
+      if (!series) throw new SchedulingError('This visit does not follow an active recurring care plan.')
+    }
     if(parsed.data.status==='completed'||(visit.status==='completed'&&parsed.data.status!==undefined)){
       throw new SchedulingError('Use the audited visit correction workflow to change a completed visit.')
     }
@@ -308,19 +320,42 @@ export async function managerUpdateSchedule(id:string,input:Parameters<typeof sc
       await applyScheduleTimezone(actor,[id],await resolveScheduleTimezone(actor,visit.patient_id,parsed.data.patient_address_id))
     }
     if (checkHours) await enforceWeeklyScheduleLimits(actor,visit.patient_id,before,[id],override)
+    const refresh = refreshTasks
+      ? await refreshScheduledCarePlanTasks({agencyId:actor.agencyId,patientId:visit.patient_id,
+        visitIds:[id],converting:true,startTime:parsed.data.start_time,endTime:parsed.data.end_time})
+      : await refreshMovedManagedCarePlanTasks({agencyId:actor.agencyId,patientId:visit.patient_id,previous:[visit]})
+    if (refreshTasks && !refresh?.refreshed) throw new SchedulingError('The checklist cannot be refreshed for a started visit or a visit with recorded care.')
+    if (refresh?.refreshed) {
+      await audit(actor,id,'UPDATE','refresh_recurring_care_plan_tasks',refresh.refreshed)
+      const refreshed = ensure(await schedules.getScheduledVisitsByIdsAsScheduleRows([id]))
+      const updated = refreshed.data?.[0]
+      if (!updated) throw new SchedulingError('Unable to reload the updated visit.')
+      await audit(actor,id,'UPDATE','update_schedule')
+      return {...result,data:updated}
+    }
     await audit(actor,id,'UPDATE','update_schedule');return result})
   }catch(error){return {data:null,...scheduleFailure(error)}}
 }
 export async function managerUpdateRecurringSchedules(input:Parameters<typeof schedules.updateRecurringSchedulesByScope>[0],override?: WeeklyScheduleOverride):
-  Promise<WithWeeklyReview<Awaited<ReturnType<typeof schedules.updateRecurringSchedulesByScope>>>> {
+  Promise<WithWeeklyReview<Awaited<ReturnType<typeof schedules.updateRecurringSchedulesByScope>> & {
+    taskRefresh?: { refreshed: number; skipped: number }
+  }>> {
   const parsed=recurringScheduleUpdateSchema.safeParse(input);if(!parsed.success)return {updated_ids:[],error:{message:parsed.error.issues[0]?.message??'Invalid recurring update.'}}
+  if(parsed.data.patch.refresh_care_plan_tasks) return {updated_ids:[],error:{message:'Use the recurring scope task refresh option.'}}
   if(parsed.data.patch.status==='completed'||parsed.data.patch.status==='missed'){
     return {updated_ids:[],error:{message:'Correct completed or missed visits individually in Visit Management.'}}
   }
   try{return await withCareOperationsManager(async actor=>{
-    const checkHours = affectsWeeklyHours(parsed.data.patch)
-    const approveRefill = parsed.data.confirm_refill_template && parsed.data.scope !== 'this_visit'
-    if (checkHours || approveRefill) await lockScheduleClientByVisit(actor.agencyId, parsed.data.seed_schedule_id)
+    const taskOnly = parsed.data.refresh_care_plan_tasks_only === true
+    if (taskOnly && (!parsed.data.refresh_care_plan_tasks || parsed.data.scope === 'this_visit' || Object.keys(parsed.data.patch).length)) {
+      throw new SchedulingError('A task-only refresh requires an upcoming recurring scope and no visit detail changes.')
+    }
+    const checkHours = !taskOnly && affectsWeeklyHours(parsed.data.patch)
+    const approveRefill = !taskOnly && parsed.data.confirm_refill_template && parsed.data.scope !== 'this_visit'
+    if (checkHours || approveRefill || parsed.data.refresh_care_plan_tasks || parsed.data.task_assignment_mode ||
+        parsed.data.patch.adl_codes !== undefined || parsed.data.patch.service_type !== undefined) {
+      await lockScheduleClientByVisit(actor.agencyId, parsed.data.seed_schedule_id)
+    }
     if (approveRefill) {
       const [lockedSeries] = await sql`SELECT series.id FROM public.visit_series series
         JOIN public.scheduled_visits visit ON visit.visit_series_id=series.id AND visit.agency_id=series.agency_id
@@ -329,14 +364,45 @@ export async function managerUpdateRecurringSchedules(input:Parameters<typeof sc
       if (!lockedSeries) throw new SchedulingError('This series is no longer active.')
     }
     const seed=await requireVisit(actor,parsed.data.seed_schedule_id)
+    let taskMode: TaskAssignmentMode = 'fixed'
+    let converting = false
+    if (seed.visit_series_id && parsed.data.scope !== 'this_visit') {
+      const [series] = await sql<{ task_assignment_mode: TaskAssignmentMode }[]>`
+        SELECT task_assignment_mode FROM public.visit_series
+        WHERE id=${seed.visit_series_id}::uuid AND agency_id=${actor.agencyId}::uuid FOR UPDATE`
+      if (!series) throw new SchedulingError('Recurring series not found.')
+      taskMode = parsed.data.task_assignment_mode ?? series.task_assignment_mode ?? 'fixed'
+      converting = taskMode !== (series.task_assignment_mode ?? 'fixed')
+      if (converting && parsed.data.scope !== 'all_in_series') {
+        throw new SchedulingError('Select All upcoming visits in the series to change task assignment mode.')
+      }
+      if (converting && taskMode === 'care_plan' && !parsed.data.refresh_care_plan_tasks) {
+        throw new SchedulingError('Confirm applying the current care plan to upcoming visits when changing this series to automatic tasks.')
+      }
+      if (converting && taskOnly) {
+        const [template] = await sql`SELECT 1 FROM public.visit_series_refill_templates
+          WHERE series_id=${seed.visit_series_id}::uuid AND agency_id=${actor.agencyId}::uuid AND weekday=-1 LIMIT 1`
+        if (!template) throw new SchedulingError('Confirm this series’ refill schedule before applying automatic tasks.')
+      }
+      if (converting) {
+        const [changed] = await sql`UPDATE public.visit_series SET task_assignment_mode=${taskMode}
+          WHERE id=${seed.visit_series_id}::uuid AND agency_id=${actor.agencyId}::uuid AND status='active' RETURNING id`
+        if (!changed) throw new SchedulingError('The recurring series is no longer active.')
+      }
+    }
+    if (parsed.data.refresh_care_plan_tasks && (taskMode !== 'care_plan' || !seed.visit_series_id || parsed.data.scope === 'this_visit')) {
+      throw new SchedulingError('Care plan refresh requires an automatic recurring series and upcoming visits.')
+    }
     if(seed.visit_series_id&&parsed.data.scope!=='this_visit'&&parsed.data.patch.contract_id!==undefined&&parsed.data.patch.contract_id!==seed.contract_id){
       throw new SchedulingError('Change the contract for this visit only, or create a new recurring series for the new contract. Existing series retain their selected contract.')
     }
     let seriesVisitIds = [seed.id]
-    if(seed.visit_series_id && parsed.data.scope !== 'this_visit'){const locked = await sql<{id:string}[]>`SELECT id FROM public.scheduled_visits WHERE agency_id=${actor.agencyId}::uuid
+    let previousSchedules: ManagedVisitSchedule[] = [seed]
+    if(seed.visit_series_id && parsed.data.scope !== 'this_visit'){const locked = await sql<ManagedVisitSchedule[]>`SELECT id,visit_date,scheduled_start_time,scheduled_end_time,scheduled_end_date,service_type,care_plan_managed_tasks FROM public.scheduled_visits WHERE agency_id=${actor.agencyId}::uuid
       AND visit_series_id=${seed.visit_series_id}::uuid AND visit_date>=${addCalendarDays(todayPacificDate(),-1)}::date
       AND status IN ('scheduled','unassigned','on_hold') ORDER BY id FOR UPDATE`
       seriesVisitIds = locked.map(visit => visit.id)
+      previousSchedules = locked
       if(parsed.data.patch.caregiver_id===undefined){const caregivers=await sql<{caregiver_member_id:string}[]>`SELECT DISTINCT caregiver_member_id
         FROM public.scheduled_visits WHERE agency_id=${actor.agencyId}::uuid AND id=ANY(${seriesVisitIds}::uuid[])
           AND caregiver_member_id IS NOT NULL`;await lockCaregivers(actor,caregivers.map(row=>row.caregiver_member_id))}}
@@ -345,8 +411,13 @@ export async function managerUpdateRecurringSchedules(input:Parameters<typeof sc
       await validateLinks(actor,seed.patient_id,{patient_address_id:parsed.data.patch.patient_address_id})
     }
     const before = checkHours ? await readWeeklyScheduleChanges(actor.agencyId, seed.patient_id, seriesVisitIds) : []
-    const result=await schedules.updateRecurringSchedulesByScope(parsed.data);if(result.error)throw new SchedulingError(result.error.message)
-    await assertVisitContractIntegrity(actor,result.updated_ids);await assertAssignmentIntegrity(actor,result.updated_ids);
+    const seriesUpdate = taskMode === 'care_plan' && parsed.data.scope !== 'this_visit'
+      ? {...parsed.data,patch:{...parsed.data.patch,adl_codes:undefined}} : parsed.data
+    const result=await schedules.updateRecurringSchedulesByScope(seriesUpdate);if(result.error)throw new SchedulingError(result.error.message)
+    if (!taskOnly) {
+      await assertVisitContractIntegrity(actor,result.updated_ids)
+      await assertAssignmentIntegrity(actor,result.updated_ids)
+    }
     if (checkHours) {
       const updated = new Set(result.updated_ids)
       await enforceWeeklyScheduleLimits(actor,seed.patient_id,before.filter(visit => updated.has(visit.id)),result.updated_ids,override)
@@ -357,8 +428,8 @@ export async function managerUpdateRecurringSchedules(input:Parameters<typeof sc
     if (parsed.data.patch.patient_address_id !== undefined) await applyScheduleTimezone(actor,result.updated_ids,timezone)
     if (approveRefill && seed.visit_series_id) {
       const patch = parsed.data.patch
-      if (!patch.start_time || !patch.end_time || !patch.adl_codes?.length || !addressId || !timezone) {
-        throw new SchedulingError('Select the visit times, tasks and an address with a time zone before confirming future refill.')
+      if (!patch.start_time || !patch.end_time || (taskMode === 'fixed' && !patch.adl_codes?.length) || !addressId || !timezone) {
+        throw new SchedulingError('Select visit times, an address with a time zone and tasks for a fixed checklist before confirming future refill.')
       }
       const [series] = await sql<{ repeat_start: string; contract_id: string | null; last_legacy_date: string | null;
         seed_occurrence: string | null; has_base_template: boolean }[]>`
@@ -392,13 +463,23 @@ export async function managerUpdateRecurringSchedules(input:Parameters<typeof sc
       const endDayOffset = parsed.data.end_day_offset || (patch.end_time<patch.start_time?1:0)
       for (const date of [effectiveFrom, ...laterSeriesChanges.map(change => change.effective_from)]) {
         await writeRecurringVisitTemplate({id:seed.visit_series_id,agencyId:actor.agencyId,patientId:seed.patient_id},
-          date,weekday,{...patch,patient_address_id:addressId,caregiver_id:caregiverId,
+          date,weekday,{...patch,adl_codes:taskMode==='care_plan'?[]:patch.adl_codes,patient_address_id:addressId,caregiver_id:caregiverId,
             mileage_miles: addressId === seed.patient_address_id && caregiverId === seed.caregiver_member_id ? seed.mileage_miles : null},
           endDayOffset,timezone)
       }
       await audit(actor,seed.id,'UPDATE','confirm_recurring_refill_template')
     }
-    await audit(actor,parsed.data.seed_schedule_id,'UPDATE','update_recurring_schedules',result.updated_ids.length);return result})
+    const taskRefresh = parsed.data.refresh_care_plan_tasks
+      ? await refreshScheduledCarePlanTasks({agencyId:actor.agencyId,patientId:seed.patient_id,visitIds:result.updated_ids,converting,
+        startTime:parsed.data.patch.start_time,endTime:parsed.data.patch.end_time,endOffset:parsed.data.end_day_offset})
+      : taskMode === 'care_plan' || parsed.data.scope === 'this_visit'
+        ? await refreshMovedManagedCarePlanTasks({agencyId:actor.agencyId,patientId:seed.patient_id,
+          previous:previousSchedules.filter(visit=>result.updated_ids.includes(visit.id))})
+        : undefined
+    if (taskRefresh) await audit(actor,seed.id,'UPDATE','refresh_recurring_care_plan_tasks',taskRefresh.refreshed)
+    await audit(actor,parsed.data.seed_schedule_id,'UPDATE','update_recurring_schedules',result.updated_ids.length)
+    return {...result,taskRefresh}
+  })
   }catch(error){return {updated_ids:[],...scheduleFailure(error)}}
 }
 export async function managerDeleteSchedule(id:string){

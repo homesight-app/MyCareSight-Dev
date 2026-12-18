@@ -32,6 +32,7 @@ export const recurringScheduleCreateSchema = scheduleCreateSchema.omit({ date: t
   dates: z.array(date).min(1).max(1000),
   repeat_start: date,
   end_day_offset: z.number().int().min(0).max(7).optional(),
+  task_assignment_mode: z.enum(['fixed','care_plan']).optional(),
 }).strict()
 
 export const scheduleUpdateSchema = z.object({
@@ -41,6 +42,7 @@ export const scheduleUpdateSchema = z.object({
   notes: text, status_reason: text,
   patient_address_id: uuid.nullable().optional(),
   adl_codes: z.array(z.string().trim().min(1).max(300)).max(100).optional(),
+  refresh_care_plan_tasks: z.boolean().optional(),
   is_recurring: z.boolean().optional(), repeat_frequency: z.string().trim().max(80).nullable().optional(),
   days_of_week: z.array(z.number().int().min(0).max(6)).max(7).nullable().optional(),
   repeat_monthly_rules: z.array(z.object({ ordinal:z.number().int(),weekday:z.number().int().min(0).max(6) })).max(12).nullable().optional(),
@@ -55,6 +57,9 @@ export const recurringScheduleUpdateSchema = z.object({
   apply_from_date: date.nullable().optional(),
   end_day_offset: z.number().int().min(0).max(7).optional(),
   confirm_refill_template: z.boolean().optional(),
+  task_assignment_mode: z.enum(['fixed','care_plan']).optional(),
+  refresh_care_plan_tasks: z.boolean().optional(),
+  refresh_care_plan_tasks_only: z.boolean().optional(),
   patch: scheduleUpdateSchema,
 }).strict()
 

@@ -3,9 +3,19 @@
 import { revalidatePath } from 'next/cache'
 import { decideTimeBillingVisit } from '@/lib/repositories/visit-financial-writes'
 import { saveVisitMileage } from '@/lib/repositories/financial-maintenance'
+import { fetchTimeBillingFilterOptions, fetchTimeBillingRows } from '@/lib/time-billing-dashboard'
 
 const PATH = '/pages/agency/time-billing'
 const REPORT_PAYROLL_PATH = '/pages/agency/reports/payroll-billing'
+
+export async function readTimeBillingPageAction(input: unknown) {
+  const { data, error } = await fetchTimeBillingRows(input)
+  return { data, error }
+}
+
+export async function readTimeBillingFilterOptionsAction(input: unknown) {
+  return fetchTimeBillingFilterOptions(input)
+}
 
 type PendingPayload = {
   scheduledVisitId: string

@@ -21,6 +21,7 @@ import {
 } from 'lucide-react'
 import Button from '@/components/ui/PrimaryButton'
 import Tabs from '@/components/ui/Tabs'
+import TablePagination from '@/components/ui/TablePagination'
 import VisitWeeklyCalendar from '@/components/VisitWeeklyCalendar'
 import VisitDetailsDrawer from '@/components/VisitDetailsDrawer'
 import VisitDetailsPanel, { type VisitDetailsTab } from '@/components/VisitDetailsPanel'
@@ -35,6 +36,7 @@ import {
   markScheduleCancelledAction,
 } from '@/app/actions/schedule-assignment-requests'
 import { getCaregiverCandidatesForVisitAction } from '@/app/actions/visit-candidates'
+import { readVisitCalendarPageAction, readVisitListPageAction } from '@/app/actions/visit-list'
 import type { CaregiverMatchOption } from '@/lib/caregiver-matching'
 import VisitShiftOfferModal from '@/components/VisitShiftOfferModal'
 import { readVisitCorrectionHistoryAction } from '@/app/actions/visit-corrections'
@@ -48,7 +50,8 @@ import type {
   ResolvedAssignmentRowDTO,
   UnassignmentRequestListItemDTO,
 } from '@/lib/visit-assignment-dashboard'
-import type { AllVisitCardDTO } from '@/lib/visit-all-visits-dashboard'
+import type { AllVisitCardDTO, VisitListPageDTO } from '@/lib/visit-all-visits-dashboard'
+import { CAREGIVER_REQUEST_PAGE_SIZE, VISIT_CALENDAR_PAGE_SIZE, VISIT_LIST_PAGE_SIZE } from '@/lib/schemas/visit-list'
 import type { VisitStatus } from '@/lib/visit-status'
 import { formatVisitTime, formatVisitTimeRangeLabel } from '@/lib/visit-time-display'
 import { addCalendarDays, todayPacificDate } from '@/lib/pct-week-horizon'
@@ -60,11 +63,20 @@ export type VisitManagementContentProps = {
   allVisits: AllVisitCardDTO[]
   allClients: Array<{ id: string; name: string }>
   allCaregivers: Array<{ id: string; name: string }>
+  visitListTotal?: number
+  calendarClientTotal?: number
+  calendarVisitTotal?: number
   resolved: ResolvedAssignmentRowDTO[]
   assignmentApprovedTotal: number
   assignmentDeclinedTotal: number
   unassignmentApprovedTotal: number
   unassignmentDeclinedTotal: number
+  pendingRequestCount?: number
+  pendingAssignmentTotal?: number
+  pendingUnassignmentTotal?: number
+  requestPage?: number
+  selectedWeek?: string
+  selectedView?: 'calendar' | 'list'
   loadError?: string
   agencyId?: string
   canManageNotes?: boolean
@@ -127,6 +139,16 @@ function isPastVisitDate(date: string): boolean {
 
 const CARE_VISITS_PATH = '/pages/agency/care-visits'
 
+function visitPageUrl(week: string, view: 'calendar' | 'list', subtab?: 'assignment' | 'unassignment', requestPage = 0): string {
+  const params = new URLSearchParams({ week, view })
+  if (subtab) {
+    params.set('tab', 'requests')
+    params.set('subtab', subtab)
+    if (requestPage > 0) params.set('requestPage', String(requestPage))
+  }
+  return `${CARE_VISITS_PATH}?${params}`
+}
+
 function tabFromSearchParams(searchParams: { get: (key: string) => string | null }): 'all' | 'requests' {
   return searchParams.get('tab') === 'requests' ? 'requests' : 'all'
 }
@@ -152,11 +174,20 @@ export default function VisitManagementContent({
   allVisits,
   allClients,
   allCaregivers,
+  visitListTotal,
+  calendarClientTotal,
+  calendarVisitTotal,
   resolved,
   assignmentApprovedTotal,
   assignmentDeclinedTotal,
   unassignmentApprovedTotal,
   unassignmentDeclinedTotal,
+  pendingRequestCount,
+  pendingAssignmentTotal,
+  pendingUnassignmentTotal,
+  requestPage,
+  selectedWeek,
+  selectedView,
   loadError,
   agencyId,
   canManageNotes,
@@ -165,7 +196,7 @@ export default function VisitManagementContent({
   const router = useRouter()
   const searchParams = useSearchParams()
   const [tabNavPending, startTabNavTransition] = useTransition()
-  const [tabLoadingKey, setTabLoadingKey] = useState<'all' | 'requests' | 'assignment' | 'unassignment' | null>(null)
+  const [tabLoadingKey, setTabLoadingKey] = useState<'all' | 'requests' | 'assignment' | 'unassignment' | 'window' | null>(null)
   const [tab, setTab] = useState<'all' | 'requests'>(() => tabFromSearchParams(searchParams))
   const [requestsSubtab, setRequestsSubtab] = useState<'assignment' | 'unassignment'>(() =>
     requestsSubtabFromSearchParams(searchParams)
@@ -177,11 +208,11 @@ export default function VisitManagementContent({
     setTabLoadingKey(null)
   }, [searchParams])
 
-  const goToRequestsSubtab = (sub: 'assignment' | 'unassignment') => {
+  const goToRequestsSubtab = (sub: 'assignment' | 'unassignment', page = 0) => {
     setRequestsSubtab(sub)
     setTabLoadingKey(sub)
     startTabNavTransition(() => {
-      router.replace(`${CARE_VISITS_PATH}?tab=requests&subtab=${sub}`, { scroll: false })
+      router.replace(visitPageUrl(calendarStartDate, visitView, sub, page), { scroll: false })
     })
   }
 
@@ -192,13 +223,13 @@ export default function VisitManagementContent({
       setRequestsSubtab(sub)
       setTabLoadingKey('requests')
       startTabNavTransition(() => {
-        router.replace(`${CARE_VISITS_PATH}?tab=requests&subtab=${sub}`, { scroll: false })
+        router.replace(visitPageUrl(calendarStartDate, visitView, sub), { scroll: false })
       })
     } else {
       setTab('all')
       setTabLoadingKey('all')
       startTabNavTransition(() => {
-        router.replace(CARE_VISITS_PATH, { scroll: false })
+        router.replace(visitPageUrl(calendarStartDate, visitView), { scroll: false })
       })
     }
   }
@@ -218,9 +249,6 @@ export default function VisitManagementContent({
     kind: 'assignment' | 'unassignment'
   } | null>(null)
   const [detailVisit, setDetailVisit] = useState<AllVisitCardDTO | null>(null)
-  useEffect(() => {
-    setDetailVisit(current => current ? allVisits.find(visit => visit.id === current.id) ?? current : null)
-  }, [allVisits])
   const [visitEditScope, setVisitEditScope] = useState<ManagerVisitEditScope | null>(null)
   const [visitEditSnapshot, setVisitEditSnapshot] = useState<ManagerVisitEditSnapshot | null>(null)
   const [visitEditLoading, setVisitEditLoading] = useState(false)
@@ -239,12 +267,79 @@ export default function VisitManagementContent({
   const [clientFilter, setClientFilter] = useState('all')
   const [caregiverFilter, setCaregiverFilter] = useState('all')
   const [sortOrder, setSortOrder] = useState<'oldest' | 'newest'>('oldest')
-  const [visitView, setVisitView] = useState<'calendar' | 'list'>('calendar')
-  const [calendarStartDate, setCalendarStartDate] = useState(() => todayPacificDate())
+  const [visitView, setVisitView] = useState<'calendar' | 'list'>(selectedView ?? 'calendar')
+  const [calendarStartDate, setCalendarStartDate] = useState(() => selectedWeek ?? todayPacificDate())
+  const [listPage, setListPage] = useState(0)
+  const [listRetry, setListRetry] = useState(0)
+  const [listResult, setListResult] = useState<{
+    view: 'calendar' | 'list'
+    query: object
+    initialRows: AllVisitCardDTO[]
+    retry: number
+    data: VisitListPageDTO | null
+    error: string | null
+  } | null>(null)
 
-  const pendingAssignmentCount = useMemo(() => visits.reduce((sum, v) => sum + v.requests.length, 0), [visits])
-  const pendingUnassignmentCount = unassignmentItems.length
-  const pendingCaregiverRequestTotal = pendingAssignmentCount + pendingUnassignmentCount
+  useEffect(() => {
+    if (selectedWeek) setCalendarStartDate(selectedWeek)
+    if (selectedView) setVisitView(selectedView)
+    setListPage(0)
+  }, [selectedWeek, selectedView])
+
+  const goToVisitWindow = (week: string, view: 'calendar' | 'list') => {
+    if (week === calendarStartDate && view === visitView) return
+    setCalendarStartDate(week)
+    setVisitView(view)
+    setTabLoadingKey('window')
+    startTabNavTransition(() => {
+      router.replace(visitPageUrl(week, view), { scroll: false })
+    })
+  }
+
+  const pendingAssignmentCount = pendingAssignmentTotal ?? visits.reduce((sum, v) => sum + v.requests.length, 0)
+  const pendingUnassignmentCount = pendingUnassignmentTotal ?? unassignmentItems.length
+  const pendingCaregiverRequestTotal = pendingRequestCount ?? (pendingAssignmentCount + pendingUnassignmentCount)
+  const loadingMainTab = tabNavPending && (tabLoadingKey === 'all' || tabLoadingKey === 'requests')
+  const loadingRequestQueue = tabNavPending && (tabLoadingKey === 'assignment' || tabLoadingKey === 'unassignment')
+  const loadingWindow = tabNavPending && tabLoadingKey === 'window'
+  const initialVisitTotal = visitView === 'calendar' ? calendarClientTotal : visitListTotal
+  const serverPagedVisits = tab === 'all' && selectedView === visitView && initialVisitTotal !== undefined
+  const listQuery = useMemo(() => ({
+    week: calendarStartDate, dates: dateFilter, status: statusFilter,
+    caregiver: caregiverFilter, client: clientFilter, sort: sortOrder, search: search.trim(), page: listPage,
+  }), [calendarStartDate, dateFilter, statusFilter, caregiverFilter, clientFilter, sortOrder, search, listPage])
+  const useInitialList = listPage === 0 && !listQuery.search && dateFilter === 'week' &&
+    statusFilter === 'all' && caregiverFilter === 'all' && clientFilter === 'all' && sortOrder === 'oldest'
+  const currentListResult = listResult?.view === visitView && listResult.query === listQuery && listResult.initialRows === allVisits &&
+    listResult.retry === listRetry ? listResult : null
+  const listLoading = serverPagedVisits && !useInitialList && !currentListResult
+  const listError = serverPagedVisits && !useInitialList ? currentListResult?.error : null
+  const listRows = serverPagedVisits && !useInitialList ? currentListResult?.data?.allVisits : allVisits
+  const listTotal = useInitialList ? initialVisitTotal : currentListResult?.data?.totalCount
+  const displayedListPage = useInitialList ? 0 : currentListResult?.data?.page ?? 0
+
+  useEffect(() => {
+    if (!serverPagedVisits || useInitialList || tabNavPending || selectedWeek !== calendarStartDate) return
+    let cancelled = false
+    const readPage = visitView === 'calendar' ? readVisitCalendarPageAction : readVisitListPageAction
+    const timer = window.setTimeout(() => {
+      void readPage(listQuery).then(result => {
+        if (!cancelled) setListResult({ ...result, view: visitView, query: listQuery, initialRows: allVisits, retry: listRetry })
+      }).catch(() => {
+        if (!cancelled) setListResult({
+          view: visitView, query: listQuery, initialRows: allVisits, retry: listRetry, data: null, error: 'Unable to load visits.',
+        })
+      })
+    }, listQuery.search ? 300 : 0)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [allVisits, calendarStartDate, listQuery, listRetry, selectedWeek, serverPagedVisits, tabNavPending, useInitialList, visitView])
+
+  useEffect(() => {
+    setDetailVisit(current => current ? listRows?.find(visit => visit.id === current.id) ?? current : null)
+  }, [listRows])
 
   const requestsSummary = useMemo(() => {
     if (requestsSubtab === 'assignment') {
@@ -317,6 +412,7 @@ export default function VisitManagementContent({
   const caregiverOptions = useMemo(() => allCaregivers, [allCaregivers])
 
   const filteredAllVisits = useMemo(() => {
+    if (serverPagedVisits) return listRows ?? []
     const q = search.trim().toLowerCase()
     const rows = allVisits.filter((v) => {
       if (statusFilter !== 'all' && v.status !== statusFilter) return false
@@ -336,7 +432,7 @@ export default function VisitManagementContent({
       const bv = `${b.date} ${b.timeLabel}`
       return sortOrder === 'oldest' ? av.localeCompare(bv) : bv.localeCompare(av)
     })
-  }, [allVisits, search, statusFilter, dateFilter, clientFilter, caregiverFilter, sortOrder, calendarStartDate])
+  }, [serverPagedVisits, listRows, allVisits, search, statusFilter, dateFilter, clientFilter, caregiverFilter, sortOrder, calendarStartDate])
 
   const groupedVisits = useMemo(() => {
     const map = new Map<string, { label: string; visits: AllVisitCardDTO[] }>()
@@ -352,6 +448,9 @@ export default function VisitManagementContent({
     const endDate = addCalendarDays(calendarStartDate, 6)
     return filteredAllVisits.filter(visit => visit.date >= calendarStartDate && visit.date <= endDate).length
   }, [filteredAllVisits, calendarStartDate])
+  const calendarMatchingCount = serverPagedVisits
+    ? (useInitialList ? calendarVisitTotal : currentListResult?.data?.visitCount) ?? calendarVisitCount
+    : calendarVisitCount
 
   const hasActiveFilters = useMemo(
     () =>
@@ -365,6 +464,7 @@ export default function VisitManagementContent({
   )
 
   const clearAllFilters = () => {
+    setListPage(0)
     setSearch('')
     setStatusFilter('all')
     setDateFilter('week')
@@ -574,7 +674,6 @@ export default function VisitManagementContent({
 
   return (
     <div className="max-w-6xl mx-auto space-y-6">
-      {loadError ? <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">{loadError}</div> : null}
       {actionError ? <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">{actionError}</div> : null}
 
       <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
@@ -603,33 +702,42 @@ export default function VisitManagementContent({
         </div>
       </div>
 
-      {tab === 'all' ? (
+      {loadingMainTab ? (
+        <p role="status" className="text-sm text-gray-600">{tab === 'all' ? 'Loading visits…' : 'Loading caregiver requests…'}</p>
+      ) : loadError ? (
+        <div className="flex flex-wrap items-center gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
+          <p role="alert">{loadError}</p>
+          <Button variant="secondary" size="sm" type="button" onClick={() => startTabNavTransition(() => router.refresh())} disabled={tabNavPending}>
+            {tabNavPending ? 'Retrying…' : 'Retry'}
+          </Button>
+        </div>
+      ) : tab === 'all' ? (
         <>
-          <div className="rounded-xl border border-amber-100 bg-amber-50 px-4 py-3 text-sm text-amber-800 flex items-center justify-between gap-3">
+          {pendingCaregiverRequestTotal > 0 && <div className="rounded-xl border border-amber-100 bg-amber-50 px-4 py-3 text-sm text-amber-800 flex items-center justify-between gap-3">
             <span>
               {pendingCaregiverRequestTotal} caregiver request{pendingCaregiverRequestTotal === 1 ? '' : 's'} awaiting
               your review
             </span>
             <button type="button" onClick={() => goToVisitTab('requests')} className="text-amber-700 font-semibold hover:underline">Click to review</button>
-          </div>
+          </div>}
 
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2">
-              <Button variant="secondary" size="sm" type="button" icon={ChevronLeft} iconOnly aria-label="Previous week" onClick={() => setCalendarStartDate(date => addCalendarDays(date, -7))} />
+              <Button variant="secondary" size="sm" type="button" icon={ChevronLeft} iconOnly aria-label="Previous week" onClick={() => goToVisitWindow(addCalendarDays(calendarStartDate, -7), visitView)} />
               <span className="min-w-[155px] text-center text-sm font-semibold text-gray-800" aria-live="polite">{calendarRangeLabel(calendarStartDate)}</span>
-              <Button variant="secondary" size="sm" type="button" icon={ChevronRight} iconOnly aria-label="Next week" onClick={() => setCalendarStartDate(date => addCalendarDays(date, 7))} />
-              <Button variant="secondary" size="sm" type="button" onClick={() => setCalendarStartDate(todayPacificDate())}>Today</Button>
+              <Button variant="secondary" size="sm" type="button" icon={ChevronRight} iconOnly aria-label="Next week" onClick={() => goToVisitWindow(addCalendarDays(calendarStartDate, 7), visitView)} />
+              <Button variant="secondary" size="sm" type="button" onClick={() => goToVisitWindow(todayPacificDate(), visitView)}>Today</Button>
             </div>
             <Tabs variant="pill" items={[{ key: 'calendar', label: 'Calendar' }, { key: 'list', label: 'List' }]}
-              active={visitView} onChange={key => setVisitView(key as 'calendar' | 'list')} />
+              active={visitView} onChange={key => goToVisitWindow(calendarStartDate, key === 'list' ? 'list' : 'calendar')} />
           </div>
 
           <div className="bg-white border border-gray-200 rounded-xl p-3 flex flex-wrap gap-2 items-center">
             <div className="relative grow min-w-[220px]">
               <Search className="h-4 w-4 text-gray-400 absolute left-3 top-2.5" />
-              <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search by client, caregiver, or visit title..." className="w-full rounded-lg border border-gray-200 pl-9 pr-3 py-2 text-sm" />
+              <input value={search} maxLength={200} onChange={(e) => { setSearch(e.target.value); setListPage(0) }} aria-label="Search visits" placeholder="Search by client, caregiver, or visit title..." className="w-full rounded-lg border border-gray-200 pl-9 pr-3 py-2 text-sm" />
             </div>
-            <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="rounded-lg border border-gray-200 px-3 py-2 text-sm">
+            <select value={statusFilter} onChange={(e) => { setStatusFilter(e.target.value); setListPage(0) }} aria-label="Visit status" className="rounded-lg border border-gray-200 px-3 py-2 text-sm">
               <option value="all">All Statuses</option>
               <option value="scheduled">Scheduled</option>
               <option value="in_progress">In Progress</option>
@@ -639,7 +747,7 @@ export default function VisitManagementContent({
               <option value="on_hold">On Hold</option>
               <option value="unassigned">Unassigned</option>
             </select>
-            <select value={dateFilter} onChange={(e) => setDateFilter(e.target.value)} aria-label="Visit dates" className="rounded-lg border border-gray-200 px-3 py-2 text-sm">
+            <select value={dateFilter} onChange={(e) => { setDateFilter(e.target.value); setListPage(0) }} aria-label="Visit dates" className="rounded-lg border border-gray-200 px-3 py-2 text-sm">
               <option value="week">Selected Week</option>
               <option value="all">All Dates</option>
               <option value="today">Today</option>
@@ -647,23 +755,27 @@ export default function VisitManagementContent({
               <option value="upcoming">Upcoming</option>
               <option value="next7">Next 7 Days</option>
             </select>
-            <select value={clientFilter} onChange={(e) => setClientFilter(e.target.value)} className="rounded-lg border border-gray-200 px-3 py-2 text-sm">
+            <select value={clientFilter} onChange={(e) => { setClientFilter(e.target.value); setListPage(0) }} aria-label="Filter by client" className="rounded-lg border border-gray-200 px-3 py-2 text-sm">
               <option value="all">Client</option>
               {clientOptions.map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}
             </select>
-            <select value={caregiverFilter} onChange={(e) => setCaregiverFilter(e.target.value)} className="rounded-lg border border-gray-200 px-3 py-2 text-sm">
+            <select value={caregiverFilter} onChange={(e) => { setCaregiverFilter(e.target.value); setListPage(0) }} aria-label="Filter by caregiver" className="rounded-lg border border-gray-200 px-3 py-2 text-sm">
               <option value="all">Caregiver</option>
               <option value="none">No caregiver assigned</option>
               {caregiverOptions.map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}
             </select>
-            <select value={sortOrder} onChange={(e) => setSortOrder(e.target.value as 'oldest' | 'newest')} className="rounded-lg border border-gray-200 px-3 py-2 text-sm ml-auto">
+            <select value={sortOrder} onChange={(e) => { setSortOrder(e.target.value as 'oldest' | 'newest'); setListPage(0) }} aria-label="Visit sort order" className="rounded-lg border border-gray-200 px-3 py-2 text-sm ml-auto">
               <option value="oldest">Oldest first</option>
               <option value="newest">Newest first</option>
             </select>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="text-sm text-gray-600">Showing {visitView === 'calendar' ? calendarVisitCount : filteredAllVisits.length} of {allVisits.length} visits</p>
+            <p className="text-sm text-gray-600" role={loadingWindow || listLoading ? 'status' : undefined}>
+              {loadingWindow || listLoading ? 'Loading visits…' : visitView === 'calendar'
+                ? `${calendarMatchingCount} visit${calendarMatchingCount === 1 ? '' : 's'} this week`
+                : serverPagedVisits ? null : `Showing ${filteredAllVisits.length} of ${allVisits.length} visits`}
+            </p>
             {hasActiveFilters ? (
               <button
                 type="button"
@@ -675,8 +787,20 @@ export default function VisitManagementContent({
             ) : null}
           </div>
 
-          {visitView === 'calendar' ? (
-            <VisitWeeklyCalendar visits={filteredAllVisits} startDate={calendarStartDate} onOpenVisit={openVisitDetails} />
+          {loadingWindow || listLoading ? null : listError ? (
+            <div className="flex flex-wrap items-center gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
+              <p role="alert">{listError}</p>
+              <Button variant="secondary" size="sm" type="button" onClick={() => setListRetry(value => value + 1)}>Retry</Button>
+            </div>
+          ) : visitView === 'calendar' ? (
+            <>
+              <VisitWeeklyCalendar key={`${calendarStartDate}:${displayedListPage}`} visits={filteredAllVisits}
+                startDate={calendarStartDate} onOpenVisit={openVisitDetails} />
+              {serverPagedVisits && listTotal !== undefined && listTotal > VISIT_CALENDAR_PAGE_SIZE && (
+                <TablePagination page={displayedListPage} pageSize={VISIT_CALENDAR_PAGE_SIZE} totalCount={listTotal}
+                  onPageChange={setListPage} entityLabel="clients" />
+              )}
+            </>
           ) : (
           <div className="space-y-6">
             {groupedVisits.map((group) => {
@@ -719,6 +843,10 @@ export default function VisitManagementContent({
               )
             })}
             {groupedVisits.length === 0 ? <div className="rounded-xl border border-gray-200 bg-white p-10 text-center text-gray-500">No visits found for current filters.</div> : null}
+            {serverPagedVisits && listTotal !== undefined && listTotal > 0 && (
+              <TablePagination page={displayedListPage} pageSize={VISIT_LIST_PAGE_SIZE} totalCount={listTotal}
+                onPageChange={setListPage} entityLabel="visits" />
+            )}
           </div>
           )}
         </>
@@ -728,6 +856,7 @@ export default function VisitManagementContent({
             <button
               type="button"
               onClick={() => goToRequestsSubtab('assignment')}
+              aria-pressed={requestsSubtab === 'assignment'}
               className={`inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-md transition-all ${requestsSubtab === 'assignment' ? 'bg-white text-gray-900 shadow' : 'text-gray-600 hover:text-gray-900'}`}
             >
               {tabNavPending && tabLoadingKey === 'assignment' ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : null}
@@ -741,6 +870,7 @@ export default function VisitManagementContent({
             <button
               type="button"
               onClick={() => goToRequestsSubtab('unassignment')}
+              aria-pressed={requestsSubtab === 'unassignment'}
               className={`inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-md transition-all ${requestsSubtab === 'unassignment' ? 'bg-white text-gray-900 shadow' : 'text-gray-600 hover:text-gray-900'}`}
             >
               {tabNavPending && tabLoadingKey === 'unassignment' ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : null}
@@ -753,6 +883,7 @@ export default function VisitManagementContent({
             </button>
           </div>
 
+          {loadingRequestQueue ? <p role="status" className="text-sm text-gray-600">Loading caregiver requests…</p> : <>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-4">
             <div className="rounded-xl border border-amber-100 bg-amber-50/80 p-4 flex items-center gap-4 shadow-sm">
               <div className="rounded-full bg-amber-100 p-3 text-amber-700">
@@ -911,17 +1042,22 @@ export default function VisitManagementContent({
                           <span className="inline-flex items-center gap-1.5"><MapPin className="h-4 w-4 text-gray-400 shrink-0" aria-hidden />{visit.locationLabel}</span>
                         </div>
                       </div>
-                      <span className="shrink-0 rounded-full bg-orange-100 text-orange-800 text-xs font-semibold px-3 py-1">{visit.requests.length} caregiver{visit.requests.length === 1 ? '' : 's'} requested</span>
+                      <span className="shrink-0 rounded-full bg-orange-100 text-orange-800 text-xs font-semibold px-3 py-1">
+                        {visit.requests.length < visit.requestTotal
+                          ? `${visit.requests.length} of ${visit.requestTotal} requests on this page`
+                          : `${visit.requests.length} caregiver${visit.requests.length === 1 ? '' : 's'} requested`}
+                      </span>
                     </div>
                     <div className="divide-y divide-gray-100">
                       {visit.requests.map((req, index) => {
                         const rank = index + 1
-                        const isBest = rank === 1 && visit.requests.length > 1
+                        const completeGroup = visit.requests.length >= visit.requestTotal
+                        const isBest = completeGroup && rank === 1 && visit.requests.length > 1
                         return (
                           <div key={req.id} className="p-4 sm:p-5">
                             <div className="flex flex-col lg:flex-row gap-4">
                               <div className="flex gap-3 flex-1 min-w-0">
-                                <div className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-sm font-bold ${rank === 1 ? 'bg-amber-200 text-amber-900' : 'bg-gray-200 text-gray-700'}`}>#{rank}</div>
+                                {completeGroup && <div className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-sm font-bold ${rank === 1 ? 'bg-amber-200 text-amber-900' : 'bg-gray-200 text-gray-700'}`}>#{rank}</div>}
                                 <div className="min-w-0 flex-1 space-y-3">
                                   <div className="flex flex-wrap items-center gap-2">
                                     <span className="font-bold text-gray-900">{req.caregiverName}</span>
@@ -996,6 +1132,10 @@ export default function VisitManagementContent({
               </>
             )}
           </div>
+          {requestPage !== undefined && requestsSummary.pending > CAREGIVER_REQUEST_PAGE_SIZE && (
+            <TablePagination page={requestPage} pageSize={CAREGIVER_REQUEST_PAGE_SIZE} totalCount={requestsSummary.pending}
+              onPageChange={page => goToRequestsSubtab(requestsSubtab, page)} entityLabel="pending requests" />
+          )}
           {visibleResolved.length > 0 ? (
             <div className="rounded-xl border border-gray-200 bg-white shadow-sm overflow-hidden">
               <div className="flex items-center gap-2 px-4 py-3 border-b border-gray-100 bg-gray-50/80"><RefreshCw className="h-4 w-4 text-gray-500" aria-hidden /><h2 className="text-sm font-semibold text-gray-800">Recently Resolved</h2></div>
@@ -1009,6 +1149,7 @@ export default function VisitManagementContent({
               </ul>
             </div>
           ) : null}
+          </>}
         </>
       )}
 

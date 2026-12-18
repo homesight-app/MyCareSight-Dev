@@ -111,10 +111,7 @@ export function eligibleCaregiverCandidates(candidates: CaregiverMatchOption[]):
   )
 }
 
-/** Direct manager assignment permits unrecorded availability and skill overrides, but never a booking conflict. */
-export function isDirectAssignmentCandidate(candidate: CaregiverMatchOption): boolean {
-  return candidate.availability !== 'booked'
-}
+export { isDirectAssignmentCandidate } from '@/lib/caregiver-assignment-eligibility'
 
 function slotCoversVisit(
   slot: SlotInput,

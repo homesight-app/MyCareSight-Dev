@@ -4,6 +4,8 @@ import { z } from 'zod'
 import sql, { withActorContext } from '@/db'
 import { getSession } from '@/lib/auth'
 import { assertAgencyCapability } from '@/lib/feature-access'
+import { databaseTimestamp, type DatabaseTemporalValue } from '@/lib/database-date-contract'
+import type { VisitLocationExceptionReason } from '@/lib/visit-location-exceptions'
 import {
   caregiverClockSchema,
   caregiverTaskCompletionSchema,
@@ -32,6 +34,20 @@ type Visit = {
 }
 
 export type CaregiverVisitMutationResult = { ok?: true; error?: string }
+export type CaregiverClockResult =
+  | { ok: true; recordedAt: string; locationException: VisitLocationExceptionReason | null }
+  | { ok?: never; error: string }
+
+type ClockRecord = {
+  id: string
+  recorded_at: DatabaseTemporalValue | null
+  location_exception: VisitLocationExceptionReason | null
+}
+
+function clockResult(record: ClockRecord): CaregiverClockResult {
+  if (!record.recorded_at) throw new Error('Clock record has no time')
+  return { ok: true, recordedAt: databaseTimestamp(record.recorded_at), locationException: record.location_exception }
+}
 class AccessError extends Error {}
 
 function visitLifecycleStatus(visit: Visit) {
@@ -133,91 +149,98 @@ export async function withAuditedActiveCaregiverRead<T>(
   })
 }
 
-export async function clockInCaregiverVisit(input: unknown): Promise<CaregiverVisitMutationResult> {
+export async function clockInCaregiverVisit(input: unknown): Promise<CaregiverClockResult> {
   const parsed = caregiverClockSchema.safeParse(input)
   if (!parsed.success) return { error: parsed.error.issues[0]?.message ?? 'Invalid clock-in request.' }
   try {
     const userId = await sessionUserId()
-    await withActiveCaregiver(userId, async actor => {
+    return await withActiveCaregiver(userId, async actor => {
       const visit = await assignedVisit(actor, parsed.data.visitId)
+      const [existing] = await sql<ClockRecord[]>`
+        SELECT id,clock_in_time AS recorded_at,clock_in_location_exception AS location_exception
+        FROM public.visit_time_entries
+        WHERE scheduled_visit_id=${visit.id}::uuid FOR UPDATE`
+      if (existing?.recorded_at) {
+        await audit(actor,'visit_time_entries',existing.id,'READ',{
+          operation: 'clock_in_retry', scheduled_visit_id: visit.id,
+        })
+        return clockResult(existing)
+      }
       if (!canCaregiverStartVisit(visitLifecycleStatus(visit))) {
         throw new AccessError('This visit cannot be started in its current status.')
       }
-      const [existing] = await sql<{id:string;clock_in_time:string|null}[]>`
-        SELECT id,clock_in_time FROM public.visit_time_entries
-        WHERE scheduled_visit_id=${visit.id}::uuid FOR UPDATE`
-      let entryId = existing?.id
-      if (!existing) {
-        const [created] = await sql<{id:string}[]>`
+      const exception = parsed.data.locationException ?? null
+      const [recorded] = !existing
+        ? await sql<ClockRecord[]>`
           INSERT INTO public.visit_time_entries
             (agency_id,scheduled_visit_id,patient_id,caregiver_member_id,clock_in_time,
-             clock_in_latitude,clock_in_longitude,entry_status)
+             clock_in_latitude,clock_in_longitude,clock_in_location_exception,entry_status)
           VALUES (${visit.agency_id}::uuid,${visit.id}::uuid,${visit.patient_id}::uuid,
-            ${visit.caregiver_member_id}::uuid,now(),${parsed.data.latitude},${parsed.data.longitude},'pending_review')
-          RETURNING id`
-        if (!created) throw new Error('Clock-in did not create a time entry')
-        entryId = created.id
-      } else if (!existing.clock_in_time) {
-        const changed = await sql<{id:string}[]>`
+            ${visit.caregiver_member_id}::uuid,now(),${parsed.data.latitude},${parsed.data.longitude},${exception},'pending_review')
+          RETURNING id,clock_in_time AS recorded_at,clock_in_location_exception AS location_exception`
+        : await sql<ClockRecord[]>`
           UPDATE public.visit_time_entries SET clock_in_time=now(),
-            clock_in_latitude=${parsed.data.latitude},clock_in_longitude=${parsed.data.longitude},updated_at=now()
-          WHERE id=${existing.id}::uuid AND clock_in_time IS NULL RETURNING id`
-        if (changed.length !== 1) throw new AccessError('The visit changed; reload and retry.')
-      }
+            clock_in_latitude=${parsed.data.latitude},clock_in_longitude=${parsed.data.longitude},
+            clock_in_location_exception=${exception},updated_at=now()
+          WHERE id=${existing.id}::uuid AND clock_in_time IS NULL
+          RETURNING id,clock_in_time AS recorded_at,clock_in_location_exception AS location_exception`
+      if (!recorded) throw new AccessError('The visit changed; reload and retry.')
       await sql`UPDATE public.scheduled_visits SET status='in_progress',updated_at=now()
         WHERE id=${visit.id}::uuid`
-      await audit(actor,'visit_time_entries',entryId!,existing ? (existing.clock_in_time ? 'READ' : 'UPDATE') : 'INSERT',{
-        operation: existing?.clock_in_time ? 'clock_in_retry' : 'clock_in',
+      await audit(actor,'visit_time_entries',recorded.id,existing ? 'UPDATE' : 'INSERT',{
+        operation: 'clock_in',
         scheduled_visit_id: visit.id,
         geolocation_present: parsed.data.latitude !== null,
       })
+      return clockResult(recorded)
     })
-    return { ok: true }
   } catch (error) {
     return { error: publicError(error, 'Could not clock in.') }
   }
 }
 
-export async function clockOutCaregiverVisit(input: unknown): Promise<CaregiverVisitMutationResult> {
+export async function clockOutCaregiverVisit(input: unknown): Promise<CaregiverClockResult> {
   const parsed = caregiverClockSchema.safeParse(input)
   if (!parsed.success) return { error: parsed.error.issues[0]?.message ?? 'Invalid clock-out request.' }
   try {
     const userId = await sessionUserId()
-    await withActiveCaregiver(userId, async actor => {
+    return await withActiveCaregiver(userId, async actor => {
       const visit = await assignedVisit(actor, parsed.data.visitId)
       const visitStatus = visitLifecycleStatus(visit)
-      const [entry] = await sql<{id:string;clock_in_time:string|null;clock_out_time:string|null}[]>`
-        SELECT id,clock_in_time,clock_out_time FROM public.visit_time_entries
+      const [entry] = await sql<(ClockRecord & { clock_in_time: string | null })[]>`
+        SELECT id,clock_in_time,clock_out_time AS recorded_at,clock_out_location_exception AS location_exception
+        FROM public.visit_time_entries
         WHERE scheduled_visit_id=${visit.id}::uuid FOR UPDATE`
       if (!entry?.clock_in_time) throw new AccessError('Clock in before clocking out.')
-      if (entry.clock_out_time) {
+      if (entry.recorded_at) {
         await audit(actor,'visit_time_entries',entry.id,'READ',{
           operation:'clock_out_retry',scheduled_visit_id:visit.id,
         })
-        return
+        return clockResult(entry)
       }
       if (!canCaregiverEditVisitExecution(visitStatus)) {
         throw new AccessError('This visit cannot be completed in its current status.')
       }
-      const changed = await sql<{id:string}[]>`
+      const [recorded] = await sql<ClockRecord[]>`
         UPDATE public.visit_time_entries SET
           clock_out_time=now(),
           clock_out_latitude=${parsed.data.latitude},
           clock_out_longitude=${parsed.data.longitude},
+          clock_out_location_exception=${parsed.data.locationException ?? null},
           actual_hours=round((extract(epoch FROM (now()-clock_in_time))/3600.0)::numeric,2),
           billable_hours=coalesce(billable_hours,round((extract(epoch FROM (now()-clock_in_time))/3600.0)::numeric,2)),
           updated_at=now()
         WHERE id=${entry.id}::uuid AND clock_out_time IS NULL
-        RETURNING id`
-      if (changed.length !== 1) throw new AccessError('The visit changed; reload and retry.')
+        RETURNING id,clock_out_time AS recorded_at,clock_out_location_exception AS location_exception`
+      if (!recorded) throw new AccessError('The visit changed; reload and retry.')
       await sql`UPDATE public.scheduled_visits SET status='completed',updated_at=now()
         WHERE id=${visit.id}::uuid`
       await audit(actor,'visit_time_entries',entry.id,'UPDATE',{
         operation:'clock_out',scheduled_visit_id:visit.id,
         geolocation_present:parsed.data.latitude !== null,
       })
+      return clockResult(recorded)
     })
-    return { ok: true }
   } catch (error) {
     return { error: publicError(error, 'Could not clock out.') }
   }

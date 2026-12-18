@@ -39,6 +39,7 @@ export const scheduleUpdateSchema = z.object({
   type: z.string().trim().max(200).nullable().optional(), caregiver_id: uuid.nullable().optional(),
   contract_id: uuid.nullable().optional(), service_type: z.enum(['non_skilled','skilled']).nullable().optional(),
   notes: text, status_reason: text,
+  patient_address_id: uuid.nullable().optional(),
   adl_codes: z.array(z.string().trim().min(1).max(300)).max(100).optional(),
   is_recurring: z.boolean().optional(), repeat_frequency: z.string().trim().max(80).nullable().optional(),
   days_of_week: z.array(z.number().int().min(0).max(6)).max(7).nullable().optional(),
@@ -52,6 +53,8 @@ export const recurringScheduleUpdateSchema = z.object({
   seed_schedule_id: uuid,
   scope: z.enum(['this_visit','this_and_future','all_in_series','weekday_in_series']),
   apply_from_date: date.nullable().optional(),
+  end_day_offset: z.number().int().min(0).max(7).optional(),
+  confirm_refill_template: z.boolean().optional(),
   patch: scheduleUpdateSchema,
 }).strict()
 

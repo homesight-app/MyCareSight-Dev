@@ -2,6 +2,7 @@ import sql from '@/db'
 import type { ScheduleRow } from '@/lib/supabase/query/schedules'
 import { patientFullName } from '@/lib/patient-name'
 import { visitStatusFromScheduleRow } from '@/lib/visit-status'
+import { caregiverVisitLocation } from '@/lib/visit-location-label'
 import { decodeVisitTaskCodes, extractVisitTaskToken, isUuidToken } from '@/lib/visit-task-codes'
 import {
   type CaregiverVisitStatus,
@@ -149,7 +150,7 @@ export async function fetchCaregiverCareVisitsData(
 
   const taskNameById = await buildTaskNameByIdForSchedules(ownedRows)
 
-  type TaskAggRow = { scheduled_visit_id: string; completed_at: string | null }
+  type TaskAggRow = { scheduled_visit_id: string; completed: number; total: number }
   type VteRow = {
     scheduled_visit_id: string
     caregiver_notes: string | null
@@ -196,9 +197,11 @@ export async function fetchCaregiverCareVisitsData(
       : Promise.resolve([] as UnassignmentRequestRow[]),
     ownedScheduleIds.length
       ? sql<TaskAggRow[]>`
-          SELECT scheduled_visit_id, completed_at
+          SELECT scheduled_visit_id, count(*)::int AS total,
+                 count(completed_at)::int AS completed
           FROM scheduled_visit_tasks
           WHERE scheduled_visit_id = ANY(${ownedScheduleIds}::uuid[])
+          GROUP BY scheduled_visit_id
         `
       : Promise.resolve([] as TaskAggRow[]),
     ownedScheduleIds.length
@@ -229,15 +232,7 @@ export async function fetchCaregiverCareVisitsData(
     if (r.status === 'pending') pendingUnassignmentBySchedule.set(r.schedule_id, r.id)
   }
 
-  const taskCountByVisit = new Map<string, { completed: number; total: number }>()
-  for (const tr of taskAggRows) {
-    const vid = String(tr.scheduled_visit_id ?? '')
-    if (!vid) continue
-    const cur = taskCountByVisit.get(vid) ?? { completed: 0, total: 0 }
-    cur.total += 1
-    if (tr.completed_at) cur.completed += 1
-    taskCountByVisit.set(vid, cur)
-  }
+  const taskCountByVisit = new Map(taskAggRows.map((row) => [row.scheduled_visit_id, row]))
 
   const activeClockInVisitIds = new Set<string>()
   const clockedOutVisitIds = new Set<string>()
@@ -255,7 +250,7 @@ export async function fetchCaregiverCareVisitsData(
     .map((row) => {
       const isMine = row.caregiver_id === caregiverMemberId
       const patient = patientById.get(row.patient_id)
-      const locationShort = [patient?.city?.trim(), patient?.state?.trim()].filter(Boolean).join(', ') || '-'
+      const location = caregiverVisitLocation(row, patient)
       const pending = pendingRequestBySchedule.get(row.id)
       const shiftOffer = offerBySchedule.get(row.id)
       const adlTasks = decodeVisitTaskCodes(row.adl_codes, taskNameById)
@@ -267,8 +262,7 @@ export async function fetchCaregiverCareVisitsData(
       const hasVisitNote = isMine && !!(cgNotes || schedNotes)
       const disclosed = caregiverVisitDisclosure(isMine, {
         clientName: patient ? patientFullName(patient as { first_name: string; last_name: string }) : 'Client',
-        locationLine: patient?.street_address?.trim() || '-',
-        locationShort,
+        ...location,
         adlTasks,
         notes: row.notes,
       })

@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
+import { toast } from 'sonner'
 import {
   ArrowLeft,
   Calendar,
@@ -19,6 +20,7 @@ import Modal from '@/components/Modal'
 import Button from '@/components/ui/PrimaryButton'
 import Tabs from '@/components/ui/Tabs'
 import { formatVisitTimeRangeLabel } from '@/lib/visit-time-display'
+import { visitLocationExceptionLabels, type VisitLocationExceptionReason } from '@/lib/visit-location-exceptions'
 import {
   caregiverClockInAction,
   caregiverClockOutAction,
@@ -53,12 +55,22 @@ function parseScheduledMinutes(durationLabel: string): number | null {
   return Number.isFinite(n) ? n : null
 }
 
-function readGeoPosition(): Promise<{ lat: number; lng: number } | null> {
-  if (typeof navigator === 'undefined' || !navigator.geolocation) return Promise.resolve(null)
+type ClockLocation =
+  | { latitude: number; longitude: number; exception?: never }
+  | { latitude: null; longitude: null; exception: VisitLocationExceptionReason }
+
+function readGeoPosition(): Promise<ClockLocation> {
+  if (typeof navigator === 'undefined' || !navigator.geolocation) {
+    return Promise.resolve({ latitude: null, longitude: null, exception: 'unsupported' })
+  }
   return new Promise((resolve) => {
     navigator.geolocation.getCurrentPosition(
-      (pos) => resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude }),
-      () => resolve(null),
+      (pos) => resolve({ latitude: pos.coords.latitude, longitude: pos.coords.longitude }),
+      ({ code }) => resolve({
+        latitude: null,
+        longitude: null,
+        exception: code === 1 ? 'permission_denied' : code === 3 ? 'timed_out' : 'position_unavailable',
+      }),
       { enableHighAccuracy: true, timeout: 20000, maximumAge: 0 }
     )
   })
@@ -74,6 +86,8 @@ export default function CaregiverVisitExecutionContent({ initial }: Props) {
   const [tab, setTab] = useState<TabId>('tasks')
   const [clockModalOpen, setClockModalOpen] = useState(false)
   const [clockModalMode, setClockModalMode] = useState<'in' | 'out'>('in')
+  const [locationException, setLocationException] = useState<VisitLocationExceptionReason | null>(null)
+  const [clockError, setClockError] = useState<string | null>(null)
   const [tasks, setTasks] = useState(initial.tasks)
   const [notesDraft, setNotesDraft] = useState(initial.caregiverNotes ?? '')
   /** Last saved text (server or optimistic after save); used to disable Save when unchanged. */
@@ -88,7 +102,7 @@ export default function CaregiverVisitExecutionContent({ initial }: Props) {
     // Preserve active local clock-in state if server refresh returns a stale payload.
     setClockInAt((prev) => (prev && !clockOutAt && !initial.clockInAt ? prev : initial.clockInAt))
     setClockOutAt((prev) => (prev && !initial.clockOutAt ? prev : initial.clockOutAt))
-    setStatusLabel((prev) => (prev === 'In Progress' && initial.statusLabel !== 'Completed' ? prev : initial.statusLabel))
+    setStatusLabel((prev) => (prev === 'In Progress' && initial.statusLabel === 'Not Started' ? prev : initial.statusLabel))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initial])
 
@@ -104,7 +118,7 @@ export default function CaregiverVisitExecutionContent({ initial }: Props) {
 
   const notesDirty = notesDraft.trim() !== committedNotes.trim()
 
-  const clockedIn = !!clockInAt && !clockOutAt
+  const clockedIn = !!clockInAt && !clockOutAt && initial.canExecute
 
   useEffect(() => {
     if (!clockedIn || !clockInAt) return
@@ -143,53 +157,49 @@ export default function CaregiverVisitExecutionContent({ initial }: Props) {
   const completedCount = useMemo(() => tasks.filter((t) => t.completed).length, [tasks])
   const totalCount = tasks.length
 
-  const openClockInModal = () => {
+  const openClockModal = (mode: 'in' | 'out') => {
     setError(null)
-    setClockModalMode('in')
+    setClockError(null)
+    setLocationException(null)
+    setClockModalMode(mode)
     setClockModalOpen(true)
   }
 
-  const openClockOutModal = () => {
-    setError(null)
-    setClockModalMode('out')
-    setClockModalOpen(true)
-  }
-
-  const runClockConfirm = () => {
-    setError(null)
+  const runClockConfirm = (confirmedException?: VisitLocationExceptionReason) => {
+    setClockError(null)
     startClockTransition(async () => {
-      const geo = await readGeoPosition()
-      const lat = geo?.lat ?? null
-      const lng = geo?.lng ?? null
-
-      if (clockModalMode === 'in') {
-        const res = await caregiverClockInAction(initial.visitId, lat, lng)
-        if (res.error) {
-          setError(res.error)
+      try {
+        const location: ClockLocation = confirmedException
+          ? { latitude: null, longitude: null, exception: confirmedException }
+          : await readGeoPosition()
+        if (location.exception && !confirmedException) {
+          setLocationException(location.exception)
           return
         }
-        setClockInAt(new Date().toISOString())
-        setStatusLabel('In Progress')
-        setClockModalOpen(false)
-        try {
-          sessionStorage.setItem(MY_CARE_VISITS_TAB_STORAGE_KEY, 'in_progress')
-        } catch {
-          /* ignore */
-        }
-        // Do not refresh immediately here; local clock/timer is source of truth while visit is active.
-        // A refresh can momentarily hydrate stale cached data and interrupt the live timer UX.
-        return
-      }
 
-      const res = await caregiverClockOutAction(initial.visitId, lat, lng)
-      if (res.error) {
-        setError(res.error)
-        return
+        const clockAction = clockModalMode === 'in' ? caregiverClockInAction : caregiverClockOutAction
+        const result = await clockAction(initial.visitId, location.latitude, location.longitude, location.exception)
+        if (!result.ok) {
+          setClockError(result.error ?? 'Unable to record the time. Try again.')
+          return
+        }
+
+        setClockModalOpen(false)
+        if (result.locationException) {
+          toast.success(`${clockModalMode === 'in' ? 'Clock-in' : 'Clock-out'} recorded without location. A manager can review it.`)
+        }
+        if (clockModalMode === 'in') {
+          setClockInAt(result.recordedAt)
+          setStatusLabel('In Progress')
+          try { sessionStorage.setItem(MY_CARE_VISITS_TAB_STORAGE_KEY, 'in_progress') } catch { /* Storage is optional. */ }
+          return
+        }
+        setClockOutAt(result.recordedAt)
+        setStatusLabel('Completed')
+        router.refresh()
+      } catch {
+        setClockError('Unable to record the time. Check your connection and try again.')
       }
-      setClockOutAt(new Date().toISOString())
-      setStatusLabel('Completed')
-      setClockModalOpen(false)
-      router.refresh()
     })
   }
 
@@ -258,30 +268,28 @@ export default function CaregiverVisitExecutionContent({ initial }: Props) {
         title={clockModalMode === 'in' ? 'Clock In to Visit' : 'Clock Out of Visit'}
         subtitle={
           clockModalMode === 'in'
-            ? 'This will record your arrival time and location for EVV (Electronic Visit Verification).'
-            : 'This will record your departure time and location and complete the visit.'
+            ? 'This will record your arrival time for Electronic Visit Verification (EVV).'
+            : 'This will record your departure time and complete the visit.'
         }
       >
         <div className="space-y-4">
-          {clockModalMode === 'in' ? (
-            <div className="flex gap-3 rounded-xl border border-sky-200 bg-sky-50 px-4 py-3 text-sm text-sky-900">
-              <Navigation className="h-5 w-5 shrink-0 text-sky-600 mt-0.5" aria-hidden />
-              <div>
-                <div className="font-semibold text-sky-800">Location Services</div>
-                <p className="mt-1 text-sky-900/90">
-                  Your GPS location will be recorded to verify you are at the client&apos;s address.
-                </p>
-              </div>
+          {locationException ? (
+            <div role="status" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+              <p className="font-semibold">{visitLocationExceptionLabels[locationException]}</p>
+              <p className="mt-1">Try getting your location again, or record the time with this reason for manager review.</p>
             </div>
           ) : (
             <div className="flex gap-3 rounded-xl border border-sky-200 bg-sky-50 px-4 py-3 text-sm text-sky-900">
               <Navigation className="h-5 w-5 shrink-0 text-sky-600 mt-0.5" aria-hidden />
               <div>
                 <div className="font-semibold text-sky-800">Location Services</div>
-                <p className="mt-1 text-sky-900/90">Your GPS location will be recorded for EVV at clock out.</p>
+                <p className="mt-1 text-sky-900/90">
+                  Allow location access when prompted to include it with your {clockModalMode === 'in' ? 'clock-in' : 'clock-out'} time.
+                </p>
               </div>
             </div>
           )}
+          {clockError && <p role="alert" className="text-sm text-red-700">{clockError}</p>}
           <div className="flex flex-col-reverse gap-2 border-t border-gray-100 pt-4 sm:flex-row sm:justify-end">
             <Button
               variant="secondary"
@@ -291,14 +299,17 @@ export default function CaregiverVisitExecutionContent({ initial }: Props) {
             >
               Cancel
             </Button>
+            {locationException && <Button type="button" variant="secondary" disabled={clockPending} onClick={() => runClockConfirm(locationException)}>
+              Record Without Location
+            </Button>}
             <Button
               variant="primary"
               type="button"
-              onClick={runClockConfirm}
+              onClick={() => runClockConfirm()}
               disabled={clockPending}
               icon={LogIn}
             >
-              {clockModalMode === 'in' ? 'Confirm Clock In' : 'Confirm Clock Out'}
+              {clockPending ? 'Working…' : locationException ? 'Retry Location' : clockModalMode === 'in' ? 'Confirm Clock In' : 'Confirm Clock Out'}
             </Button>
           </div>
         </div>
@@ -336,7 +347,7 @@ export default function CaregiverVisitExecutionContent({ initial }: Props) {
               <Button
                 variant="primary"
                 type="button"
-                onClick={openClockOutModal}
+                onClick={() => openClockModal('out')}
                 disabled={clockPending}
                 icon={LogIn}
               >
@@ -346,7 +357,7 @@ export default function CaregiverVisitExecutionContent({ initial }: Props) {
               <Button
                 variant="primary"
                 type="button"
-                onClick={openClockInModal}
+                onClick={() => openClockModal('in')}
                 disabled={clockPending}
                 icon={LogIn}
               >
@@ -409,7 +420,7 @@ export default function CaregiverVisitExecutionContent({ initial }: Props) {
           </span>
           <span className="inline-flex items-center gap-1.5">
             <MapPin className="h-4 w-4 text-gray-400" aria-hidden />
-            {initial.locationLine !== '-' ? initial.locationLine : initial.locationShort}
+            {initial.locationLine !== '-' ? initial.locationLine : initial.locationShort !== '-' ? initial.locationShort : 'Visit address unavailable'}
           </span>
         </div>
         <div className="text-sm font-medium text-gray-900">
@@ -444,6 +455,9 @@ export default function CaregiverVisitExecutionContent({ initial }: Props) {
                   />
                   <div className="min-w-0 flex-1">
                     <div className="font-semibold text-gray-900">{task.name}</div>
+                    {task.instructions && (
+                      <p className="mt-1 whitespace-pre-wrap break-words text-sm text-gray-700">{task.instructions}</p>
+                    )}
                     <div className="mt-2 flex flex-wrap gap-1.5">
                       {task.tags.map((tag) => (
                         <span
@@ -464,7 +478,7 @@ export default function CaregiverVisitExecutionContent({ initial }: Props) {
               </div>
             ))
           )}
-          {!clockedIn && tasks.length > 0 ? (
+          {!clockedIn && initial.canExecute && !visitDone && tasks.length > 0 ? (
             <p className="text-sm text-gray-500">Clock in to check off completed tasks.</p>
           ) : null}
         </div>
@@ -479,18 +493,18 @@ export default function CaregiverVisitExecutionContent({ initial }: Props) {
               value={notesDraft}
               onChange={(e) => setNotesDraft(e.target.value)}
               rows={8}
-              disabled={!clockInAt}
+              disabled={!clockedIn || visitDone}
               placeholder="Document your visit, any observations, or important information..."
               className="w-full rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-sm text-gray-900 placeholder:text-gray-400 focus:border-blue-400 focus:outline-none focus:ring-2 focus:ring-blue-100 disabled:opacity-60"
             />
-            {!clockInAt ? <p className="mt-2 text-sm text-gray-500">Clock in to add visit notes.</p> : null}
+            {!clockedIn && initial.canExecute && !visitDone ? <p className="mt-2 text-sm text-gray-500">Clock in to add visit notes.</p> : null}
           </div>
           <div className="flex justify-end">
             <Button
               variant="primary"
               type="button"
               onClick={saveNotes}
-              disabled={notesSavePending || !clockInAt || !notesDirty}
+              disabled={notesSavePending || !clockedIn || visitDone || !notesDirty}
             >
               Save notes
             </Button>

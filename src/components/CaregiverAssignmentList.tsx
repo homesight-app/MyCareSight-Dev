@@ -3,7 +3,8 @@
 import { useState } from 'react'
 import Link from 'next/link'
 import { Check, ChevronDown, ChevronUp, Clock, X, MapPin, Phone, Search, SquareArrowOutUpRight, Loader2 } from 'lucide-react'
-import { isDirectAssignmentCandidate, type CaregiverMatchOption, type CaregiverAvailabilityStatus } from '@/lib/caregiver-matching'
+import { isDirectAssignmentCandidate } from '@/lib/caregiver-assignment-eligibility'
+import type { CaregiverMatchOption, CaregiverAvailabilityStatus } from '@/lib/caregiver-matching'
 import Button from '@/components/ui/PrimaryButton'
 
 type CaregiverCandidateFilter = 'eligible' | 'all' | 'available' | 'booked' | 'blocked'

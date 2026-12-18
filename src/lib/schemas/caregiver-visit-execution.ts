@@ -1,18 +1,15 @@
 import { z } from 'zod'
-
-const coordinatePair = z.object({
-  latitude: z.number().finite().min(-90).max(90).nullable(),
-  longitude: z.number().finite().min(-180).max(180).nullable(),
-}).strict().refine(value => (value.latitude === null) === (value.longitude === null), {
-  message: 'Latitude and longitude must be provided together',
-})
+import { visitLocationExceptionReasons } from '@/lib/visit-location-exceptions'
 
 export const caregiverClockSchema = z.object({
   visitId: z.uuid(),
-  latitude: coordinatePair.shape.latitude,
-  longitude: coordinatePair.shape.longitude,
+  latitude: z.number().finite().min(-90).max(90).nullable(),
+  longitude: z.number().finite().min(-180).max(180).nullable(),
+  locationException: z.enum(visitLocationExceptionReasons).nullish(),
 }).strict().refine(value => (value.latitude === null) === (value.longitude === null), {
-  message: 'Latitude and longitude must be provided together',
+  message: 'Latitude and longitude must be provided together.',
+}).refine(value => (value.latitude === null) === Boolean(value.locationException), {
+  message: 'Provide your location or confirm a reason for recording time without it.',
 })
 
 export const caregiverTaskCompletionSchema = z.object({

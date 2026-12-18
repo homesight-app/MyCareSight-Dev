@@ -4,6 +4,7 @@ import { useState } from 'react'
 import { CalendarDays, Clock3, Loader2, MapPin, Pencil, UserRound } from 'lucide-react'
 import Tabs from '@/components/ui/Tabs'
 import InternalNotesPanel from '@/components/InternalNotesPanel'
+import VisitTasksPanel from '@/components/VisitTasksPanel'
 import type { AllVisitCardDTO } from '@/lib/visit-all-visits-dashboard'
 import type { VisitCorrectionHistoryItem } from '@/lib/repositories/visit-corrections'
 import type { VisitStatus } from '@/lib/visit-status'
@@ -55,6 +56,7 @@ export default function VisitDetailsPanel({
   onEditStatus, onEditCaregiver, onEditSchedule, onEditLocation, onEditTime,
 }: Props) {
   const [activeTab, setActiveTab] = useState<VisitDetailsTab>('overview')
+  const [openedTasks, setOpenedTasks] = useState(false)
   const taskLabel = visit.adlTasks.join(', ') || 'No care tasks listed'
   const statusClass = statusPresentation(visit.status)
   const status = <span className={`inline-flex items-center gap-1.5 rounded-full px-2 py-1 text-xs font-medium before:h-1.5 before:w-1.5 before:rounded-full ${statusClass}`}>{displayStatus(visit)}</span>
@@ -83,6 +85,7 @@ export default function VisitDetailsPanel({
       <Tabs variant="underline" active={activeTab} onChange={key => {
         const nextTab = key as VisitDetailsTab
         setActiveTab(nextTab)
+        if (nextTab === 'tasks') setOpenedTasks(true)
         onTabChange?.(nextTab)
       }}
         items={[
@@ -111,8 +114,9 @@ export default function VisitDetailsPanel({
         </dl>
       </div> : null}
 
-      {activeTab === 'tasks' ? <div role="tabpanel" aria-label="Tasks">
-        {visit.adlTasks.length ? <ul className="space-y-2">{visit.adlTasks.map((task, index) => <li key={`${index}:${task}`} className="rounded-lg border border-gray-200 px-3 py-2 text-sm text-gray-800">{task}</li>)}</ul>
+      {openedTasks ? <div role="tabpanel" aria-label="Tasks" hidden={activeTab !== 'tasks'}>
+        {canEdit ? <VisitTasksPanel key={visit.id} visitId={visit.id} />
+          : visit.adlTasks.length ? <ul className="space-y-2">{visit.adlTasks.map((task, index) => <li key={`${index}:${task}`} className="rounded-lg border border-gray-200 px-3 py-2 text-sm text-gray-800">{task}</li>)}</ul>
           : <p className="text-sm text-gray-500">No care tasks listed.</p>}
       </div> : null}
 

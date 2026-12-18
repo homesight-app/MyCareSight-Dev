@@ -9,7 +9,6 @@ import { getApplicationById } from '@/lib/supabase/query/applications'
 import { getApplicationPlaybookItems } from '@/lib/supabase/query/playbooks'
 import { getScheduledVisitsAsScheduleRowsForAgencyAndDateRange } from '@/lib/supabase/query/schedules'
 import { mapInsertedPatientToListPatient } from '@/lib/map-inserted-patient-to-list-row'
-import { normalizeTimeBillingVisitRow } from '@/lib/time-billing-date-contract'
 
 jest.mock('@/db', () => ({ __esModule: true, default: jest.fn() }))
 
@@ -203,25 +202,6 @@ describe('date query boundaries', () => {
       end_date: '2026-10-07',
       created_at: '2026-10-01T18:00:00.000Z',
       updated_at: '2026-10-07T18:00:00.000Z',
-    })
-  })
-
-  it('serializes completed-visit dates before the time-billing client renders them', () => {
-    const result = normalizeTimeBillingVisitRow({
-      id: 'synthetic-visit',
-      patient_id: 'synthetic-patient',
-      caregiver_member_id: 'synthetic-caregiver',
-      visit_date: new Date('2026-10-08T00:00:00.000Z'),
-      scheduled_start_time: '09:00:00',
-      scheduled_end_time: '11:00:00',
-      scheduled_end_date: new Date('2026-10-08T00:00:00.000Z'),
-      service_type: 'non_skilled',
-      mileage_miles: 4.5,
-    })
-
-    expect(result).toMatchObject({
-      visit_date: '2026-10-08',
-      scheduled_end_date: '2026-10-08',
     })
   })
 

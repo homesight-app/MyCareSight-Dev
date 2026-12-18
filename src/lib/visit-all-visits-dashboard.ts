@@ -2,7 +2,9 @@ import sql from '@/db'
 import * as q from '@/lib/supabase/query'
 import type { ScheduleRow } from '@/lib/supabase/query/schedules'
 import { patientFullName } from '@/lib/patient-name'
-import { managerGetSchedulesByAgencyAndRange } from '@/lib/repositories/manager-scheduling'
+import { selectCareVisitCalendarPage, selectCareVisitListPage } from '@/lib/repositories/care-visit-list'
+import { withCareOperationsManager } from '@/lib/repositories/visit-financial-reads'
+import { visitListQuerySchema } from '@/lib/schemas/visit-list'
 import { visitStatusFromScheduleRow, visitStatusLabel, type VisitStatus } from '@/lib/visit-status'
 import { decodeVisitTaskCodes, extractVisitTaskToken, isUuidToken } from '@/lib/visit-task-codes'
 import { visitLocationLabel } from '@/lib/visit-location-label'
@@ -50,10 +52,11 @@ export type AllVisitCardDTO = {
   } | null
 }
 
-export type AllVisitsDashboardDTO = {
+export type VisitListPageDTO = {
   allVisits: AllVisitCardDTO[]
-  allClients: Array<{ id: string; name: string }>
-  allCaregivers: Array<{ id: string; name: string }>
+  page: number
+  totalCount: number
+  visitCount?: number
 }
 
 type PatientRow = {
@@ -62,15 +65,7 @@ type PatientRow = {
   last_name?: string | null
 }
 
-type StaffRow = {
-  id: string
-  first_name?: string | null
-  last_name?: string | null
-  zip_code?: string | null
-  skills?: string[] | null
-  role?: string | null
-  job_title?: string | null
-}
+type NameRow = { id: string; first_name: string | null; last_name: string | null }
 
 function formatScheduleDate(isoDate: string): string {
   const d = new Date(`${isoDate}T12:00:00`)
@@ -102,45 +97,75 @@ function typeLabel(s: ScheduleRow): string {
   return t || 'Routine'
 }
 
-export async function fetchAllVisitsDashboardData(agencyId: string | null): Promise<AllVisitsDashboardDTO> {
-  type MinRow = { id: string; first_name: string | null; last_name: string | null }
-  if (!agencyId) return { allVisits: [], allClients: [], allCaregivers: [] }
-
-  const { startDate, endDate } = q.getDefaultScheduledVisitBulkDateRange()
-
-  const [visitsRes, allPatientsData, allStaffDataAll] = await Promise.all([
-    managerGetSchedulesByAgencyAndRange(agencyId, startDate, endDate),
-    sql<MinRow[]>`
+async function fetchVisitFilterOptions(agencyId: string) {
+  const [patients, caregivers] = await Promise.all([
+    sql<NameRow[]>`
       SELECT id, first_name, last_name
       FROM patients
-      WHERE agency_id = ${agencyId}
-      ORDER BY last_name ASC
+      WHERE agency_id = ${agencyId}::uuid
+      ORDER BY last_name, first_name, id
     `,
-    sql<MinRow[]>`
+    sql<NameRow[]>`
       SELECT id, first_name, last_name
       FROM caregiver_members
-      WHERE agency_id = ${agencyId}
-      ORDER BY first_name ASC
+      WHERE agency_id = ${agencyId}::uuid
+      ORDER BY first_name, last_name, id
     `,
   ])
+  return {
+    allClients: patients.map(p => ({
+      id: p.id,
+      name: patientFullName({ first_name: p.first_name ?? '', last_name: p.last_name ?? '' }),
+    })),
+    allCaregivers: caregivers.map(c => ({ id: c.id, name: [c.first_name, c.last_name].filter(Boolean).join(' ') || 'Caregiver' })),
+  }
+}
 
-  const schedules = (visitsRes.error ? [] : (visitsRes.data ?? [])) as ScheduleRow[]
-  const allClients = allPatientsData.map((p) => ({
-    id: p.id,
-    name: patientFullName({ first_name: p.first_name ?? '', last_name: p.last_name ?? '' }),
-  }))
-  const allCaregivers = allStaffDataAll.map((s) => ({
-    id: s.id,
-    name: [s.first_name, s.last_name].filter(Boolean).join(' ') || 'Caregiver',
-  }))
-  if (schedules.length === 0) return { allVisits: [], allClients, allCaregivers }
+export async function fetchVisitListPage(input: unknown, includeFilterOptions = false, view: 'calendar' | 'list' = 'list') {
+  const query = visitListQuerySchema.safeParse(input)
+  if (!query.success) return { data: null, error: 'Check the visit filters and try again.' }
+  try {
+    const data = await withCareOperationsManager(async actor => {
+      const selectPage = view === 'calendar' ? selectCareVisitCalendarPage : selectCareVisitListPage
+      const [page, filterOptions] = await Promise.all([
+        selectPage(actor.agencyId, query.data),
+        includeFilterOptions ? fetchVisitFilterOptions(actor.agencyId) : null,
+      ])
+      const result = await q.getScheduledVisitsByIdsAsScheduleRows(page.ids)
+      if (result.error) throw result.error
+      const byId = new Map((result.data ?? []).map(visit => [visit.id, visit]))
+      const schedules = page.ids.flatMap(id => byId.get(id) ?? [])
+      const caregiverIds = [...new Set(schedules.flatMap(visit => visit.caregiver_id ?? []))]
+      const caregivers = filterOptions?.allCaregivers ?? (caregiverIds.length ? (await sql<NameRow[]>`
+        SELECT id, first_name, last_name FROM public.caregiver_members
+        WHERE agency_id = ${actor.agencyId}::uuid AND id = ANY(${caregiverIds}::uuid[])
+      `).map(c => ({ id: c.id, name: [c.first_name, c.last_name].filter(Boolean).join(' ') })) : [])
+      const allVisits = await buildVisitCards(actor.agencyId, schedules, caregivers)
+      await sql`INSERT INTO public.audit_log(agency_id,table_name,record_id,action,performed_by_user_id,details)
+        VALUES(${actor.agencyId}::uuid,'scheduled_visits',NULL,'READ',${actor.id}::uuid,
+          ${JSON.stringify({ operation: view === 'calendar' ? 'read_agency_calendar_page' : 'read_agency_visit_page', result_count: allVisits.length })}::jsonb)`
+      const visitCount = 'visitCount' in page && typeof page.visitCount === 'number' ? page.visitCount : page.totalCount
+      return { allVisits, page: page.page, totalCount: page.totalCount, visitCount, filterOptions }
+    })
+    return { data, error: null }
+  } catch {
+    return { data: null, error: 'Unable to load visits.' }
+  }
+}
+
+async function buildVisitCards(
+  agencyId: string,
+  schedules: ScheduleRow[],
+  caregivers: Array<{ id: string; name: string }>
+): Promise<AllVisitCardDTO[]> {
+  if (schedules.length === 0) return []
 
   const patientIds = Array.from(new Set(schedules.map((s) => s.patient_id)))
   const visitIds = schedules.map(schedule => schedule.id)
   const [patientsData, reqResult, offerRows, correctionRows] = await Promise.all([
     sql<PatientRow[]>`
       SELECT id, first_name, last_name
-      FROM patients WHERE id = ANY(${patientIds}::uuid[])
+      FROM patients WHERE agency_id = ${agencyId}::uuid AND id = ANY(${patientIds}::uuid[])
     `,
     q.getCaregiverRequirementsByPatientIds(patientIds),
     sql<{
@@ -172,8 +197,7 @@ export async function fetchAllVisitsDashboardData(agencyId: string | null): Prom
   ])
 
   const patientById = new Map(patientsData.map((p) => [p.id, p]))
-  type MinStaffRow = { id: string; first_name?: string | null; last_name?: string | null }
-  const staffById = new Map<string, MinStaffRow>(allStaffDataAll.map((s) => [s.id, s]))
+  const staffById = new Map(caregivers.map(caregiver => [caregiver.id, caregiver.name]))
 
   const requirementsByPatient = new Map<string, { required: string[]; preferred: string[] }>()
   for (const row of reqResult.data ?? []) {
@@ -216,7 +240,7 @@ export async function fetchAllVisitsDashboardData(agencyId: string | null): Prom
     }
   }
 
-  const allVisits: AllVisitCardDTO[] = schedules.filter((s) => visitStatusFromScheduleRow(s) !== 'voided').map((s) => {
+  return schedules.filter((s) => visitStatusFromScheduleRow(s) !== 'voided').map((s) => {
     const patient = patientById.get(s.patient_id)
     const currentCaregiver = s.caregiver_id ? staffById.get(s.caregiver_id) : undefined
     const skillRequirements = requirementsByPatient.get(s.patient_id) ?? { required: [], preferred: [] }
@@ -235,7 +259,7 @@ export async function fetchAllVisitsDashboardData(agencyId: string | null): Prom
       clientName: patient ? patientFullName(patient as { first_name: string; last_name: string }) : 'Client',
       locationLabel: visitLocationLabel(s),
       caregiverId: s.caregiver_id,
-      caregiverName: currentCaregiver ? [currentCaregiver.first_name, currentCaregiver.last_name].filter(Boolean).join(' ') : null,
+      caregiverName: currentCaregiver ?? null,
       adlTasks: decodeVisitTaskCodes(s.adl_codes, taskNameById),
       notes: s.notes,
       statusReason: s.status_reason ?? null,
@@ -246,5 +270,4 @@ export async function fetchAllVisitsDashboardData(agencyId: string | null): Prom
     }
   })
 
-  return { allVisits, allClients, allCaregivers }
 }

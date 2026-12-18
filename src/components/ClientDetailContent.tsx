@@ -48,9 +48,11 @@ import UpgradePromptModal from './UpgradePromptModal'
 import Button from '@/components/ui/PrimaryButton'
 import { STORAGE_BUCKET } from '@/lib/storage/contracts'
 import { cleanupStoredFile, saveStoredFile, uploadStoredFile } from '@/lib/storage/browser'
-import { getThreeWeekRollingWindowPacific } from '@/lib/pct-week-horizon'
+import { getThreeWeekRollingWindowPacific, todayPacificDate } from '@/lib/pct-week-horizon'
 import { expandSeriesOccurrences, recurrenceDateDefaults } from '@/lib/recurrence-dates'
 import * as q from '@/app/actions/query-bridge'
+import WeeklyScheduleOverrideField from '@/components/WeeklyScheduleOverrideField'
+import type { WeeklyScheduleLimitReview } from '@/lib/schemas/weekly-scheduling-limits'
 import type { PatientAddress } from '@/lib/supabase/query/patient-addresses'
 import { markScheduleMissedAction, markScheduleCancelledAction, markScheduleOnHoldAction, reinstateScheduleAction } from '@/app/actions/schedule-assignment-requests'
 import { deletePatientAddressAction, setPrimaryPatientAddressAction } from '@/app/actions/patient-addresses'
@@ -90,6 +92,15 @@ import { formatVisitTimeRange } from '@/lib/visit-time-display'
 import { ageFromDateOfBirth } from '@/lib/age-from-date-of-birth'
 
 const VISIT_TYPES = ['Routine', 'Medical', 'Therapy', 'Social', 'Other'] as const
+const refillReviewLabels: Record<string, string> = {
+  CLIENT_UNAVAILABLE: 'The client is not active.',
+  CONTRACT_UNAVAILABLE: 'The contract does not cover this visit.',
+  CAREGIVER_UNAVAILABLE: 'The assigned caregiver is not active.',
+  PATIENT_TIME_OVERLAP: 'Another visit overlaps for this client.',
+  CAREGIVER_TIME_OVERLAP: 'Another visit overlaps for the caregiver.',
+  WEEKLY_LIMIT_EXCEEDED: 'Schedule this occurrence manually to review and override the weekly limit.',
+  INVALID_LOCAL_TIME: 'The time is unavailable on this date. Choose a different start or end time.',
+}
 
 /** Stable fallback when `skilledSchedules` prop is omitted — avoid `= []` default (new ref every render) clobbering local state in useEffect. */
 const EMPTY_SKILLED_SCHEDULES: PatientSkilledTaskDaySchedule[] = []
@@ -462,7 +473,17 @@ export default function ClientDetailContent({ client, representatives = [], care
   const [localContractedHours, setLocalContractedHours] = useState<PatientContractedHoursRow[]>(initialContractedHours ?? [])
   const [isSavingLimit, setIsSavingLimit] = useState(false)
   const [limitError, setLimitError] = useState<string | null>(null)
-  const [scheduleLimitWarning, setScheduleLimitWarning] = useState<string | null>(null)
+  const [scheduleLimitWarning, setScheduleLimitWarning] = useState<WeeklyScheduleLimitReview | null>(null)
+  const [scheduleOverrideReason, setScheduleOverrideReason] = useState('')
+  const [scheduleReviewPurpose, setScheduleReviewPurpose] = useState<'save' | 'reinstate'>('save')
+  const scheduleOverride = scheduleLimitWarning && scheduleOverrideReason.trim()
+    ? { reviewKey: scheduleLimitWarning.reviewKey, reason: scheduleOverrideReason }
+    : undefined
+  const showScheduleLimitReview = (review: WeeklyScheduleLimitReview, purpose: 'save' | 'reinstate' = 'save') => {
+    if (review.reviewKey !== scheduleLimitWarning?.reviewKey) setScheduleOverrideReason('')
+    setScheduleReviewPurpose(purpose)
+    setScheduleLimitWarning(review)
+  }
   const [visitDateSchedules, setVisitDateSchedules] = useState<ScheduleRow[]>([])
   const [visitDateSchedulesForDate, setVisitDateSchedulesForDate] = useState<string | null>(null)
   const [visitDateSchedulesLoadError, setVisitDateSchedulesLoadError] = useState(false)
@@ -477,6 +498,11 @@ export default function ClientDetailContent({ client, representatives = [], care
   const [editRecurringApplyScope, setEditRecurringApplyScope] = useState<
     'this_visit' | 'this_and_future' | 'all_in_series' | 'weekday_in_series'
   >('this_visit')
+
+  useEffect(() => {
+    setScheduleLimitWarning(null)
+    setScheduleOverrideReason('')
+  }, [visitForm, editRecurringApplyScope])
 
   // Caregiver dropdown (Add/Edit Visit modal, Schedule tab).
   const [caregiverPickerOpen, setCaregiverPickerOpen] = useState(false)
@@ -2418,6 +2444,9 @@ export default function ClientDetailContent({ client, representatives = [], care
     setEditVisitModalOpen(true)
   }
 
+  const refillReviewVisit = weekSchedules.find(visit => visit.refill_review_code &&
+    visit.refill_review_date && visit.refill_review_date >= todayPacificDate())
+
   const closeEditVisitModal = () => {
     if (!isSavingVisit) {
       setEditVisitModalOpen(false)
@@ -2475,15 +2504,10 @@ export default function ClientDetailContent({ client, representatives = [], care
       return
     }
     setVisitError(null)
-    setScheduleLimitWarning(null)
-
     const startTime = visitForm.startTime.length === 5 ? visitForm.startTime : visitForm.startTime.slice(0, 5)
     const endTime = visitForm.endTime.length === 5 ? visitForm.endTime : visitForm.endTime.slice(0, 5)
     const selectedContract = activeContracts.find((c) => c.id === visitForm.contractId) ?? null
     const selectedServiceType = selectedContract?.service_type ?? 'non_skilled'
-    const startParts = visitForm.startTime.split(':').map(Number)
-    const endParts = visitForm.endTime.split(':').map(Number)
-    const newMins = (endParts[0] * 60 + (endParts[1] ?? 0)) - (startParts[0] * 60 + (startParts[1] ?? 0))
 
     let datesToInsert: string[] = []
     if (!visitForm.isRecurring) {
@@ -2525,8 +2549,6 @@ export default function ClientDetailContent({ client, representatives = [], care
 
     const minDate = datesToInsert[0]
     const maxDate = datesToInsert[datesToInsert.length - 1]
-    setScheduleLimitWarning(null)
-
     const timeToMins = (t: string) => {
       const [h, m] = (t ?? '0:0').split(':').map(Number)
       return h * 60 + (m ?? 0)
@@ -2605,7 +2627,7 @@ export default function ClientDetailContent({ client, representatives = [], care
         const repeatStart = visitForm.repeatStart || datesToInsert[0]
         /** Empty = open-ended (refill fills rolling 21-day window). Set = series stops at that date. */
         const repeatEndForSeries = visitForm.repeatEnd?.trim() ? visitForm.repeatEnd : null
-        const { error } = await q.replaceSchedules({
+        const result = await q.replaceSchedules({
           kind: 'recurring',
           replaceVisitIds: idsToReplace,
           visit: {
@@ -2614,20 +2636,22 @@ export default function ClientDetailContent({ client, representatives = [], care
             repeat_start: repeatStart,
             repeat_end: repeatEndForSeries,
           },
-        })
-        if (error) {
-          setVisitError(error.message ?? 'Failed to add recurring visit.')
+        }, scheduleReviewPurpose === 'save' ? scheduleOverride : undefined)
+        if (result.limitReview) return showScheduleLimitReview(result.limitReview)
+        if (result.error) {
+          setVisitError(result.error.message ?? 'Failed to add recurring visit.')
           return
         }
       } else {
         const { end_day_offset: _endDayOffset, ...singleVisitBase } = basePayload
-        const { error } = await q.replaceSchedules({
+        const result = await q.replaceSchedules({
           kind: 'single',
           replaceVisitIds: idsToReplace,
           visits: datesToInsert.map((dateStr) => ({ ...singleVisitBase, date: dateStr })),
-        })
-        if (error) {
-          setVisitError(error.message ?? 'Failed to add visit.')
+        }, scheduleOverride)
+        if (result.limitReview) return showScheduleLimitReview(result.limitReview)
+        if (result.error) {
+          setVisitError(result.error.message ?? 'Failed to add visit.')
           return
         }
       }
@@ -2672,11 +2696,7 @@ export default function ClientDetailContent({ client, representatives = [], care
       return
     }
     setVisitError(null)
-    setScheduleLimitWarning(null)
-    const dateToSave = visitForm.isRecurring ? editingSchedule.date : visitForm.date!
-    const newStartParts = visitForm.startTime.split(':').map(Number)
-    const newEndParts = visitForm.endTime.split(':').map(Number)
-    const newVisitMins = (newEndParts[0] * 60 + (newEndParts[1] ?? 0)) - (newStartParts[0] * 60 + (newStartParts[1] ?? 0))
+    const dateToSave = visitForm.date || editingSchedule.date
     setIsSavingVisit(true)
     try {
       const updatePatch = {
@@ -2690,42 +2710,37 @@ export default function ClientDetailContent({ client, representatives = [], care
         caregiver_id: visitForm.caregiverId || null,
         notes: visitForm.notes || null,
         adl_codes: Array.from(visitAdlSelected),
-        is_recurring: visitForm.isRecurring,
-        repeat_frequency: visitForm.isRecurring ? visitForm.repeatFrequency || null : null,
-        days_of_week:
-          visitForm.isRecurring && visitForm.repeatFrequency === 'weekly' && visitForm.repeatDays.length
-            ? visitForm.repeatDays
-            : null,
-        repeat_monthly_rules:
-          visitForm.isRecurring && visitForm.repeatFrequency === 'monthly'
-            ? visitForm.repeatMonthlyRules.filter(
-                (r): r is { ordinal: number; weekday: number } => r.ordinal != null && r.weekday != null
-              )
-            : null,
-        repeat_start: visitForm.isRecurring ? visitForm.repeatStart || null : null,
-        repeat_end: visitForm.isRecurring && visitForm.repeatEnd ? visitForm.repeatEnd : null,
+        patient_address_id: visitForm.addressId || null,
         end_date: visitForm.endDate && visitForm.endDate > dateToSave ? visitForm.endDate : null,
       }
       if (editingSchedule.is_recurring && editRecurringApplyScope !== 'this_visit') {
         // Keep each occurrence on its own calendar day for bulk recurring edits.
+        const offset = updatePatch.end_date
+          ? (Date.parse(`${updatePatch.end_date}T00:00:00Z`) - Date.parse(`${dateToSave}T00:00:00Z`)) / 86_400_000
+          : updatePatch.end_time < updatePatch.start_time ? 1 : 0
         const bulkPatch = {
           ...updatePatch,
           date: undefined,
+          end_date: undefined,
         }
         const bulk = await q.updateRecurringSchedulesByScope({
           seed_schedule_id: editingSchedule.id,
           scope: editRecurringApplyScope,
           apply_from_date: editingSchedule.date,
+          end_day_offset: offset,
+          confirm_refill_template: editRecurringApplyScope !== 'weekday_in_series' || editingSchedule.refill_ready === true,
           patch: bulkPatch,
-        })
+        }, scheduleReviewPurpose === 'save' ? scheduleOverride : undefined)
+        if (bulk.limitReview) return showScheduleLimitReview(bulk.limitReview)
         if (bulk.error) {
           setVisitError(bulk.error.message ?? 'Failed to update recurring visits.')
           return
         }
       } else {
-        const { error } = await q.updateSchedule(editingSchedule.id, updatePatch)
-        if (error) {
-          setVisitError(error.message ?? 'Failed to update visit.')
+        const result = await q.updateSchedule(editingSchedule.id, updatePatch, scheduleReviewPurpose === 'save' ? scheduleOverride : undefined)
+        if (result.limitReview) return showScheduleLimitReview(result.limitReview)
+        if (result.error) {
+          setVisitError(result.error.message ?? 'Failed to update visit.')
           return
         }
       }
@@ -2790,7 +2805,8 @@ export default function ClientDetailContent({ client, representatives = [], care
     if (!editingSchedule) return
     setIsSavingVisit(true)
     try {
-      const result = await reinstateScheduleAction(editingSchedule.id)
+      const result = await reinstateScheduleAction(editingSchedule.id, scheduleReviewPurpose === 'reinstate' ? scheduleOverride : undefined)
+      if (result.limitReview) return showScheduleLimitReview(result.limitReview, 'reinstate')
       if (result.error) {
         setVisitError(result.error)
       } else {
@@ -4002,6 +4018,12 @@ export default function ClientDetailContent({ client, representatives = [], care
                   </div>
                 </div>
 
+                {refillReviewVisit && (
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+                    <p role="status">Refill needs review for {refillReviewVisit.refill_review_date}. {refillReviewLabels[refillReviewVisit.refill_review_code ?? '']}</p>
+                    <Button variant="secondary" size="sm" type="button" onClick={() => openEditVisitModal(refillReviewVisit)}>Review series</Button>
+                  </div>
+                )}
                 {/* Calendar grid with unassigned task counts */}
                 <div ref={scheduleGridRef} className="relative border border-gray-200 rounded overflow-hidden">
                   <table className="w-full border-collapse text-sm table-fixed">
@@ -5632,35 +5654,6 @@ export default function ClientDetailContent({ client, representatives = [], care
             {/* Recurring configuration (bottom box) */}
             {visitForm.isRecurring && (
               <div className="rounded-xl border border-gray-200 bg-gray-50/80 p-4 space-y-4">
-                {editingSchedule?.is_recurring ? (
-                  <div>
-                    <label className="block text-sm font-medium text-gray-700 mb-1">Apply Changes To</label>
-                    <select
-                      value={editRecurringApplyScope}
-                      onChange={(e) =>
-                        setEditRecurringApplyScope(
-                          e.target.value as
-                            | 'this_visit'
-                            | 'this_and_future'
-                            | 'all_in_series'
-                            | 'weekday_in_series'
-                        )
-                      }
-                      className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900"
-                      disabled={isSavingVisit}
-                    >
-                      <option value="this_visit">This visit only</option>
-                      <option value="this_and_future">This and future visits</option>
-                      <option value="all_in_series">All visits in series</option>
-                      <option value="weekday_in_series">
-                        All {new Date(`${editingSchedule.date}T12:00:00`).toLocaleDateString('en-US', { weekday: 'long' })} visits
-                      </option>
-                    </select>
-                    <p className="mt-1 text-xs text-gray-500">
-                      Use weekday option to update one day pattern (for example all Fridays) in one action.
-                    </p>
-                  </div>
-                ) : null}
                 <div>
                   <label className="block text-sm font-medium text-gray-700 mb-1">Repeat Frequency</label>
                   <select
@@ -5887,7 +5880,7 @@ export default function ClientDetailContent({ client, representatives = [], care
           <p className="mt-4 text-sm text-yellow-600 bg-yellow-100 border border-yellow-200 p-2 rounded">{visitError}</p>
         )}
         {scheduleLimitWarning && (
-          <p className="mt-4 text-sm text-amber-700 bg-amber-50 border border-amber-200 p-2 rounded">{scheduleLimitWarning}</p>
+          <WeeklyScheduleOverrideField review={scheduleLimitWarning} reason={scheduleOverrideReason} onReasonChange={setScheduleOverrideReason} />
         )}
         <div className="flex justify-end gap-2 mt-6">
           <Button
@@ -5902,10 +5895,10 @@ export default function ClientDetailContent({ client, representatives = [], care
             variant="primary"
             type="button"
             onClick={handleAddVisitSubmit}
-            disabled={isSavingVisit}
+            disabled={isSavingVisit || Boolean(scheduleLimitWarning && !scheduleOverride)}
             loading={isSavingVisit}
           >
-            Add Visit
+            {scheduleLimitWarning ? 'Override and Add Visit' : 'Add Visit'}
           </Button>
         </div>
       </Modal>
@@ -5934,10 +5927,10 @@ export default function ClientDetailContent({ client, representatives = [], care
                     repeatStart: p.isRecurring ? p.repeatStart : e.target.value,
                   }))}
                   className="w-full rounded border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 disabled:bg-gray-100 disabled:text-gray-500"
-                  disabled={isSavingVisit || visitForm.isRecurring}
+                  disabled={isSavingVisit || Boolean(editingSchedule?.is_recurring && editRecurringApplyScope !== 'this_visit')}
                 />
-                {visitForm.isRecurring && (
-                  <p className="mt-1 text-xs text-gray-500">Ignored when Recurring is on. Use Start/End Date in Recurring section.</p>
+                {editingSchedule?.is_recurring && editRecurringApplyScope !== 'this_visit' && (
+                  <p className="mt-1 text-xs text-gray-500">Upcoming visits keep their own start dates.</p>
                 )}
               </div>
               <div>
@@ -5948,7 +5941,7 @@ export default function ClientDetailContent({ client, representatives = [], care
                   min={visitForm.date}
                   onChange={(e) => setVisitForm((p) => ({ ...p, endDate: e.target.value }))}
                   className="w-full rounded border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 disabled:bg-gray-100 disabled:text-gray-500"
-                  disabled={isSavingVisit || visitForm.isRecurring}
+                  disabled={isSavingVisit}
                 />
                 {visitForm.endDate > visitForm.date && (
                   <p className="mt-1 text-xs text-blue-600">
@@ -6064,178 +6057,30 @@ export default function ClientDetailContent({ client, representatives = [], care
                 disabled={isSavingVisit}
               />
             </div>
-            {/* Recurring — toggle only (top box) */}
-            <div className="rounded-xl border border-gray-200 bg-gray-50/80 p-4">
-              <div className="flex items-center justify-between">
-                <div>
-                  <span className="block text-sm font-semibold text-gray-900">Recurring</span>
-                  <span className="text-xs text-blue-600">Repeat this visit on a schedule</span>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={visitForm.isRecurring}
-                  onClick={() => setVisitForm((p) => ({ ...p, isRecurring: !p.isRecurring }))}
-                  className={`relative inline-flex h-6 w-11 shrink-0 rounded-full border transition-colors ${visitForm.isRecurring ? 'bg-gray-900 border-gray-900' : 'bg-gray-200 border-gray-300'}`}
-                >
-                  <span className={`inline-block h-5 w-5 transform rounded-full bg-white border shadow transition-transform ${visitForm.isRecurring ? 'translate-x-5' : 'translate-x-1'}`} />
-                </button>
-              </div>
-            </div>
-            {/* Recurring configuration (bottom box) */}
-            {visitForm.isRecurring && (
-              <div className="rounded-xl border border-gray-200 bg-gray-50/80 p-4 space-y-4">
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Repeat Frequency</label>
-                  <select
-                    value={visitForm.repeatFrequency}
-                    onChange={(e) => {
-                      const v = e.target.value
-                      setVisitForm((p) => {
-                        const next = { ...p, repeatFrequency: v }
-                        if (v === 'daily') {
-                          Object.assign(next, recurrenceDateDefaults(p.date, 'daily'))
-                        } else if (v === 'weekly') {
-                          Object.assign(next, recurrenceDateDefaults(p.date, 'weekly'))
-                        } 
-                        // else if (v === 'monthly') {
-                        //   const d = new Date()
-                        //   const y = d.getFullYear()
-                        //   const m = d.getMonth()
-                        //   next.repeatStart = `${y}-${String(m + 1).padStart(2, '0')}-01`
-                        //   const lastDay = new Date(y, m + 1, 0).getDate()
-                        //   next.repeatEnd = `${y}-${String(m + 1).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`
-                        // }
-                        return next
-                      })
-                    }}
-                    className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900"
-                  >
-                    <option value="">Select...</option>
-                    <option value="daily">Daily</option>
-                    <option value="weekly">Weekly</option>
-                    {/* <option value="monthly">Monthly</option> */}
-                  </select>
-                </div>
-                {visitForm.repeatFrequency === 'weekly' && (
-                  <div>
-                    <label className="block text-sm font-medium text-gray-700 mb-2">Days of the Week</label>
-                    <div className="flex flex-wrap gap-2">
-                      {VISIT_WEEKLY_REPEAT_DAYS_ORDER.map(({ getDay: d, label }) => (
-                        <button
-                          key={d}
-                          type="button"
-                          onClick={() => {
-                            const has = visitForm.repeatDays.includes(d)
-                            setVisitForm((p) => ({
-                              ...p,
-                              repeatDays: has ? p.repeatDays.filter((x) => x !== d) : [...p.repeatDays, d],
-                            }))
-                          }}
-                          className={`min-w-[2.5rem] h-10 rounded-full text-sm font-medium border transition-colors ${visitForm.repeatDays.includes(d) ? 'bg-blue-600 text-white border-blue-600' : 'bg-white text-gray-700 border-gray-300 hover:border-gray-400'}`}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-                {visitForm.repeatFrequency === 'monthly' && (
-                  <div>
-                    <label className="block text-sm font-medium text-gray-700 mb-2">Repeat on (week + day)</label>
-                    <div className="space-y-2">
-                      {(visitForm.repeatMonthlyRules.length === 0 ? [{ ordinal: null, weekday: null }] : visitForm.repeatMonthlyRules).map((rule, i) => (
-                        <div key={i} className="flex flex-wrap items-center gap-2">
-                          <select
-                            value={rule.ordinal ?? ''}
-                            onChange={(e) => {
-                              const v = e.target.value
-                              const ord = v === '' ? null : Number(v)
-                              setVisitForm((p) => {
-                                const rules = [...(p.repeatMonthlyRules.length === 0 ? [{ ordinal: null as number | null, weekday: null as number | null }] : p.repeatMonthlyRules)]
-                                rules[i] = { ...rules[i], ordinal: ord }
-                                const isLast = i === rules.length - 1
-                                if (isLast && ord != null && rules[i].weekday != null && rules.length > 0) rules.push({ ordinal: null, weekday: null })
-                                return { ...p, repeatMonthlyRules: rules }
-                              })
-                            }}
-                            className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 min-w-[120px]"
-                          >
-                            <option value="">Week...</option>
-                            <option value={0}>All</option>
-                            {([1, 2, 3, 4, 5] as const).map((ord) => (
-                              <option key={ord} value={ord}>{MONTHLY_ORDINAL_LABELS[ord - 1]}</option>
-                            ))}
-                          </select>
-                          <select
-                            value={rule.weekday ?? ''}
-                            onChange={(e) => {
-                              const v = e.target.value
-                              const wd = v === '' ? null : Number(v)
-                              setVisitForm((p) => {
-                                const rules = [...(p.repeatMonthlyRules.length === 0 ? [{ ordinal: null as number | null, weekday: null as number | null }] : p.repeatMonthlyRules)]
-                                rules[i] = { ...rules[i], weekday: wd }
-                                const isLast = i === rules.length - 1
-                                if (isLast && wd != null && rules[i].ordinal != null) rules.push({ ordinal: null, weekday: null })
-                                return { ...p, repeatMonthlyRules: rules }
-                              })
-                            }}
-                            className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 min-w-[120px]"
-                          >
-                            <option value="">Day...</option>
-                            {WEEKDAY_NAMES.map((name, wd) => (
-                              <option key={wd} value={wd}>{name}</option>
-                            ))}
-                          </select>
-                          {rule.ordinal != null && rule.weekday != null && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setVisitForm((p) => {
-                                  const rules = p.repeatMonthlyRules.filter((_, idx) => idx !== i)
-                                  return { ...p, repeatMonthlyRules: rules.length === 0 ? [{ ordinal: null, weekday: null }] : rules }
-                                })
-                              }}
-                              className="text-gray-400 hover:text-red-600 p-1"
-                              aria-label="Remove"
-                            >
-                              <X className="w-4 h-4" />
-                            </button>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-sm font-medium text-gray-700 mb-1">Start Date</label>
-                    <div className="relative">
-                      <input
-                        type="date"
-                        value={visitForm.repeatStart}
-                        onChange={(e) => setVisitForm((p) => ({ ...p, repeatStart: e.target.value }))}
-                        className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 pr-9 text-sm text-gray-900"
-                      />
-                      <Calendar className="absolute right-2.5 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400 pointer-events-none" />
-                    </div>
-                  </div>
-                  <div>
-                    <label className="block text-sm font-medium text-gray-700 mb-1">
-                      End Date <span className="text-gray-500 font-normal">(optional)</span>
-                    </label>
-                    <div className="relative">
-                      <input
-                        type="date"
-                        value={visitForm.repeatEnd}
-                        onChange={(e) => setVisitForm((p) => ({ ...p, repeatEnd: e.target.value }))}
-                        className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 pr-9 text-sm text-gray-900 placeholder:text-gray-400"
-                        placeholder="mm/dd/yyyy"
-                      />
-                      <Calendar className="absolute right-2.5 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400 pointer-events-none" />
-                    </div>
-                  </div>
-                </div>
+            {editingSchedule?.is_recurring && (
+              <div className="space-y-2 rounded-lg border border-gray-200 bg-gray-50 p-3">
+                <label htmlFor="visit-series-edit-scope" className="block text-sm font-medium text-gray-900">Apply changes to</label>
+                <select id="visit-series-edit-scope" value={editRecurringApplyScope}
+                  onChange={(event) => setEditRecurringApplyScope(event.target.value as typeof editRecurringApplyScope)}
+                  className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"
+                  disabled={isSavingVisit}>
+                  <option value="this_visit">This visit only</option>
+                  <option value="this_and_future">This and future visits</option>
+                  <option value="all_in_series">All upcoming visits in the series</option>
+                  <option value="weekday_in_series">
+                    Upcoming {new Date((editingSchedule.series_occurrence_date ?? editingSchedule.date) + 'T12:00:00').toLocaleDateString('en-US', { weekday: 'long' })} visits
+                  </option>
+                </select>
+                {editRecurringApplyScope !== 'this_visit' &&
+                  (editRecurringApplyScope !== 'weekday_in_series' || editingSchedule.refill_ready) && <p className="text-sm text-gray-600">
+                  Saving confirms these details for future automatic refill. To change which days repeat, end this series and create a new one.
+                </p>}
+                {!editingSchedule.refill_ready && <p className="text-sm text-amber-800">
+                  To enable refill, review the visit details and save with “This and future visits” or “All upcoming visits in the series.”
+                </p>}
+                {editingSchedule.refill_review_date && editingSchedule.refill_review_code && <p role="status" className="text-sm text-amber-800">
+                  Refill needs review for {editingSchedule.refill_review_date}. {refillReviewLabels[editingSchedule.refill_review_code] ?? 'Check the schedule and contract.'}
+                </p>}
               </div>
             )}
           </div>
@@ -6308,16 +6153,19 @@ export default function ClientDetailContent({ client, representatives = [], care
         {visitError && (
           <p className="mt-4 text-sm text-yellow-600 bg-yellow-100 border border-yellow-200 p-2 rounded">{visitError}</p>
         )}
+        {scheduleLimitWarning && (
+          <WeeklyScheduleOverrideField review={scheduleLimitWarning} reason={scheduleOverrideReason} onReasonChange={setScheduleOverrideReason} />
+        )}
         <div className="flex flex-wrap items-center justify-end gap-2 mt-6">
           {editingSchedule?.status === 'missed' || editingSchedule?.status === 'cancelled' || editingSchedule?.status === 'on_hold' ? (
             <button
               type="button"
               onClick={handleMarkVisitUnmissed}
-              disabled={isSavingVisit}
+              disabled={isSavingVisit || Boolean(scheduleReviewPurpose === 'reinstate' && scheduleLimitWarning && !scheduleOverride)}
               className="inline-flex items-center gap-1.5 px-4 py-2 border-2 border-gray-400 text-gray-600 rounded-lg text-sm font-medium hover:bg-gray-50 disabled:opacity-50"
             >
               <Check className="w-4 h-4" />
-              Reinstate
+              {scheduleReviewPurpose === 'reinstate' && scheduleLimitWarning ? 'Override and Reinstate' : 'Reinstate'}
             </button>
           ) : (
             <>
@@ -6369,10 +6217,10 @@ export default function ClientDetailContent({ client, representatives = [], care
             variant="primary"
             type="button"
             onClick={handleUpdateVisitSubmit}
-            disabled={isSavingVisit}
+            disabled={isSavingVisit || Boolean(scheduleReviewPurpose === 'save' && scheduleLimitWarning && !scheduleOverride)}
             loading={isSavingVisit}
           >
-            {editingSchedule?.is_recurring && editRecurringApplyScope !== 'this_visit' ? 'Update Visits' : 'Update Visit'}
+            {scheduleReviewPurpose === 'save' && scheduleLimitWarning ? 'Override and Update' : editingSchedule?.is_recurring && editRecurringApplyScope !== 'this_visit' ? 'Update Visits' : 'Update Visit'}
           </Button>
         </div>
       </Modal>

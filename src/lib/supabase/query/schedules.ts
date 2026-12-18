@@ -1,5 +1,7 @@
 import sql from '@/db'
 import { normalizeDatabaseRows } from '@/lib/database-date-contract'
+import { addCalendarDays, todayPacificDate } from '@/lib/pct-week-horizon'
+import { writeRecurringVisitTemplate } from '@/lib/repositories/recurring-visit-templates'
 
 /** Assignment lifecycle is normalized by the DB trigger/job; execution states change only through explicit visit actions. */
 
@@ -52,6 +54,10 @@ export interface ScheduleRow {
   mileage_miles?: number | null
   patient_address?: PatientAddressNested | null
   end_date?: string | null
+  refill_ready?: boolean
+  refill_review_date?: string | null
+  refill_review_code?: string | null
+  series_occurrence_date?: string | null
 }
 
 function pad2(n: number): string {
@@ -134,6 +140,7 @@ type ScheduledVisitDbRow = {
   visit_type: string | null
   status: string
   is_recurring: boolean
+  series_occurrence_date?: string | null
   created_at: string
   updated_at: string
   patient_address_id?: string | null
@@ -164,6 +171,9 @@ type VisitSeriesNested = {
   repeat_start: string | null
   repeat_end: string | null
   repeat_monthly_rules: unknown
+  refill_ready?: boolean
+  refill_review_date?: string | null
+  refill_review_code?: string | null
 }
 
 function parseMonthlyRules(raw: unknown): { ordinal: number; weekday: number }[] | null {
@@ -203,7 +213,7 @@ function toScheduleRow(v: ScheduledVisitDbRowWithTasks, adlCodes: string[]): Sch
     type: v.visit_type,
     notes: v.notes,
     status_reason: v.status_reason ?? null,
-    is_recurring: v.is_recurring,
+    is_recurring: series ? true : v.is_recurring,
     repeat_frequency: series?.repeat_frequency ?? null,
     days_of_week: series?.days_of_week ?? null,
     repeat_monthly_rules: parseMonthlyRules(series?.repeat_monthly_rules),
@@ -216,6 +226,10 @@ function toScheduleRow(v: ScheduledVisitDbRowWithTasks, adlCodes: string[]): Sch
     mileage_miles: v.mileage_miles ?? null,
     patient_address: firstRel(v.patient_address) ?? null,
     end_date: v.scheduled_end_date ?? null,
+    refill_ready: series?.refill_ready,
+    refill_review_date: series?.refill_review_date ?? null,
+    refill_review_code: series?.refill_review_code ?? null,
+    series_occurrence_date: v.series_occurrence_date ?? null,
   }
 }
 
@@ -265,6 +279,7 @@ const visitCols = sql`
   sv.visit_type,
   sv.status,
   sv.is_recurring,
+  sv.series_occurrence_date::text,
   sv.created_at,
   sv.updated_at,
   sv.patient_address_id,
@@ -298,7 +313,12 @@ const visitColsWithTasks = sql`
       'days_of_week', vs.days_of_week,
       'repeat_start', vs.repeat_start,
       'repeat_end', vs.repeat_end,
-      'repeat_monthly_rules', vs.repeat_monthly_rules
+      'repeat_monthly_rules', vs.repeat_monthly_rules,
+      'refill_ready', EXISTS (
+        SELECT 1 FROM public.visit_series_refill_templates t WHERE t.series_id=vs.id AND t.weekday=-1
+      ),
+      'refill_review_date', vs.refill_review_date,
+      'refill_review_code', vs.refill_review_code
     )
     FROM visit_series vs
     WHERE vs.id = sv.visit_series_id
@@ -317,43 +337,19 @@ async function requirePatientAgencyId(
   return { agency_id: agencyId }
 }
 
-async function replaceVisitTasks(
-  agencyId: string,
-  visitId: string,
-  adlCodes: string[] | undefined
-): Promise<void> {
-  await sql`DELETE FROM scheduled_visit_tasks WHERE scheduled_visit_id = ${visitId}`
-  const codes = adlCodes ?? []
-  if (codes.length === 0) return
-  const rows = codes.map((code, i) => ({
-    agency_id: agencyId,
-    scheduled_visit_id: visitId,
-    task_id: null as string | null,
-    legacy_task_code: code,
-    sort_order: i,
-  }))
-  await sql`INSERT INTO scheduled_visit_tasks ${sql(rows)}`
-}
-
-async function replaceVisitTasksForMany(
+async function insertVisitTasks(
   agencyId: string,
   visitIds: string[],
   adlCodes: string[] | undefined
 ): Promise<void> {
-  if (visitIds.length === 0) return
-  await sql`DELETE FROM scheduled_visit_tasks WHERE scheduled_visit_id = ANY(${visitIds})`
   const codes = adlCodes ?? []
-  if (codes.length === 0) return
-  const rows = visitIds.flatMap((visitId) =>
-    codes.map((code, i) => ({
-      agency_id: agencyId,
-      scheduled_visit_id: visitId,
-      task_id: null as string | null,
-      legacy_task_code: code,
-      sort_order: i,
-    }))
-  )
-  await sql`INSERT INTO scheduled_visit_tasks ${sql(rows)}`
+  if (visitIds.length === 0 || codes.length === 0) return
+  await sql`
+    INSERT INTO scheduled_visit_tasks (agency_id, scheduled_visit_id, task_id, legacy_task_code, sort_order)
+    SELECT ${agencyId}::uuid, visit.id, NULL, task.code, (task.position - 1)::int
+    FROM unnest(${visitIds}::uuid[]) AS visit(id)
+    CROSS JOIN unnest(${codes}::text[]) WITH ORDINALITY AS task(code, position)
+  `
 }
 
 // ---------------------------------------------------------------------------
@@ -583,7 +579,7 @@ export async function insertSchedule(
     `
     if (!inserted.length) return { data: null, error: new Error('Insert returned no rows') }
     const v = inserted[0] as ScheduledVisitDbRowWithTasks
-    await replaceVisitTasks(agency.agency_id, v.id, data.adl_codes)
+    await insertVisitTasks(agency.agency_id, [v.id], data.adl_codes)
     const adlCodes = (data.adl_codes ?? []).filter(Boolean)
     return { data: toScheduleRow(v, adlCodes), error: null }
   } catch (err) {
@@ -613,7 +609,8 @@ export async function insertRecurringSchedulesFromSeries(
     patient_address_id?: string | null
     mileage_miles?: number | null
     end_day_offset?: number
-  }
+  },
+  visitTimezone: string | null = null
 ): Promise<{ data: ScheduleRow[] | null; error: { message: string } | Error | null }> {
   if (data.dates.length === 0) return { data: [], error: { message: 'No dates to insert.' } }
   try {
@@ -625,7 +622,7 @@ export async function insertRecurringSchedulesFromSeries(
         ? data.repeat_monthly_rules
         : null
 
-    const endDayOffset = data.end_day_offset ?? 0
+    const endDayOffset = data.end_day_offset || (data.start_time && data.end_time && data.end_time < data.start_time ? 1 : 0)
 
     const seriesInserted = await sql`
       INSERT INTO visit_series (
@@ -646,18 +643,16 @@ export async function insertRecurringSchedulesFromSeries(
     if (!seriesInserted.length) return { data: null, error: new Error('Failed to create visit series.') }
     const seriesId = seriesInserted[0].id as string
 
-    const addDays = (dateStr: string, days: number): string => {
-      const d = new Date(dateStr + 'T12:00:00')
-      d.setDate(d.getDate() + days)
-      return d.toISOString().slice(0, 10)
-    }
+    await writeRecurringVisitTemplate({ id: seriesId, agencyId: agency.agency_id, patientId: data.patient_id },
+      data.repeat_start, -1, data, endDayOffset, visitTimezone)
 
     const visitRows = data.dates.map((dateStr) => {
       const utcParts = toUtcVisitParts(dateStr, data.start_time ?? null, data.end_time ?? null)
-      const instanceEndDate = endDayOffset > 0 ? addDays(dateStr, endDayOffset) : null
+      const instanceEndDate = endDayOffset > 0 ? addCalendarDays(dateStr, endDayOffset) : null
       return {
         agency_id: agency.agency_id,
         visit_series_id: seriesId,
+        series_occurrence_date: dateStr,
         patient_id: data.patient_id,
         caregiver_member_id: data.caregiver_id ?? null,
         contract_id: data.contract_id ?? null,
@@ -685,7 +680,7 @@ export async function insertRecurringSchedulesFromSeries(
         patient_address_id, mileage_miles, scheduled_end_date
     `
     const visits = inserted as unknown as ScheduledVisitDbRowWithTasks[]
-    await replaceVisitTasksForMany(
+    await insertVisitTasks(
       agency.agency_id,
       visits.map((v) => v.id),
       data.adl_codes
@@ -710,6 +705,7 @@ export async function updateSchedule(
     contract_id?: string | null
     service_type?: string | null
     notes?: string | null
+    patient_address_id?: string | null
     status_reason?: string | null
     adl_codes?: string[]
     is_recurring?: boolean
@@ -723,11 +719,38 @@ export async function updateSchedule(
   }
 ): Promise<{ data: ScheduleRow | null; error: { message: string } | Error | null }> {
   try {
-    const existingRows = await sql`
-      SELECT id, agency_id, patient_id FROM scheduled_visits WHERE id = ${id} LIMIT 1
+    const [existing] = await sql<{ agency_id: string; status: string }[]>`
+      SELECT agency_id, status FROM scheduled_visits WHERE id = ${id} FOR UPDATE
     `
-    if (!existingRows.length) return { data: null, error: { message: 'Visit not found or not accessible.' } }
-    const ex = existingRows[0] as any
+    if (!existing) return { data: null, error: { message: 'Visit not found or not accessible.' } }
+
+    const taskRows = await sql<(ScheduledVisitTaskNested & { has_evidence: boolean })[]>`
+      SELECT legacy_task_code, sort_order,
+             (completed_at IS NOT NULL OR nullif(btrim(notes), '') IS NOT NULL OR task_id IS NOT NULL) AS has_evidence
+      FROM scheduled_visit_tasks
+      WHERE agency_id = ${existing.agency_id} AND scheduled_visit_id = ${id}
+      ORDER BY sort_order, id
+    `
+    const currentCodes = adlCodesFromNestedTasks(taskRows)
+    const requestedCodes = data.adl_codes?.filter(Boolean)
+    const replaceTasks = requestedCodes !== undefined && (
+      requestedCodes.length !== currentCodes.length || requestedCodes.some((code, index) => code !== currentCodes[index])
+    )
+    if (replaceTasks) {
+      const [evidence] = await sql<{ exists: boolean }[]>`
+        SELECT EXISTS (
+          SELECT 1 FROM visit_time_entries WHERE agency_id = ${existing.agency_id} AND scheduled_visit_id = ${id}
+        ) OR EXISTS (
+          SELECT 1 FROM scheduled_visit_tasks task
+          JOIN visit_task_documentation documentation
+            ON documentation.scheduled_visit_task_id = task.id AND documentation.agency_id = task.agency_id
+          WHERE task.agency_id = ${existing.agency_id} AND task.scheduled_visit_id = ${id}
+        ) AS exists
+      `
+      if (!['scheduled', 'unassigned', 'on_hold'].includes(existing.status) || evidence?.exists || taskRows.some((task) => task.has_evidence)) {
+        return { data: null, error: { message: 'This checklist contains recorded visit details. Save the other changes without replacing its tasks.' } }
+      }
+    }
 
     const patch: Record<string, unknown> = { updated_at: new Date().toISOString() }
     if (data.date !== undefined || data.start_time !== undefined || data.end_time !== undefined) {
@@ -757,6 +780,7 @@ export async function updateSchedule(
     if (data.contract_id !== undefined) patch.contract_id = data.contract_id
     if (data.service_type !== undefined) patch.service_type = data.service_type
     if (data.notes !== undefined) patch.notes = data.notes
+    if (data.patient_address_id !== undefined) patch.patient_address_id = data.patient_address_id
     if (data.status_reason !== undefined) patch.status_reason = data.status_reason
     if (data.is_recurring !== undefined) patch.is_recurring = data.is_recurring
     if (data.status !== undefined) {
@@ -784,17 +808,12 @@ export async function updateSchedule(
     }
     const v = updatedRows[0] as ScheduledVisitDbRowWithTasks
 
-    if (data.adl_codes !== undefined) {
-      await replaceVisitTasks(ex.agency_id, id, data.adl_codes)
-      return { data: toScheduleRow(v as ScheduledVisitDbRow, data.adl_codes.filter(Boolean)), error: null }
+    if (replaceTasks) {
+      await sql`DELETE FROM scheduled_visit_tasks WHERE agency_id = ${existing.agency_id} AND scheduled_visit_id = ${id}`
+      await insertVisitTasks(existing.agency_id, [id], requestedCodes)
     }
 
-    // Fetch tasks for mapping
-    const taskRows = await sql`
-      SELECT legacy_task_code, sort_order FROM scheduled_visit_tasks WHERE scheduled_visit_id = ${id}
-    `
-    v.scheduled_visit_tasks = taskRows as unknown as ScheduledVisitTaskNested[]
-    return { data: mapVisitsToScheduleRows([v])[0] ?? null, error: null }
+    return { data: toScheduleRow(v, replaceTasks ? (requestedCodes ?? []) : currentCodes), error: null }
   } catch (err) {
     return { data: null, error: err as Error }
   }
@@ -815,18 +834,21 @@ export async function updateRecurringSchedulesByScope(
     seed_schedule_id: string
     scope: RecurringUpdateScope
     apply_from_date?: string | null
+    end_day_offset?: number
+    confirm_refill_template?: boolean
     patch: Parameters<typeof updateSchedule>[1]
   }
 ): Promise<{ updated_ids: string[]; error: { message: string } | null }> {
   try {
     const seedRows = await sql`
-      SELECT id, visit_series_id, visit_date, scheduled_start_time, scheduled_end_time, status
+      SELECT id,visit_series_id,visit_date,series_occurrence_date::text,scheduled_start_time,scheduled_end_time,status
       FROM scheduled_visits WHERE id = ${data.seed_schedule_id} LIMIT 1
     `
     if (!seedRows.length) return { updated_ids: [], error: { message: 'Seed visit not found.' } }
     const seed = seedRows[0] as {
       id: string
       visit_series_id?: string | null
+      series_occurrence_date: string | null
       visit_date: string
       scheduled_start_time?: string | null
       scheduled_end_time?: string | null
@@ -848,46 +870,28 @@ export async function updateRecurringSchedulesByScope(
       seed.scheduled_start_time ?? null,
       seed.scheduled_end_time ?? null
     )
-    const fromDate = data.apply_from_date?.trim() || seedLocal.visitDateLocal
-    const seedWeekday = new Date(`${seedLocal.visitDateLocal}T12:00:00`).getDay()
+    const today = todayPacificDate()
+    const requestedFrom = data.apply_from_date?.trim() || seedLocal.visitDateLocal
+    const fromDate = data.scope === 'this_and_future' && requestedFrom > today ? requestedFrom : today
+    const seedWeekday = new Date(`${seed.series_occurrence_date ?? seedLocal.visitDateLocal}T12:00:00Z`).getUTCDay()
 
-    let seriesRows: Array<{ id: string; visit_date: string; scheduled_start_time?: string | null; scheduled_end_time?: string | null; status: string }>
-    if (data.scope === 'this_and_future') {
-      seriesRows = (await sql`
-        SELECT id, visit_date, scheduled_start_time, scheduled_end_time, status
-        FROM scheduled_visits
-        WHERE visit_series_id = ${seedSeriesId}
-          AND visit_date >= ${fromDate}
-      `) as typeof seriesRows
-    } else {
-      seriesRows = (await sql`
-        SELECT id, visit_date, scheduled_start_time, scheduled_end_time, status
-        FROM scheduled_visits
-        WHERE visit_series_id = ${seedSeriesId}
-      `) as typeof seriesRows
-    }
-
-    const ids = seriesRows
-      .filter((r) => {
-        if (r.status === 'completed') return false
-        if (data.scope === 'all_in_series' || data.scope === 'this_and_future') return true
-        if (data.scope === 'weekday_in_series') {
-          const local = toLocalVisitParts(
-            String(r.visit_date),
-            r.scheduled_start_time ?? null,
-            r.scheduled_end_time ?? null
-          )
-          return new Date(`${local.visitDateLocal}T12:00:00`).getDay() === seedWeekday
-        }
-        return String(r.id) === data.seed_schedule_id
-      })
-      .map((r) => String(r.id))
-
-    if (ids.length === 0) return { updated_ids: [], error: null }
+    const seriesRows = await sql<{ id: string; visit_date: string; series_occurrence_date: string | null;
+      scheduled_start_time: string | null; scheduled_end_time: string | null }[]>`
+      SELECT id,visit_date,series_occurrence_date::text,scheduled_start_time,scheduled_end_time
+      FROM scheduled_visits WHERE visit_series_id=${seedSeriesId}
+        AND visit_date>=${addCalendarDays(fromDate,-1)}::date AND status IN ('scheduled','unassigned','on_hold')
+      ORDER BY visit_date,id
+    `
 
     const updated: string[] = []
-    for (const visitId of ids) {
-      const res = await updateSchedule(visitId, data.patch)
+    for (const row of seriesRows) {
+      const localDate = toLocalVisitParts(row.visit_date,row.scheduled_start_time,row.scheduled_end_time).visitDateLocal
+      const occurrence = row.series_occurrence_date ?? localDate
+      if (localDate < fromDate || (data.scope === 'weekday_in_series' && new Date(`${occurrence}T12:00:00Z`).getUTCDay() !== seedWeekday)) continue
+      const visitId = row.id
+      const patch = { ...data.patch, date: data.patch.date ?? localDate }
+      if (data.end_day_offset !== undefined) patch.end_date = data.end_day_offset ? addCalendarDays(patch.date,data.end_day_offset) : null
+      const res = await updateSchedule(visitId, patch)
       if (res.error) {
         return {
           updated_ids: updated,

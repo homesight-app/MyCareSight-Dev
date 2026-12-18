@@ -1,36 +1,30 @@
 'use client'
 
-import { useMemo, useState, useTransition } from 'react'
+import { useEffect, useMemo, useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
 import { CalendarDays, ChevronDown, ChevronUp, ChevronLeft, ChevronRight, Pencil, SlidersHorizontal } from 'lucide-react'
-import type { TimeBillingRow, TimeBillingStatus } from '@/lib/time-billing-dashboard'
-import { approveTimeBillingRowAction, voidTimeBillingRowAction } from '@/app/actions/time-billing'
+import type { TimeBillingFilterOptions, TimeBillingPageData, TimeBillingRow } from '@/lib/time-billing-dashboard'
+import { TIME_BILLING_PAGE_SIZE, type TimeBillingStatus } from '@/lib/schemas/time-billing'
+import { approveTimeBillingRowAction, readTimeBillingFilterOptionsAction, readTimeBillingPageAction, voidTimeBillingRowAction } from '@/app/actions/time-billing'
 import Tabs from '@/components/ui/Tabs'
 import StatusBadge from '@/components/ui/StatusBadge'
 import SearchInput from '@/components/ui/SearchInput'
+import Button from '@/components/ui/PrimaryButton'
+import TablePagination from '@/components/ui/TablePagination'
+import VisitLocationExceptionDetails from '@/components/VisitLocationExceptionDetails'
 import { formatVisitTimeRangeLabel } from '@/lib/visit-time-display'
 
 const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']
 
 type Props = {
-  rows: TimeBillingRow[]
+  initialPage: TimeBillingPageData | null
   loadError?: string
   selectedMonth: number
   selectedYear: number
 }
 
-function money(n: number): string {
-  return `$${(Number.isFinite(n) ? n : 0).toFixed(2)}`
-}
-
 function round2(n: number): number {
   return Math.round((n + Number.EPSILON) * 100) / 100
-}
-
-/** Pending-tab estimate when hours are edited (hourly assumption; matches common contract). */
-function estLineAmount(hours: number, rate: number): number {
-  if (!Number.isFinite(hours) || !Number.isFinite(rate)) return 0
-  return round2(hours * rate)
 }
 
 function toLabel(status: TimeBillingStatus): string {
@@ -47,16 +41,21 @@ function noteCellLabel(note: string | null | undefined): string {
   return `${s.slice(0, 10)}…`
 }
 
-export default function TimeBillingContent({ rows, loadError, selectedMonth, selectedYear }: Props) {
+export default function TimeBillingContent({ initialPage, loadError, selectedMonth, selectedYear }: Props) {
   const router = useRouter()
   const [activeTab, setActiveTab] = useState<TimeBillingStatus>('pending')
+  const [page, setPage] = useState(0)
+  const [pageRetry, setPageRetry] = useState(0)
+  const [filterRetry, setFilterRetry] = useState(0)
+  const [periodPending, startPeriodTransition] = useTransition()
 
   const navigatePeriod = (direction: -1 | 1) => {
     let m = selectedMonth + direction
     let y = selectedYear
     if (m < 1)  { m = 12; y-- }
     if (m > 12) { m = 1;  y++ }
-    router.push(`?month=${m}&year=${y}`)
+    setError(null)
+    startPeriodTransition(() => router.push(`?month=${m}&year=${y}`))
   }
 
   const isCurrentMonth = (() => {
@@ -66,7 +65,7 @@ export default function TimeBillingContent({ rows, loadError, selectedMonth, sel
   const [pendingEdits, setPendingEdits] = useState<
     Record<
       string,
-      { actualHours: string; billableHours: string; note: string; serviceType: 'non_skilled' | 'skilled' }
+      { actualHours: string; billableHours: string; note: string; serviceType: 'non_skilled' | 'skilled'; mileageMiles?: string }
     >
   >({})
   const [actualHoursEditingId, setActualHoursEditingId] = useState<string | null>(null)
@@ -80,72 +79,79 @@ export default function TimeBillingContent({ rows, loadError, selectedMonth, sel
   const [filterDateFrom, setFilterDateFrom] = useState('')
   const [filterDateTo, setFilterDateTo] = useState('')
 
-  const caregiverOptions = useMemo(() => {
-    const map = new Map<string, string>()
-    for (const r of rows) {
-      const id = r.caregiverId || ''
-      const label = id ? r.caregiverName : 'Unassigned'
-      if (!map.has(id)) map.set(id, label)
-    }
-    return Array.from(map.entries())
-      .map(([id, name]) => ({ id, name }))
-      .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }))
-  }, [rows])
-
-  const clientOptions = useMemo(() => {
-    const map = new Map<string, string>()
-    for (const r of rows) {
-      if (r.clientId) map.set(r.clientId, r.clientName)
-    }
-    return Array.from(map.entries())
-      .map(([id, name]) => ({ id, name }))
-      .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }))
-  }, [rows])
-
-  const rowsMatchingFilters = useMemo(() => {
-    const q = query.trim().toLowerCase()
-    return rows.filter((r) => {
-      if (filterCaregiverId !== 'all' && (r.caregiverId || '') !== filterCaregiverId) return false
-      if (filterClientId !== 'all' && r.clientId !== filterClientId) return false
-      if (filterDateFrom && r.date && r.date < filterDateFrom) return false
-      if (filterDateTo && r.date && r.date > filterDateTo) return false
-      if (q && !`${r.clientName} ${r.caregiverName}`.toLowerCase().includes(q)) return false
-      return true
-    })
-  }, [rows, filterCaregiverId, filterClientId, filterDateFrom, filterDateTo, query])
-
-  const counts = useMemo(
-    () => ({
-      pending: rowsMatchingFilters.filter((r) => r.status === 'pending').length,
-      approved: rowsMatchingFilters.filter((r) => r.status === 'approved').length,
-      voided: rowsMatchingFilters.filter((r) => r.status === 'voided').length,
-    }),
-    [rowsMatchingFilters]
-  )
-
-  const list = useMemo(
-    () => rowsMatchingFilters.filter((r) => r.status === activeTab),
-    [rowsMatchingFilters, activeTab]
-  )
-
-  const summary = useMemo(() => {
-    const approved = rowsMatchingFilters.filter((r) => r.status === 'approved')
-    const pending = rowsMatchingFilters.filter((r) => r.status === 'pending')
-    return {
-      awaitingApproval: pending.length,
-      approvedHours: approved.reduce((sum, r) => sum + (r.billableHours || 0), 0),
-      totalMileage: approved.reduce((sum, r) => sum + (r.mileageMiles || 0), 0),
-    }
-  }, [rowsMatchingFilters])
-
   const hasStructuralFilters =
     filterCaregiverId !== 'all' || filterClientId !== 'all' || filterDateFrom !== '' || filterDateTo !== ''
+  const period = useMemo(() => ({ month: selectedMonth, year: selectedYear }), [selectedMonth, selectedYear])
+  const request = useMemo(() => ({
+    ...period, page, status: activeTab, search: query.trim(), caregiver: filterCaregiverId,
+    client: filterClientId, dateFrom: filterDateFrom, dateTo: filterDateTo,
+  }), [period, page, activeTab, query, filterCaregiverId, filterClientId, filterDateFrom, filterDateTo])
+  const totalsKey = JSON.stringify([period, request.search, request.caregiver, request.client, request.dateFrom, request.dateTo])
+  const fromServer = page === 0 && activeTab === 'pending' && !request.search && !hasStructuralFilters
+  const [pageResult, setPageResult] = useState<{
+    request: typeof request; initialPage: Props['initialPage']; retry: number; totalsKey: string
+    data: TimeBillingPageData | null; error: string | null
+  } | null>(null)
+  const [filterResult, setFilterResult] = useState<{
+    period: typeof period; retry: number; data: TimeBillingFilterOptions | null; error: string | null
+  } | null>(null)
+  const currentResult = pageResult?.request === request && pageResult.initialPage === initialPage &&
+    pageResult.retry === pageRetry ? pageResult : null
+  const dashboard = fromServer ? initialPage : currentResult?.data
+  const totals = !periodPending
+    ? dashboard ?? (pageResult?.totalsKey === totalsKey && pageResult.initialPage === initialPage ? pageResult.data : null)
+      ?? (!request.search && !hasStructuralFilters ? initialPage : null)
+    : null
+  const pageLoading = periodPending || (!fromServer && !currentResult)
+  const readError = fromServer ? loadError : currentResult?.error
+  const currentOptions = filterResult?.period === period && filterResult.retry === filterRetry ? filterResult : null
+  const counts = totals?.counts
+  const list = !pageLoading ? dashboard?.rows ?? [] : []
+
+  useEffect(() => { setPage(0) }, [period])
+
+  useEffect(() => {
+    if (fromServer || periodPending) return
+    let cancelled = false
+    const timer = window.setTimeout(async () => {
+      try {
+        const response = await readTimeBillingPageAction(request)
+        if (!cancelled) setPageResult({ ...response, request, initialPage, retry: pageRetry, totalsKey })
+      } catch {
+        if (!cancelled) setPageResult({
+          request, initialPage, retry: pageRetry, totalsKey, data: null, error: 'Unable to load time and billing.',
+        })
+      }
+    }, request.search ? 300 : 0)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [fromServer, initialPage, pageRetry, periodPending, request, totalsKey])
+
+  useEffect(() => {
+    if (!filtersOpen || periodPending || currentOptions) return
+    let cancelled = false
+    void readTimeBillingFilterOptionsAction(period).then(response => {
+      if (!cancelled) setFilterResult({ ...response, period, retry: filterRetry })
+    }).catch(() => {
+      if (!cancelled) setFilterResult({ period, retry: filterRetry, data: null, error: 'Unable to load filters.' })
+    })
+    return () => { cancelled = true }
+  }, [currentOptions, filterRetry, filtersOpen, period, periodPending])
 
   const clearStructuralFilters = () => {
+    setPage(0)
     setFilterCaregiverId('all')
     setFilterClientId('all')
     setFilterDateFrom('')
     setFilterDateTo('')
+  }
+
+  const goToPage = (next: number) => {
+    setActualHoursEditingId(null)
+    setBillableHoursEditingId(null)
+    setPage(next)
   }
 
   const getEdit = (row: TimeBillingRow) =>
@@ -190,6 +196,7 @@ export default function TimeBillingContent({ rows, loadError, selectedMonth, sel
           <button
             type="button"
             onClick={() => navigatePeriod(-1)}
+            disabled={periodPending || selectedYear === 1900 && selectedMonth === 1}
             className="p-1.5 rounded-lg border border-gray-200 hover:bg-gray-50 text-gray-600 transition-colors"
             aria-label="Previous month"
           >
@@ -201,7 +208,7 @@ export default function TimeBillingContent({ rows, loadError, selectedMonth, sel
           <button
             type="button"
             onClick={() => navigatePeriod(1)}
-            disabled={isCurrentMonth}
+            disabled={isCurrentMonth || periodPending || selectedYear === 9999 && selectedMonth === 12}
             className="p-1.5 rounded-lg border border-gray-200 hover:bg-gray-50 text-gray-600 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
             aria-label="Next month"
           >
@@ -212,15 +219,15 @@ export default function TimeBillingContent({ rows, loadError, selectedMonth, sel
 
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="rounded-xl border bg-white p-4">
-          <div className="text-2xl font-bold">{summary.awaitingApproval}</div>
+          <div className="text-2xl font-bold">{counts?.pending ?? '—'}</div>
           <div className="text-xs text-gray-500">Awaiting Approval</div>
         </div>
         <div className="rounded-xl border bg-white p-4">
-          <div className="text-2xl font-bold">{summary.approvedHours.toFixed(1)} hrs</div>
+          <div className="text-2xl font-bold">{totals ? `${totals.approvedHours.toFixed(1)} hrs` : '—'}</div>
           <div className="text-xs text-gray-500">Approved Hours</div>
         </div>
         <div className="rounded-xl border bg-white p-4">
-          <div className="text-2xl font-bold">{summary.totalMileage.toFixed(1)} mi</div>
+          <div className="text-2xl font-bold">{totals ? `${totals.totalMileage.toFixed(1)} mi` : '—'}</div>
           <div className="text-xs text-gray-500">Approved Mileage</div>
         </div>
       </div>
@@ -232,19 +239,19 @@ export default function TimeBillingContent({ rows, loadError, selectedMonth, sel
               <Tabs
                 variant="pill"
                 items={[
-                  { key: 'pending',  label: 'Pending',  count: counts.pending },
-                  { key: 'approved', label: 'Approved', count: counts.approved },
-                  { key: 'voided',   label: 'Voided',   count: counts.voided },
+                  { key: 'pending',  label: 'Pending',  count: counts?.pending },
+                  { key: 'approved', label: 'Approved', count: counts?.approved },
+                  { key: 'voided',   label: 'Voided',   count: counts?.voided },
                 ]}
                 active={activeTab}
-                onChange={(key) => setActiveTab(key as TimeBillingStatus)}
+                onChange={(key) => { setActiveTab(key as TimeBillingStatus); setPage(0); setError(null) }}
               />
               <div className="flex flex-col sm:flex-row sm:items-center gap-2 w-full lg:w-auto lg:min-w-0 lg:flex-1 lg:justify-end">
                 <div className="relative flex-1 min-w-0 max-w-md">
                   <SearchInput
                     value={query}
-                    onChange={setQuery}
-                    placeholder="Search..."
+                    onChange={(value) => { setQuery(value.slice(0, 200)); setPage(0) }}
+                    placeholder="Search by client or caregiver…"
                     className="w-full"
                   />
                 </div>
@@ -271,6 +278,11 @@ export default function TimeBillingContent({ rows, loadError, selectedMonth, sel
                 id="time-billing-filters"
                 className="grid grid-cols-1 gap-4 border-t border-gray-100 pt-4 sm:grid-cols-2 lg:grid-cols-4"
               >
+                {!currentOptions ? <p className="col-span-full text-sm text-gray-600" role="status">Loading client and caregiver choices…</p> : null}
+                {currentOptions?.error && <div className="col-span-full flex items-center gap-2 text-sm text-red-600">
+                  <span role="alert">{currentOptions.error}</span>
+                  <Button type="button" size="sm" variant="secondary" onClick={() => setFilterRetry(value => value + 1)}>Retry choices</Button>
+                </div>}
                 <div className="space-y-1.5">
                   <label className="block text-[11px] font-semibold uppercase tracking-wide text-gray-500" htmlFor="tb-filter-caregiver">
                     Caregiver
@@ -278,11 +290,14 @@ export default function TimeBillingContent({ rows, loadError, selectedMonth, sel
                   <select
                     id="tb-filter-caregiver"
                     value={filterCaregiverId}
-                    onChange={(e) => setFilterCaregiverId(e.target.value)}
+                    onChange={(e) => { setFilterCaregiverId(e.target.value); setPage(0) }}
+                    disabled={!currentOptions?.data}
                     className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm text-gray-900 focus:border-blue-400 focus:outline-none focus:ring-1 focus:ring-blue-400"
                   >
                     <option value="all">All Caregivers</option>
-                    {caregiverOptions.map((o) => (
+                    {filterCaregiverId !== 'all' && !currentOptions?.data?.caregivers.some(option => option.id === filterCaregiverId) &&
+                      <option value={filterCaregiverId}>{filterCaregiverId ? 'Selected caregiver' : 'Unassigned'}</option>}
+                    {currentOptions?.data?.caregivers.map((o) => (
                       <option key={o.id === '' ? '__none__' : o.id} value={o.id}>
                         {o.name}
                       </option>
@@ -296,11 +311,14 @@ export default function TimeBillingContent({ rows, loadError, selectedMonth, sel
                   <select
                     id="tb-filter-client"
                     value={filterClientId}
-                    onChange={(e) => setFilterClientId(e.target.value)}
+                    onChange={(e) => { setFilterClientId(e.target.value); setPage(0) }}
+                    disabled={!currentOptions?.data}
                     className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm text-gray-900 focus:border-blue-400 focus:outline-none focus:ring-1 focus:ring-blue-400"
                   >
                     <option value="all">All Clients</option>
-                    {clientOptions.map((o) => (
+                    {filterClientId !== 'all' && !currentOptions?.data?.clients.some(option => option.id === filterClientId) &&
+                      <option value={filterClientId}>Selected client</option>}
+                    {currentOptions?.data?.clients.map((o) => (
                       <option key={o.id} value={o.id}>
                         {o.name}
                       </option>
@@ -316,7 +334,7 @@ export default function TimeBillingContent({ rows, loadError, selectedMonth, sel
                       id="tb-filter-from"
                       type="date"
                       value={filterDateFrom}
-                      onChange={(e) => setFilterDateFrom(e.target.value)}
+                      onChange={(e) => { setFilterDateFrom(e.target.value); setPage(0) }}
                       className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 pr-10 text-sm text-gray-900 focus:border-blue-400 focus:outline-none focus:ring-1 focus:ring-blue-400"
                     />
                     <CalendarDays className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" aria-hidden />
@@ -331,7 +349,7 @@ export default function TimeBillingContent({ rows, loadError, selectedMonth, sel
                       id="tb-filter-to"
                       type="date"
                       value={filterDateTo}
-                      onChange={(e) => setFilterDateTo(e.target.value)}
+                      onChange={(e) => { setFilterDateTo(e.target.value); setPage(0) }}
                       className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 pr-10 text-sm text-gray-900 focus:border-blue-400 focus:outline-none focus:ring-1 focus:ring-blue-400"
                     />
                     <CalendarDays className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" aria-hidden />
@@ -353,7 +371,15 @@ export default function TimeBillingContent({ rows, loadError, selectedMonth, sel
           </div>
         </div>
 
-        {(loadError || error) && <div className="px-4 py-2 text-sm text-red-600">{loadError || error}</div>}
+        {error && <div className="px-4 py-2 text-sm text-red-600" role="alert">{error}</div>}
+        {pageLoading ? <p className="px-4 py-4 text-sm text-gray-600" role="status">Loading time and billing…</p>
+          : readError ? (
+            <div className="flex items-center gap-3 px-4 py-3 text-sm text-red-600">
+              <span role="alert">{readError}</span>
+              <Button type="button" variant="secondary" size="sm"
+                onClick={() => fromServer ? startPeriodTransition(() => router.refresh()) : setPageRetry(value => value + 1)}>Retry</Button>
+            </div>
+          ) : <>
 
         <div className="overflow-x-auto">
           <table className="min-w-[1200px] w-full text-sm text-gray-900">
@@ -378,20 +404,27 @@ export default function TimeBillingContent({ rows, loadError, selectedMonth, sel
                 const billableHoursNum = Number(edit.billableHours)
                 const isHoursEdited = hoursEditedForRow(row)
                 const requiresNoteForApprove = isHoursEdited && edit.note.trim() === ''
-                const mileageEdit = edit as typeof edit & { mileageMiles?: string }
-                const editedMiles = mileageEdit.mileageMiles ?? String(row.mileageMiles ?? 0)
+                const editedMiles = edit.mileageMiles ?? String(row.mileageMiles ?? 0)
 
                 return (
                   <tr key={row.id} className="border-t">
                     <td className="px-3 py-2">{row.date}</td>
                     {activeTab !== 'voided' ? <td className="px-3 py-2">{row.clientName}</td> : null}
                     <td className="px-3 py-2">{row.caregiverName}</td>
-                    <td className="px-3 py-2">{formatVisitTimeRangeLabel(row.timeLabel)}</td>
+                    <td className="px-3 py-2">
+                      {formatVisitTimeRangeLabel(row.timeLabel)}
+                      <VisitLocationExceptionDetails
+                        clockInLocationException={row.clockInLocationException}
+                        clockOutLocationException={row.clockOutLocationException}
+                        needsReview={row.status === 'pending'}
+                      />
+                    </td>
                     <td className="px-3 py-2 group">
                       {activeTab === 'pending' ? (
                         actualHoursEditingId === row.id ? (
                           <input
                             autoFocus
+                            aria-label="Actual hours"
                             value={edit.actualHours}
                             onChange={(e) =>
                               setPendingEdits((prev) => ({
@@ -415,7 +448,7 @@ export default function TimeBillingContent({ rows, loadError, selectedMonth, sel
                             </span>
                             <button
                               type="button"
-                              className="inline-flex p-1 rounded text-gray-400 opacity-0 group-hover:opacity-100 hover:text-blue-600 hover:bg-blue-50 transition-opacity"
+                              className="inline-flex p-1 rounded text-gray-400 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:text-blue-600 hover:bg-blue-50 transition-opacity"
                               aria-label="Edit actual hours"
                               onClick={() => setActualHoursEditingId(row.id)}
                             >
@@ -432,6 +465,7 @@ export default function TimeBillingContent({ rows, loadError, selectedMonth, sel
                         billableHoursEditingId === row.id ? (
                           <input
                             autoFocus
+                            aria-label="Billable hours"
                             value={edit.billableHours}
                             onChange={(e) =>
                               setPendingEdits((prev) => ({
@@ -455,7 +489,7 @@ export default function TimeBillingContent({ rows, loadError, selectedMonth, sel
                             </span>
                             <button
                               type="button"
-                              className="inline-flex p-1 rounded text-gray-400 opacity-0 group-hover:opacity-100 hover:text-blue-600 hover:bg-blue-50 transition-opacity"
+                              className="inline-flex p-1 rounded text-gray-400 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:text-blue-600 hover:bg-blue-50 transition-opacity"
                               aria-label="Edit billable hours"
                               onClick={() => setBillableHoursEditingId(row.id)}
                             >
@@ -517,7 +551,7 @@ export default function TimeBillingContent({ rows, loadError, selectedMonth, sel
                             onChange={(e) =>
                               setPendingEdits((prev) => ({
                                 ...prev,
-                                [row.id]: { ...edit, mileageMiles: e.target.value } as typeof edit,
+                                [row.id]: { ...edit, mileageMiles: e.target.value },
                               }))
                             }
                             onBlur={async () => {
@@ -600,7 +634,7 @@ export default function TimeBillingContent({ rows, loadError, selectedMonth, sel
               })}
               {list.length === 0 ? (
                 <tr>
-                  <td className="px-3 py-8 text-center text-gray-500" colSpan={13}>
+                  <td className="px-3 py-8 text-center text-gray-500" colSpan={activeTab === 'voided' ? 9 : 10}>
                     No records found.
                   </td>
                 </tr>
@@ -608,6 +642,13 @@ export default function TimeBillingContent({ rows, loadError, selectedMonth, sel
             </tbody>
           </table>
         </div>
+        {dashboard && dashboard.counts[activeTab] > 0 && (
+          <div className="px-4 pb-3">
+            <TablePagination page={dashboard.page} pageSize={TIME_BILLING_PAGE_SIZE} totalCount={dashboard.counts[activeTab]}
+              onPageChange={goToPage} entityLabel="visits" disabled={isPending} />
+          </div>
+        )}
+        </>}
       </div>
     </div>
   )

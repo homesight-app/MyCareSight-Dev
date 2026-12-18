@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import sql from '@/db'
 import { getSession } from '@/lib/auth'
 import * as scheduleQueries from '@/lib/supabase/query/schedules'
+import { addCalendarDays, todayPacificDate } from '@/lib/pct-week-horizon'
 import {
   managerInsertSchedule,
   managerInsertRecurringSchedules,
@@ -59,18 +60,18 @@ beforeEach(async()=>{failAudit=false;jest.clearAllMocks();await db.exec(`
   CREATE TABLE credential_catalog(id uuid PRIMARY KEY,name text,is_active boolean);
   CREATE TABLE caregiver_skill_assignments(caregiver_member_id uuid,agency_id uuid,credential_id uuid,verification_status text);
   CREATE TABLE patient_skill_requirement_items(patient_id uuid,agency_id uuid,credential_id uuid,requirement_level text);
-  CREATE TABLE patient_service_contracts(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,effective_date date DEFAULT '2020-01-01',end_date date,status text DEFAULT 'active',service_type text DEFAULT 'non_skilled',contract_type text DEFAULT 'Private Pay');
+  CREATE TABLE patient_service_contracts(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,effective_date date DEFAULT '2020-01-01',end_date date,status text DEFAULT 'active',service_type text DEFAULT 'non_skilled',contract_type text DEFAULT 'Private Pay',contract_name text,weekly_hours_limit numeric);
   CREATE TABLE patient_addresses(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,zip_code text,
     is_primary boolean DEFAULT false,created_at timestamptz DEFAULT now());
   CREATE TABLE visit_series(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,status text);
   CREATE TABLE scheduled_visits(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,visit_series_id uuid,status text,
     caregiver_member_id uuid,visit_date date,scheduled_start_time time,scheduled_end_time time,scheduled_end_date date,
-    status_reason text,updated_at timestamptz,patient_address_id uuid,visit_timezone text,contract_id uuid,service_type text);
+    status_reason text,updated_at timestamptz,patient_address_id uuid,visit_timezone text,contract_id uuid,service_type text,mileage_miles numeric);
   CREATE TABLE visit_time_entries(scheduled_visit_id uuid,agency_id uuid);
   CREATE TABLE visit_approvals(scheduled_visit_id uuid,agency_id uuid);
   CREATE TABLE visit_financials(scheduled_visit_id uuid,agency_id uuid);
   CREATE TABLE visit_corrections(scheduled_visit_id uuid,agency_id uuid);
-  CREATE TABLE internal_notes(subject_type text,subject_id uuid,agency_id uuid);
+  CREATE TABLE internal_notes(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),subject_type text,subject_id uuid,agency_id uuid,content text,created_by uuid);
   CREATE TABLE caregiver_availability_slots(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),caregiver_member_id uuid,
     agency_id uuid,label text,is_recurring boolean,start_time time,end_time time,repeat_frequency text,
     days_of_week integer[],repeat_start date,repeat_end date,specific_date date);
@@ -115,6 +116,102 @@ test('two same-service contracts can each be explicitly selected for separate vi
   expect((await db.query<{contract_id:string}>('SELECT contract_id FROM scheduled_visits WHERE contract_id IS NOT NULL ORDER BY id')).rows.map(row=>row.contract_id)).toEqual(contracts)
 })
 
+test('weekly review distinguishes contracts, preserves the client cap, and saves the reason only after confirmation', async () => {
+  const first = id(80), second = id(81), overall = id(82), proposed = id(83)
+  await db.query(`INSERT INTO patient_service_contracts(id,agency_id,patient_id,contract_type,contract_name,weekly_hours_limit)
+    VALUES($1,$4,$5,'Private Pay','Morning contract',2),($2,$4,$5,'Private Pay','Evening contract',1),
+    ($3,$4,$5,'weekly_hours',null,2)`, [first, second, overall, AGENCY, PATIENT])
+  await db.query('UPDATE scheduled_visits SET contract_id=$1 WHERE id=$2', [first, VISIT])
+
+  jest.mocked(scheduleQueries.insertSchedule).mockImplementation(async input => {
+    await sql`INSERT INTO scheduled_visits(id,agency_id,patient_id,status,visit_date,contract_id,service_type,scheduled_start_time,scheduled_end_time)
+      VALUES(${proposed}::uuid,${AGENCY}::uuid,${PATIENT}::uuid,'scheduled',${input.date}::date,
+        ${input.contract_id ?? null}::uuid,'non_skilled',${input.start_time ?? null}::time,${input.end_time ?? null}::time)`
+    return { data: { id: proposed } as NonNullable<Awaited<ReturnType<typeof scheduleQueries.insertSchedule>>['data']>, error: null }
+  })
+  const input = { patient_id: PATIENT, date: '2026-09-23', start_time: '12:00', end_time: '14:00',
+    contract_id: second, service_type: 'non_skilled' as const }
+
+  const firstReview = await managerInsertSchedule(input)
+  if (!firstReview.limitReview) throw new Error(firstReview.error?.message ?? 'Expected weekly review')
+  expect(firstReview.limitReview.overages).toEqual([
+    { weekStart: '2026-09-21', contractId: null, label: 'Overall client cap', limit: 2, scheduled: 4 },
+    { weekStart: '2026-09-21', contractId: second, label: 'Evening contract', limit: 1, scheduled: 2 },
+  ])
+  expect((await db.query('SELECT id FROM scheduled_visits')).rows).toEqual([{ id: VISIT }])
+
+  const stale = await managerInsertSchedule({ ...input, start_time: '13:00', end_time: '15:00' }, {
+    reviewKey: firstReview.limitReview.reviewKey, reason: 'Synthetic temporary coverage.',
+  })
+  expect(stale).toHaveProperty('limitReview')
+  expect((await db.query('SELECT id FROM internal_notes')).rows).toHaveLength(0)
+
+  failAudit = true
+  const interrupted = await managerInsertSchedule(input, {
+    reviewKey: firstReview.limitReview.reviewKey, reason: 'Synthetic temporary coverage.',
+  })
+  expect(interrupted.error).toBeTruthy()
+  expect((await db.query('SELECT id FROM scheduled_visits')).rows).toEqual([{ id: VISIT }])
+  expect((await db.query('SELECT id FROM internal_notes')).rows).toHaveLength(0)
+  failAudit = false
+
+  const accepted = await managerInsertSchedule(input, {
+    reviewKey: firstReview.limitReview.reviewKey, reason: 'Synthetic temporary coverage.',
+  })
+  expect(accepted.error).toBeNull()
+  const { rows: notes } = await db.query('SELECT subject_type,subject_id,content FROM internal_notes')
+  expect(notes).toEqual([{ subject_type: 'patient', subject_id: PATIENT, content: expect.stringContaining('Synthetic temporary coverage.') }])
+  const { rows: events } = await db.query<{ details: object }>('SELECT details FROM audit_log')
+  expect(events.map(event => event.details)).toContainEqual(expect.objectContaining({ operation: 'weekly_schedule_limit_override', limit_count: 2 }))
+  expect(JSON.stringify(events)).not.toContain('Synthetic temporary coverage.')
+})
+
+test('a recurring save checks each affected week and leaves no partial schedule when review is required', async () => {
+  const cap = id(86), created = [id(87), id(88)]
+  await db.query(`INSERT INTO patient_service_contracts(id,agency_id,patient_id,contract_type,effective_date,weekly_hours_limit)
+    VALUES($1,$2,$3,'weekly_hours','2026-09-21',3)`, [cap, AGENCY, PATIENT])
+  jest.mocked(scheduleQueries.insertRecurringSchedulesFromSeries).mockImplementation(async input => {
+    for (const [index, date] of input.dates.entries()) {
+      await sql`INSERT INTO scheduled_visits(id,agency_id,patient_id,status,visit_date,scheduled_start_time,scheduled_end_time)
+        VALUES(${created[index]}::uuid,${AGENCY}::uuid,${PATIENT}::uuid,'scheduled',${date}::date,'13:00','15:00')`
+    }
+    return { data: created.map(visitId => ({ id: visitId })) as NonNullable<Awaited<ReturnType<typeof scheduleQueries.insertRecurringSchedulesFromSeries>>['data']>, error: null }
+  })
+  const result = await managerInsertRecurringSchedules({
+    patient_id: PATIENT, dates: ['2026-09-23', '2026-09-30'], repeat_start: '2026-09-23',
+  })
+  expect(result.limitReview?.overages).toEqual([
+    { weekStart: '2026-09-21', contractId: null, label: 'Overall client cap', limit: 3, scheduled: 4 },
+  ])
+  expect((await db.query('SELECT id FROM scheduled_visits')).rows).toEqual([{ id: VISIT }])
+})
+
+test.each([true, false])('a weekly replacement counts the old visit once and preserves recurrence identity when recurring=%s', async recurring => {
+  const contract = id(84), proposed = id(85)
+  await db.query('INSERT INTO patient_service_contracts(id,agency_id,patient_id,weekly_hours_limit) VALUES($1,$2,$3,1)', [contract, AGENCY, PATIENT])
+  await db.query('UPDATE scheduled_visits SET contract_id=$1,visit_series_id=$3 WHERE id=$2', [contract, VISIT, recurring ? SERIES : null])
+  jest.mocked(scheduleQueries.deleteSchedule).mockImplementation(async visitId => {
+    await sql`DELETE FROM scheduled_visits WHERE id=${visitId}::uuid`
+    return { data: null, error: null }
+  })
+  jest.mocked(scheduleQueries.insertSchedule).mockImplementation(async input => {
+    await sql`INSERT INTO scheduled_visits(id,agency_id,patient_id,status,visit_date,contract_id,service_type,scheduled_start_time,scheduled_end_time)
+      VALUES(${proposed}::uuid,${AGENCY}::uuid,${PATIENT}::uuid,'scheduled',${input.date}::date,
+        ${input.contract_id ?? null}::uuid,'non_skilled',${input.start_time ?? null}::time,${input.end_time ?? null}::time)`
+    return { data: { id: proposed } as NonNullable<Awaited<ReturnType<typeof scheduleQueries.insertSchedule>>['data']>, error: null }
+  })
+  const result = await managerReplaceSchedules({ kind: 'single', replaceVisitIds: [VISIT], visits: [{
+    patient_id: PATIENT, date: '2026-09-22', start_time: '10:00', end_time: '12:00', contract_id: contract, service_type: 'non_skilled',
+  }] })
+  expect(result.error).toBeNull()
+  expect((await db.query('SELECT id,status,visit_series_id FROM scheduled_visits ORDER BY id')).rows).toEqual([
+    ...(recurring ? [{ id: VISIT, status: 'voided', visit_series_id: SERIES }] : []),
+    { id: proposed, status: 'scheduled', visit_series_id: null },
+  ])
+  expect(scheduleQueries.deleteSchedule).toHaveBeenCalledTimes(recurring ? 0 : 1)
+  expect((await db.query('SELECT id FROM internal_notes')).rows).toHaveLength(0)
+})
+
 test('recurring creation checks every occurrence and requires a series end within a finite contract',async()=>{
   const contract=id(80)
   await db.query("INSERT INTO patient_service_contracts(id,agency_id,patient_id,end_date) VALUES($1,$2,$3,'2026-09-30')",[contract,AGENCY,PATIENT])
@@ -143,6 +240,35 @@ test('a bulk contract reassignment cannot leave future refill on the previous se
   const result=await managerUpdateRecurringSchedules({seed_schedule_id:VISIT,scope:'this_and_future',patch:{contract_id:id(80)}})
   expect(result.error?.message).toContain('new recurring series')
   expect(scheduleQueries.updateRecurringSchedulesByScope).not.toHaveBeenCalled()
+})
+
+test('confirming legacy refill requires a series-wide schedule and starts after existing occurrences', async () => {
+  const finalLegacyDate = addCalendarDays(todayPacificDate(), 7)
+  await db.exec(`
+    ALTER TABLE visit_series ADD COLUMN repeat_start date, ADD COLUMN contract_id uuid;
+    ALTER TABLE scheduled_visits ADD COLUMN series_occurrence_date date;
+    CREATE TABLE visit_series_refill_templates (
+      agency_id uuid,patient_id uuid,series_id uuid,effective_from date,weekday int,start_time time,end_time time,
+      end_day_offset int,storage_timezone text,visit_timezone text,patient_address_id uuid,caregiver_member_id uuid,
+      description text,notes text,visit_type text,mileage_miles numeric,task_codes text[],
+      PRIMARY KEY(series_id,effective_from,weekday)
+    );
+  `)
+  await db.query("UPDATE visit_series SET repeat_start='2026-09-22' WHERE id=$1", [SERIES])
+  await db.query('UPDATE scheduled_visits SET patient_address_id=$1,visit_date=$2 WHERE id=$3', [id(40), finalLegacyDate, VISIT])
+  jest.mocked(scheduleQueries.updateRecurringSchedulesByScope).mockResolvedValue({ updated_ids: [], error: null })
+  const change = {
+    seed_schedule_id: VISIT, apply_from_date: todayPacificDate(), confirm_refill_template: true,
+    patch: { start_time: '09:00', end_time: '10:00', adl_codes: ['Synthetic task'] },
+  }
+  const weekdayOnly = await managerUpdateRecurringSchedules({ ...change, scope: 'weekday_in_series' })
+  expect(weekdayOnly.error?.message).toContain('Confirm the schedule for the series')
+  expect((await db.query('SELECT 1 FROM visit_series_refill_templates')).rows).toHaveLength(0)
+  const wholeSeries = await managerUpdateRecurringSchedules({ ...change, scope: 'this_and_future' })
+  expect(wholeSeries.error).toBeNull()
+  const { rows } = await db.query('SELECT effective_from::text,weekday,visit_timezone,task_codes FROM visit_series_refill_templates')
+  expect(rows).toEqual([{ effective_from: addCalendarDays(finalLegacyDate, 1), weekday: -1,
+    visit_timezone: 'America/Los_Angeles', task_codes: ['Synthetic task'] }])
 })
 
 test('current membership and patient ownership control create and audit',async()=>{
@@ -213,7 +339,7 @@ test('completed visits cannot be changed or replaced through ordinary scheduling
   const replacement=await managerReplaceSchedules({kind:'single',replaceVisitIds:[VISIT],visits:[
     {patient_id:PATIENT,date:'2026-09-23'},
   ]})
-  expect(replacement.error?.message).toMatch(/Completed visits cannot be replaced/i)
+  expect(replacement.error?.message).toMatch(/visit correction workflow/i)
   expect(scheduleQueries.deleteSchedule).not.toHaveBeenCalled()
   expect((await db.query<{status:string}>('SELECT status FROM scheduled_visits WHERE id=$1',[VISIT])).rows[0].status).toBe('completed')
 })
@@ -231,7 +357,7 @@ test('single visits with agency note evidence cannot be physically deleted',asyn
   expect(scheduleQueries.deleteSchedule).not.toHaveBeenCalled()
 })
 
-test('replacement rolls back deletions when a later insert fails',async()=>{
+test('replacement rolls back the original occurrence status when a later insert fails',async()=>{
   let calls=0
   jest.mocked(scheduleQueries.deleteSchedule).mockImplementation(async visitId=>{
     await sql`DELETE FROM scheduled_visits WHERE id=${visitId}::uuid`
@@ -250,7 +376,7 @@ test('replacement rolls back deletions when a later insert fails',async()=>{
     {patient_id:PATIENT,date:'2026-09-23'},
   ]})
   expect(result.error?.message).toMatch(/synthetic insert failure/i)
-  expect((await db.query('SELECT id FROM scheduled_visits WHERE id=$1',[VISIT])).rows).toHaveLength(1)
+  expect((await db.query('SELECT id,status FROM scheduled_visits WHERE id=$1',[VISIT])).rows).toEqual([{id:VISIT,status:'scheduled'}])
   expect((await db.query('SELECT id FROM scheduled_visits WHERE id=$1',[id(30)])).rows).toHaveLength(0)
 })
 
@@ -267,6 +393,8 @@ test('audit failure rolls back a schedule update',async()=>{
 test('removing one recurring occurrence leaves later visits and the series active',async()=>{
   await db.exec(`INSERT INTO scheduled_visits(id,agency_id,patient_id,visit_series_id,status,visit_date)
     VALUES('${id(20)}','${AGENCY}','${PATIENT}','${SERIES}','scheduled','2026-09-29')`)
+  expect((await managerDeleteSchedule(VISIT)).error?.message).toMatch(/recurring visit removal/i)
+  expect(scheduleQueries.deleteSchedule).not.toHaveBeenCalled()
   const result=await managerDeleteRecurringSchedule({seed_schedule_id:VISIT,scope:'this_visit'})
   expect(result.error).toBeNull()
   expect(result.deleted_ids).toEqual([VISIT])
@@ -279,12 +407,13 @@ test('removing one recurring occurrence leaves later visits and the series activ
 test('removing this and future recurring visits preserves earlier visits and cancels refill',async()=>{
   await db.exec(`INSERT INTO scheduled_visits(id,agency_id,patient_id,visit_series_id,status,visit_date)
     VALUES('${id(19)}','${AGENCY}','${PATIENT}','${SERIES}','scheduled','2026-09-15'),
-      ('${id(20)}','${AGENCY}','${PATIENT}','${SERIES}','scheduled','2026-09-29')`)
+      ('${id(20)}','${AGENCY}','${PATIENT}','${SERIES}','scheduled','2026-09-29'),
+      ('${id(21)}','${AGENCY}','${PATIENT}','${SERIES}','voided','2026-10-06')`)
   const result=await managerDeleteRecurringSchedule({seed_schedule_id:VISIT,scope:'this_and_future'})
   expect(result.error).toBeNull()
   expect(result.deleted_ids).toHaveLength(2)
   const visits=await db.query<{status:string}>('SELECT status FROM scheduled_visits ORDER BY visit_date')
-  expect(visits.rows.map(row=>row.status)).toEqual(['scheduled','voided','voided'])
+  expect(visits.rows.map(row=>row.status)).toEqual(['scheduled','voided','voided','voided'])
   expect((await db.query<{status:string}>('SELECT status FROM visit_series WHERE id=$1',[SERIES])).rows[0].status).toBe('cancelled')
   expect((await db.query<{table_name:string}>('SELECT table_name FROM audit_log ORDER BY table_name')).rows)
     .toEqual([{table_name:'scheduled_visits'},{table_name:'scheduled_visits'},{table_name:'visit_series'}])

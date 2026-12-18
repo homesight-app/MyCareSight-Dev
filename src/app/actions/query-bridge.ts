@@ -477,7 +477,7 @@ export async function insertPatientServiceContract(...args: Parameters<typeof q.
   return q.insertPatientServiceContract(...args)
 }
 
-export async function insertRecurringSchedulesFromSeries(...args: Parameters<typeof q.insertRecurringSchedulesFromSeries>) {
+export async function insertRecurringSchedulesFromSeries(...args: Parameters<typeof managerSchedules.managerInsertRecurringSchedules>) {
   return managerSchedules.managerInsertRecurringSchedules(...args)
 }
 
@@ -485,7 +485,7 @@ export async function insertRepresentative(...args: Parameters<typeof q.insertRe
   return ctx(() => q.insertRepresentative(...args), { allowedRoles: PLATFORM_OR_AGENCY_MANAGER_ROLES })
 }
 
-export async function insertSchedule(...args: Parameters<typeof q.insertSchedule>) {
+export async function insertSchedule(...args: Parameters<typeof managerSchedules.managerInsertSchedule>) {
   return managerSchedules.managerInsertSchedule(...args)
 }
 
@@ -530,7 +530,7 @@ export async function updatePatientStatus(...args: Parameters<typeof q.updatePat
   return ctx(() => q.updatePatientStatus(...args), { allowedRoles: PLATFORM_OR_AGENCY_MANAGER_ROLES })
 }
 
-export async function updateRecurringSchedulesByScope(...args: Parameters<typeof q.updateRecurringSchedulesByScope>) {
+export async function updateRecurringSchedulesByScope(...args: Parameters<typeof managerSchedules.managerUpdateRecurringSchedules>) {
   return managerSchedules.managerUpdateRecurringSchedules(...args)
 }
 
@@ -538,7 +538,7 @@ export async function updateRepresentative(...args: Parameters<typeof q.updateRe
   return ctx(() => q.updateRepresentative(...args), { allowedRoles: PLATFORM_OR_AGENCY_MANAGER_ROLES })
 }
 
-export async function updateSchedule(...args: Parameters<typeof q.updateSchedule>) {
+export async function updateSchedule(...args: Parameters<typeof managerSchedules.managerUpdateSchedule>) {
   return managerSchedules.managerUpdateSchedule(...args)
 }
 

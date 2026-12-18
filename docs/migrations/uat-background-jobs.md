@@ -70,6 +70,15 @@ deployment must also set each `AzureWebJobs.<functionName>.Disabled` setting to 
 including `processBackgroundJob`, so a paused queue message is not consumed. Enable
 individual functions only during their acceptance gate.
 
+## Recurring refill template rollout
+
+1. Merge the reviewed Care Operations branch to `main` and wait for **UAT Azure deployment** to apply and verify pending migrations 067 and 068.
+2. Run **UAT background jobs** from `main` after the database migration step succeeds. Migration 068 closes the prior worker's refill write policies. Keep the jobs configuration for the other enabled UAT workloads.
+3. On a synthetic client, confirm the schedule for an existing series from **Edit Visit**, or create a new recurring series with a valid visit address and time zone. Choose a missing date in the worker's 21-day Pacific calendar window. The window includes today and the following 20 days, and passed visit times are excluded.
+4. Verify that the queue worker creates one visit with the saved location and checklist. Replay the same item and confirm the visit count stays at one. Check that a replaced recurring occurrence stays voided and a visit over the weekly hours limit needs manager review. Use the next daily run if discovery already ran for the current Pacific date.
+
+Migration 068 supersedes the original 016b duplicate rule for new occurrences. New visits have a unique series and recurrence date. Earlier rows keep their series and stored UTC date protection. To pause refill, disable its discovery timer and retain the migration and existing visit records. Queue items already published can still be processed by the updated worker.
+
 ## UAT queue-trigger acceptance follow-up (2026-09-29)
 
 Read-only UAT ledger checks confirmed successful refill discovery for three series

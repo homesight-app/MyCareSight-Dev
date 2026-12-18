@@ -1,8 +1,7 @@
 import type { Db } from './db.js'
-import { addUtcDays } from './dates.js'
 import { sendTaskReminder } from './email.js'
 
-type Work = { id:string; job_name:string; subject_id:string; recipient_user_id:string|null; status:string; schedule_key:string }
+type Work = { id:string; job_name:string; agency_id:string|null; subject_id:string; recipient_user_id:string|null; status:string; idempotency_key:string }
 
 async function loadWork(db: Db, outboxId: string): Promise<Work | null> {
   const rows=await db<Work[]>`
@@ -14,10 +13,9 @@ async function loadWork(db: Db, outboxId: string): Promise<Work | null> {
       WHERE outbox.id=${outboxId} AND item.id=outbox.job_item_id
         AND (item.status IN ('pending','queued','retry')
           OR (item.status='processing' AND item.lease_expires_at<clock_timestamp()))
-      RETURNING item.id,item.job_name,item.subject_id,item.recipient_user_id,item.status,item.run_id
+      RETURNING item.id,item.job_name,item.agency_id,item.subject_id,item.recipient_user_id,item.status,item.idempotency_key
     )
-    SELECT claimed.id,claimed.job_name,claimed.subject_id,claimed.recipient_user_id,
-      claimed.status,run.schedule_key FROM claimed JOIN background_job_runs run ON run.id=claimed.run_id
+    SELECT * FROM claimed
   `
   return rows[0]??null
 }
@@ -31,68 +29,22 @@ export async function processQueueItem(db: Db, outboxId: string) {
 }
 
 async function refillSeries(db: Db, work: Work) {
-  const target=addUtcDays(work.schedule_key,21)
+  const [version, seriesId, occurrence] = work.idempotency_key.split(':')
   return db.begin(async tx => {
     const [item]=await tx<{ status:string }[]>`SELECT status FROM background_job_items WHERE id=${work.id} FOR UPDATE`
     if (!item || ['succeeded','skipped'].includes(item.status)) return { skipped:true }
-    const rows=await tx<any[]>`
-      SELECT series.id,series.agency_id,series.patient_id,series.primary_caregiver_member_id,
-        series.contract_id,series.service_type,series.series_name,series.repeat_end,series.notes,
-        series.end_day_offset,template.id AS template_id, template.caregiver_member_id AS template_caregiver,
-        template.scheduled_start_time,template.scheduled_end_time,template.description,
-        template.notes AS template_notes,template.visit_type,template.patient_address_id,template.mileage_miles
-      FROM visit_series series
-      JOIN LATERAL (
-        SELECT visit.id, visit.caregiver_member_id, visit.scheduled_start_time,
-          visit.scheduled_end_time, visit.description, visit.notes, visit.visit_type,
-          visit.patient_address_id, visit.mileage_miles
-        FROM scheduled_visits visit
-        WHERE visit.visit_series_id=series.id
-        ORDER BY visit.visit_date,visit.id
-        LIMIT 1
-      ) template ON true
-      WHERE series.id=${work.subject_id} AND series.status='active'
-      FOR UPDATE OF series
-    `
-    const series=rows[0]
-    if (!series || (series.repeat_end && target>String(series.repeat_end).slice(0,10))) {
-      await tx`UPDATE background_job_items SET status='skipped',completed_at=clock_timestamp(),
-        lease_expires_at=NULL,updated_at=clock_timestamp() WHERE id=${work.id}`
-      return { skipped:true }
-    }
-    const conflicts=await tx<{id:string}[]>`SELECT id FROM scheduled_visits
-      WHERE agency_id=${series.agency_id} AND patient_id=${series.patient_id} AND visit_date=${target}::date
-        AND status NOT IN ('completed','missed','cancelled','voided')
-        AND scheduled_start_time < ${series.scheduled_end_time}::time
-        AND scheduled_end_time > ${series.scheduled_start_time}::time LIMIT 1`
-    if (conflicts.length) {
-      await tx`UPDATE background_job_items SET status='skipped',last_error_code='PATIENT_TIME_OVERLAP',
+    if (version !== 'refill-v2' || !work.agency_id || seriesId !== work.subject_id || !/^\d{4}-\d{2}-\d{2}$/.test(occurrence)) {
+      await tx`UPDATE background_job_items SET status='skipped',last_error_code='LEGACY_REFILL_ITEM',
         completed_at=clock_timestamp(),lease_expires_at=NULL,updated_at=clock_timestamp() WHERE id=${work.id}`
       return { skipped:true }
     }
-    const inserted=await tx<{id:string}[]>`INSERT INTO scheduled_visits
-      (agency_id,visit_series_id,patient_id,caregiver_member_id,contract_id,service_type,visit_date,
-       scheduled_start_time,scheduled_end_time,description,notes,visit_type,status,is_recurring,
-       patient_address_id,mileage_miles,scheduled_end_date)
-      VALUES (${series.agency_id},${series.id},${series.patient_id},
-       ${series.primary_caregiver_member_id??series.template_caregiver},${series.contract_id},${series.service_type},${target}::date,
-       ${series.scheduled_start_time},${series.scheduled_end_time},${series.description},
-       ${series.template_notes??series.notes},${series.visit_type??series.series_name},'scheduled',true,
-       ${series.patient_address_id},${series.mileage_miles},
-       CASE WHEN ${series.end_day_offset}>0 THEN ${target}::date+${series.end_day_offset}::int ELSE NULL END)
-      ON CONFLICT (visit_series_id,visit_date) WHERE visit_series_id IS NOT NULL
-      DO NOTHING RETURNING id`
-    if (!inserted[0]) {
-      await tx`UPDATE background_job_items SET status='skipped',completed_at=clock_timestamp(),
-        lease_expires_at=NULL,updated_at=clock_timestamp() WHERE id=${work.id}`
-      return { skipped:true }
-    }
-    await tx`INSERT INTO scheduled_visit_tasks (agency_id,scheduled_visit_id,task_id,legacy_task_code,sort_order,notes)
-      SELECT ${series.agency_id},${inserted[0].id},task_id,legacy_task_code,sort_order,notes
-      FROM scheduled_visit_tasks WHERE scheduled_visit_id=${series.template_id} ORDER BY sort_order,id`
-    await tx`UPDATE background_job_items SET status='succeeded',result_record_id=${inserted[0].id},
-      completed_at=clock_timestamp(),lease_expires_at=NULL,last_error_code=NULL,updated_at=clock_timestamp() WHERE id=${work.id}`
-    return { skipped:false }
+    const [result] = await tx<{ visit_id: string | null; review_code: string | null }[]>`
+      SELECT * FROM public.refill_visit_occurrence(${work.agency_id}::uuid,${work.subject_id}::uuid,${occurrence}::date)`
+    if (!result) throw new Error('Refill did not return an outcome')
+    await tx`UPDATE background_job_items SET status=${result.visit_id ? 'succeeded' : 'skipped'},
+      result_record_id=${result.visit_id},completed_at=clock_timestamp(),lease_expires_at=NULL,
+      last_error_code=${result.review_code},updated_at=clock_timestamp() WHERE id=${work.id}`
+    return { skipped: !result.visit_id }
   })
 }
 

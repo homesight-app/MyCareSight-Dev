@@ -90,6 +90,127 @@ const through = async (last = 3) => {
 const entry = () =>
   db.exec(`INSERT INTO visit_time_entries(id,agency_id,patient_id,scheduled_visit_id,caregiver_member_id)
   VALUES('${ENTRY}','${A}','${P}','${VISIT}','${C}')`)
+
+test('068 refill uses the confirmed template, avoids duplicates and sends over-limit visits to review', async () => {
+  await through()
+  await db.exec(`RESET ROLE;
+    ALTER TABLE visit_series ENABLE ROW LEVEL SECURITY; ALTER TABLE visit_series FORCE ROW LEVEL SECURITY;
+    ALTER TABLE scheduled_visits ENABLE ROW LEVEL SECURITY; ALTER TABLE scheduled_visits FORCE ROW LEVEL SECURITY;
+    ALTER TABLE scheduled_visit_tasks ENABLE ROW LEVEL SECURITY; ALTER TABLE scheduled_visit_tasks FORCE ROW LEVEL SECURITY;
+    ALTER TABLE patients ENABLE ROW LEVEL SECURITY; ALTER TABLE patients FORCE ROW LEVEL SECURITY;
+    ALTER TABLE patient_service_contracts ENABLE ROW LEVEL SECURITY; ALTER TABLE patient_service_contracts FORCE ROW LEVEL SECURITY;
+    REVOKE UPDATE ON scheduled_visits FROM mycaresight_app;
+    ALTER TABLE scheduled_visits ADD COLUMN IF NOT EXISTS visit_timezone text;
+    UPDATE patients SET status='active' WHERE id='${P}';
+    UPDATE visit_series SET repeat_frequency='daily', repeat_start=current_date-14 WHERE id='${S}';
+    INSERT INTO visit_series(id,agency_id,patient_id,contract_id,repeat_start,repeat_frequency,end_day_offset,service_type,status)
+      VALUES('${uuid(92)}','${A}','${P}','${CONTRACT}',current_date-14,'daily',0,'non_skilled','active');
+    UPDATE patient_service_contracts SET effective_date=current_date-14,contract_type='Private Pay',weekly_hours_limit=1 WHERE id='${CONTRACT}';
+    UPDATE scheduled_visits SET visit_series_id='${S}',visit_date=current_date-14,notes='Old visit evidence' WHERE id='${VISIT}';
+    CREATE UNIQUE INDEX scheduled_visits_series_date_unique ON scheduled_visits(visit_series_id,visit_date)
+      WHERE visit_series_id IS NOT NULL;
+    CREATE POLICY scheduled_visits_job_insert ON scheduled_visits FOR INSERT TO mycaresight_jobs WITH CHECK(true);
+    CREATE POLICY scheduled_visit_tasks_job_insert ON scheduled_visit_tasks FOR INSERT TO mycaresight_jobs WITH CHECK(true);
+    CREATE POLICY fixture_worker_visits ON scheduled_visits FOR SELECT TO mycaresight_jobs USING(true);
+    CREATE POLICY fixture_worker_tasks ON scheduled_visit_tasks FOR SELECT TO mycaresight_jobs USING(true);
+    CREATE POLICY fixture_worker_series ON visit_series FOR SELECT TO mycaresight_jobs USING(true);`)
+  await apply('068-recurring-visit-refill-templates')
+  const verifier = await db.query<Record<string,boolean>>(source('068-verify-recurring-visit-refill-templates'))
+  expect(Object.values(verifier.rows[0] ?? {}).every(Boolean)).toBe(true)
+  const { rows: [dates] } = await db.query<{ monday: string; tuesday: string; wednesday: string; thursday: string }>(`SELECT
+    (date_trunc('week',now() AT TIME ZONE 'America/Los_Angeles')::date+7)::text AS monday,
+    (date_trunc('week',now() AT TIME ZONE 'America/Los_Angeles')::date+8)::text AS tuesday,
+    (date_trunc('week',now() AT TIME ZONE 'America/Los_Angeles')::date+9)::text AS wednesday,
+    (date_trunc('week',now() AT TIME ZONE 'America/Los_Angeles')::date+10)::text AS thursday`)
+  await db.query(`INSERT INTO public.visit_series_refill_templates
+    (agency_id,patient_id,series_id,effective_from,start_time,end_time,end_day_offset,storage_timezone,visit_timezone,
+     patient_address_id,caregiver_member_id,notes,task_codes)
+    VALUES($1,$2,$3,$4,'09:00','10:00',0,'UTC','America/Los_Angeles',$5,$6,'Approved plan',ARRAY['Approved checklist task'])`,
+    [A,P,S,dates.monday,ADDRESS,C])
+  const overnightSeries = uuid(93), overnightContract = uuid(94)
+  await db.exec(`INSERT INTO patient_service_contracts(id,agency_id,patient_id,effective_date,status,service_type,bill_unit_type,contract_type)
+    VALUES('${overnightContract}','${A}','${P}',current_date-14,'active','non_skilled','hour','Private Pay');
+    INSERT INTO visit_series(id,agency_id,patient_id,contract_id,repeat_start,repeat_frequency,end_day_offset,service_type,status)
+    VALUES('${overnightSeries}','${A}','${P}','${overnightContract}','${dates.wednesday}','daily',0,'non_skilled','active');`)
+  await db.query(`INSERT INTO public.visit_series_refill_templates
+    (agency_id,patient_id,series_id,effective_from,start_time,end_time,end_day_offset,storage_timezone,visit_timezone,
+     patient_address_id,task_codes)
+    VALUES($1,$2,$3,$4,'23:00','23:30',0,'America/Los_Angeles','America/Los_Angeles',$6,ARRAY['Evening task']),
+          ($1,$2,$3,$5,'00:00','00:30',0,'America/Los_Angeles','America/Los_Angeles',$6,ARRAY['Morning task'])`,
+  [A,P,overnightSeries,dates.wednesday,dates.thursday,ADDRESS])
+  // PGlite retains the simulated session identity. Use a separate snapshot for
+  // the worker login so it cannot change the identity of the remaining test fixtures.
+  const worker = new PGlite({ loadDataDir: await db.dumpDataDir() })
+  try {
+    await worker.exec('SET SESSION AUTHORIZATION mycaresight_jobs')
+    const refill = async (agency: string, date: string, series = S) => (await worker.query<{
+      visit_id: string | null; review_code: string | null
+    }>('SELECT * FROM public.refill_visit_occurrence($1,$2,$3)', [agency,series,date])).rows[0]
+    expect(await refill(A, dates.monday, uuid(92))).toEqual({ visit_id: null, review_code: 'TEMPLATE_REQUIRED' })
+    expect(await refill(B, dates.monday)).toEqual({ visit_id: null, review_code: 'SERIES_UNAVAILABLE' })
+    const result = await refill(A, dates.monday)
+    expect(result).toEqual({ visit_id: expect.any(String), review_code: null })
+    expect(await refill(A, dates.monday)).toEqual({ visit_id: null, review_code: 'ALREADY_SCHEDULED' })
+    expect(await refill(A, dates.tuesday)).toEqual({ visit_id: null, review_code: 'WEEKLY_LIMIT_EXCEEDED' })
+    const visit = await worker.query(`SELECT visit_timezone,notes,patient_address_id,series_occurrence_date::text
+      FROM scheduled_visits WHERE id=$1`, [result?.visit_id])
+    expect(visit.rows).toEqual([{ visit_timezone: 'America/Los_Angeles', notes: 'Approved plan', patient_address_id: ADDRESS, series_occurrence_date: dates.monday }])
+    expect((await worker.query('SELECT legacy_task_code,notes FROM scheduled_visit_tasks WHERE scheduled_visit_id=$1',[result?.visit_id])).rows)
+      .toEqual([{ legacy_task_code: 'Approved checklist task', notes: null }])
+    expect((await worker.query('SELECT refill_review_date::text,refill_review_code FROM visit_series WHERE id=$1',[S])).rows)
+      .toEqual([{ refill_review_date: dates.tuesday, refill_review_code: 'WEEKLY_LIMIT_EXCEEDED' }])
+    expect(await refill(A, dates.wednesday, overnightSeries)).toEqual({ visit_id: expect.any(String), review_code: null })
+    expect(await refill(A, dates.thursday, overnightSeries)).toEqual({ visit_id: expect.any(String), review_code: null })
+    const sharedUtcDate = await worker.query(`SELECT visit_date::text,series_occurrence_date::text
+      FROM scheduled_visits WHERE visit_series_id=$1 ORDER BY series_occurrence_date`, [overnightSeries])
+    expect(sharedUtcDate.rows).toEqual([
+      { visit_date: dates.thursday, series_occurrence_date: dates.wednesday },
+      { visit_date: dates.thursday, series_occurrence_date: dates.thursday },
+    ])
+  } finally {
+    await worker.close()
+  }
+})
+
+test('067 retains legacy punches and protects the separate location reasons for check-in and check-out', async () => {
+  await entry()
+  await db.exec(`CREATE TABLE public.visit_adjustment_history(id uuid PRIMARY KEY);
+    UPDATE visit_time_entries SET clock_in_time = '2026-12-10T16:00:00Z' WHERE id = '${ENTRY}'`)
+  await apply('046-manager-visit-edit-history')
+  await db.exec(`ALTER TABLE visit_time_entries ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE visit_time_entries FORCE ROW LEVEL SECURITY;
+    CREATE POLICY synthetic_time_scope ON visit_time_entries TO mycaresight_app
+      USING (visit_financial_manager_can_read(agency_id) OR caregiver_can_execute_visit(agency_id, caregiver_member_id));
+    CREATE POLICY synthetic_time_owner ON visit_time_entries TO mycaresight_schema_owner USING (true);`)
+  await apply('067-caregiver-clock-location-exceptions')
+  const verification = await db.query<Record<string, boolean>>(source('067-verify-caregiver-clock-location-exceptions'))
+  expect(verification.rows[0]).toEqual({ secured_time_entries: true, exception_columns: true,
+    exception_constraints: true, evidence_triggers: true, application_access: true })
+  const legacy = await db.query(`SELECT clock_in_location_exception FROM visit_time_entries WHERE id = '${ENTRY}'`)
+  expect(legacy.rows).toEqual([{ clock_in_location_exception: null }])
+
+  const newVisit = uuid(90), newEntry = uuid(91)
+  await db.exec(`INSERT INTO scheduled_visits(id,agency_id,patient_id,caregiver_member_id,status,visit_date)
+    VALUES('${newVisit}','${A}','${P}','${C}','scheduled','2026-12-11');
+    INSERT INTO visit_time_entries(id,agency_id,patient_id,scheduled_visit_id,caregiver_member_id)
+    VALUES('${newEntry}','${A}','${P}','${newVisit}','${C}');`)
+  await actor(OWNER, 'company_owner')
+  await expect(db.query(`UPDATE visit_time_entries SET clock_in_location_exception = 'timed_out' WHERE id = '${newEntry}'`))
+    .rejects.toThrow(/only the assigned caregiver/i)
+  await actor(U, 'staff_member')
+  await expect(db.query(`UPDATE visit_time_entries SET clock_in_time = now(), clock_in_location_exception = 'timed_out',
+    clock_in_latitude = 0, clock_in_longitude = 0 WHERE id = '${newEntry}'`)).rejects.toThrow(/visit_clock_in_location_exception_check/i)
+  await db.query(`UPDATE visit_time_entries SET clock_in_time = now(), clock_in_location_exception = 'permission_denied' WHERE id = '${newEntry}'`)
+  await db.query(`UPDATE visit_time_entries SET clock_out_time = now(), clock_out_location_exception = 'timed_out' WHERE id = '${newEntry}'`)
+  await expect(db.query(`UPDATE visit_time_entries SET clock_in_location_exception = null WHERE id = '${newEntry}'`))
+    .rejects.toThrow(/original clock record/i)
+  await actor(OWNER, 'company_owner')
+  const manager = await db.query(`SELECT clock_in_location_exception, clock_out_location_exception FROM visit_time_entries WHERE id = '${newEntry}'`)
+  expect(manager.rows).toEqual([{ clock_in_location_exception: 'permission_denied', clock_out_location_exception: 'timed_out' }])
+  await actor(FOREIGN, 'company_owner', B)
+  expect((await db.query(`SELECT id FROM visit_time_entries WHERE id = '${newEntry}'`)).rows).toHaveLength(0)
+})
+
 const actor = async (id: string, role: string, agency: string | null = A) => {
   await db.exec(`SET ROLE mycaresight_app;SELECT set_config('app.current_user_id','${id}',false),
     set_config('app.current_user_role','${role}',false),set_config('app.current_agency_id','${agency ?? ''}',false)`)

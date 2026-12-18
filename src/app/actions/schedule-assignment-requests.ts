@@ -4,6 +4,7 @@ import { revalidatePath } from 'next/cache'
 import { getSession } from '@/lib/auth'
 import * as q from '@/lib/supabase/query'
 import { managerUpdateSchedule } from '@/lib/repositories/manager-scheduling'
+import type { WeeklyScheduleLimitReview, WeeklyScheduleOverride } from '@/lib/schemas/weekly-scheduling-limits'
 import { isAgencyManagerRole } from '@/lib/role-capabilities'
 import { requireAgencyCapability } from '@/lib/feature-access'
 
@@ -299,16 +300,18 @@ export async function markScheduleOnHoldAction(
 }
 
 export async function reinstateScheduleAction(
-  scheduleId: string
-): Promise<{ ok?: true; error?: string }> {
+  scheduleId: string,
+  override?: WeeklyScheduleOverride,
+): Promise<{ ok?: true; error?: string; limitReview?: WeeklyScheduleLimitReview }> {
   const session = await getSession()
   if (!session?.user?.id) return { error: 'You must be signed in.' }
   if (!isAgencyManagerRole(session.profile?.role)) return { error: 'You do not have permission to perform this action.' }
-  const { data, error } = await managerUpdateSchedule(scheduleId, {
+  const result = await managerUpdateSchedule(scheduleId, {
     status: null,
     status_reason: null,
-  })
-  if (error) return { error: error.message || 'Could not reinstate visit.' }
+  }, override)
+  if (result.limitReview) return { error: result.error?.message, limitReview: result.limitReview }
+  if (result.error) return { error: result.error.message || 'Could not reinstate visit.' }
   revalidateVisitsPages()
   return { ok: true }
 }

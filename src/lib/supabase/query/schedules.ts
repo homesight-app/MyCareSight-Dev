@@ -1,7 +1,9 @@
 import sql from '@/db'
 import { normalizeDatabaseRows } from '@/lib/database-date-contract'
-import { addCalendarDays, todayPacificDate } from '@/lib/pct-week-horizon'
+import { addCalendarDays, getThreeWeekRollingWindowPacific, todayPacificDate } from '@/lib/pct-week-horizon'
+import { expandSeriesOccurrences } from '@/lib/recurrence-dates'
 import { writeRecurringVisitTemplate } from '@/lib/repositories/recurring-visit-templates'
+import { assignInitialRecurringCareTasks, type TaskAssignmentMode } from '@/lib/repositories/recurring-care-plan-tasks'
 
 /** Assignment lifecycle is normalized by the DB trigger/job; execution states change only through explicit visit actions. */
 
@@ -58,6 +60,7 @@ export interface ScheduleRow {
   refill_review_date?: string | null
   refill_review_code?: string | null
   series_occurrence_date?: string | null
+  task_assignment_mode?: TaskAssignmentMode
 }
 
 function pad2(n: number): string {
@@ -174,6 +177,7 @@ type VisitSeriesNested = {
   refill_ready?: boolean
   refill_review_date?: string | null
   refill_review_code?: string | null
+  task_assignment_mode?: TaskAssignmentMode
 }
 
 function parseMonthlyRules(raw: unknown): { ordinal: number; weekday: number }[] | null {
@@ -230,6 +234,7 @@ function toScheduleRow(v: ScheduledVisitDbRowWithTasks, adlCodes: string[]): Sch
     refill_review_date: series?.refill_review_date ?? null,
     refill_review_code: series?.refill_review_code ?? null,
     series_occurrence_date: v.series_occurrence_date ?? null,
+    task_assignment_mode: series?.task_assignment_mode ?? 'fixed',
   }
 }
 
@@ -314,6 +319,7 @@ const visitColsWithTasks = sql`
       'repeat_start', vs.repeat_start,
       'repeat_end', vs.repeat_end,
       'repeat_monthly_rules', vs.repeat_monthly_rules,
+      'task_assignment_mode', vs.task_assignment_mode,
       'refill_ready', EXISTS (
         SELECT 1 FROM public.visit_series_refill_templates t WHERE t.series_id=vs.id AND t.weekday=-1
       ),
@@ -609,6 +615,7 @@ export async function insertRecurringSchedulesFromSeries(
     patient_address_id?: string | null
     mileage_miles?: number | null
     end_day_offset?: number
+    task_assignment_mode?: TaskAssignmentMode
   },
   visitTimezone: string | null = null
 ): Promise<{ data: ScheduleRow[] | null; error: { message: string } | Error | null }> {
@@ -623,12 +630,27 @@ export async function insertRecurringSchedulesFromSeries(
         : null
 
     const endDayOffset = data.end_day_offset || (data.start_time && data.end_time && data.end_time < data.start_time ? 1 : 0)
+    const automatic = data.task_assignment_mode === 'care_plan'
+    if (automatic && (!data.start_time || !data.end_time || !data.patient_address_id || !visitTimezone)) {
+      return { data: null, error: { message: 'Select visit times and a saved address with a supported time zone.' } }
+    }
+    if (automatic) {
+      const { windowStart, horizonEnd } = getThreeWeekRollingWindowPacific()
+      const expected = expandSeriesOccurrences({
+        repeat_frequency: data.repeat_frequency ?? null, repeat_start: data.repeat_start, repeat_end: data.repeat_end ?? null,
+        days_of_week: data.days_of_week ?? null, repeat_monthly_rules: data.repeat_monthly_rules ?? null,
+        rangeStart: windowStart, rangeEnd: horizonEnd,
+      }, 'initial')
+      if (data.dates.length !== expected.length || data.dates.some((date,index) => date !== expected[index])) {
+        return { data: null, error: { message: 'The recurring dates have changed. Refresh the schedule and try again.' } }
+      }
+    }
 
     const seriesInserted = await sql`
       INSERT INTO visit_series (
         agency_id, patient_id, primary_caregiver_member_id, contract_id, service_type,
         series_name, repeat_frequency, days_of_week, repeat_start, repeat_end,
-        repeat_monthly_rules, notes, status, end_day_offset
+        repeat_monthly_rules, notes, status, end_day_offset, task_assignment_mode
       ) VALUES (
         ${agency.agency_id}, ${data.patient_id}, ${data.caregiver_id ?? null},
         ${data.contract_id ?? null}, ${data.service_type ?? 'non_skilled'},
@@ -636,7 +658,7 @@ export async function insertRecurringSchedulesFromSeries(
         ${data.days_of_week?.length ? data.days_of_week.map(Number) : null},
         ${data.repeat_start}, ${data.repeat_end ?? null},
         ${monthly as unknown as string}, ${data.notes ?? null},
-        'active', ${endDayOffset}
+        'active', ${endDayOffset}, ${data.task_assignment_mode ?? 'fixed'}
       )
       RETURNING id
     `
@@ -668,6 +690,7 @@ export async function insertRecurringSchedulesFromSeries(
         patient_address_id: data.patient_address_id ?? null,
         mileage_miles: data.mileage_miles ?? null,
         scheduled_end_date: instanceEndDate,
+        care_plan_managed_tasks: automatic,
       }
     })
 
@@ -680,6 +703,14 @@ export async function insertRecurringSchedulesFromSeries(
         patient_address_id, mileage_miles, scheduled_end_date
     `
     const visits = inserted as unknown as ScheduledVisitDbRowWithTasks[]
+    if (automatic) {
+      const codesByVisit = await assignInitialRecurringCareTasks({
+        agencyId: agency.agency_id, patientId: data.patient_id, serviceType: data.service_type ?? 'non_skilled',
+        visitIds: visits.map(visit => visit.id), startTime: data.start_time!, endTime: data.end_time!,
+        endOffset: endDayOffset,
+      })
+      return { data: visits.map(visit => ({ ...toScheduleRow(visit, codesByVisit.get(visit.id) ?? []), task_assignment_mode: 'care_plan' })), error: null }
+    }
     await insertVisitTasks(
       agency.agency_id,
       visits.map((v) => v.id),
@@ -708,6 +739,7 @@ export async function updateSchedule(
     patient_address_id?: string | null
     status_reason?: string | null
     adl_codes?: string[]
+    refresh_care_plan_tasks?: boolean
     is_recurring?: boolean
     repeat_frequency?: string | null
     days_of_week?: number[] | null
@@ -753,6 +785,7 @@ export async function updateSchedule(
     }
 
     const patch: Record<string, unknown> = { updated_at: new Date().toISOString() }
+    if (replaceTasks) patch.care_plan_managed_tasks = false
     if (data.date !== undefined || data.start_time !== undefined || data.end_time !== undefined) {
       const currentRows = await sql`
         SELECT visit_date, scheduled_start_time, scheduled_end_time
@@ -836,6 +869,9 @@ export async function updateRecurringSchedulesByScope(
     apply_from_date?: string | null
     end_day_offset?: number
     confirm_refill_template?: boolean
+    task_assignment_mode?: TaskAssignmentMode
+    refresh_care_plan_tasks?: boolean
+    refresh_care_plan_tasks_only?: boolean
     patch: Parameters<typeof updateSchedule>[1]
   }
 ): Promise<{ updated_ids: string[]; error: { message: string } | null }> {
@@ -889,6 +925,10 @@ export async function updateRecurringSchedulesByScope(
       const occurrence = row.series_occurrence_date ?? localDate
       if (localDate < fromDate || (data.scope === 'weekday_in_series' && new Date(`${occurrence}T12:00:00Z`).getUTCDay() !== seedWeekday)) continue
       const visitId = row.id
+      if (data.refresh_care_plan_tasks_only) {
+        updated.push(visitId)
+        continue
+      }
       const patch = { ...data.patch, date: data.patch.date ?? localDate }
       if (data.end_day_offset !== undefined) patch.end_date = data.end_day_offset ? addCalendarDays(patch.date,data.end_day_offset) : null
       const res = await updateSchedule(visitId, patch)

@@ -12,6 +12,9 @@ import { incidentReportFormSchema,type IncidentReportFormValues } from '@/lib/sc
 import { useState, useEffect, useLayoutEffect, useRef, useMemo } from 'react'
 import { createPortal, flushSync } from 'react-dom'
 import { useRouter, useSearchParams } from 'next/navigation'
+import { toast } from 'sonner'
+import RecurringCarePlanPreview from '@/components/RecurringCarePlanPreview'
+import type { TaskAssignmentMode } from '@/lib/repositories/recurring-care-plan-tasks'
 import dynamic from 'next/dynamic'
 import Link from 'next/link'
 import { 
@@ -100,6 +103,7 @@ const refillReviewLabels: Record<string, string> = {
   CAREGIVER_TIME_OVERLAP: 'Another visit overlaps for the caregiver.',
   WEEKLY_LIMIT_EXCEEDED: 'Schedule this occurrence manually to review and override the weekly limit.',
   INVALID_LOCAL_TIME: 'The time is unavailable on this date. Choose a different start or end time.',
+  TASK_LIMIT_EXCEEDED: 'The care plan checklist exceeds 100 tasks. Review the tasks for this visit.',
 }
 
 /** Stable fallback when `skilledSchedules` prop is omitted — avoid `= []` default (new ref every render) clobbering local state in useEffect. */
@@ -465,6 +469,8 @@ export default function ClientDetailContent({ client, representatives = [], care
     addressId: '',
   })
   const [visitAdlSelected, setVisitAdlSelected] = useState<Set<string>>(new Set())
+  const [taskAssignmentMode, setTaskAssignmentMode] = useState<TaskAssignmentMode>('care_plan')
+  const [refreshCarePlanTasks, setRefreshCarePlanTasks] = useState(false)
   const manualVisitTaskChoices = useRef(new Map<string, boolean>())
   const [isSavingVisit, setIsSavingVisit] = useState(false)
   const [visitError, setVisitError] = useState<string | null>(null)
@@ -487,6 +493,7 @@ export default function ClientDetailContent({ client, representatives = [], care
   const [visitDateSchedules, setVisitDateSchedules] = useState<ScheduleRow[]>([])
   const [visitDateSchedulesForDate, setVisitDateSchedulesForDate] = useState<string | null>(null)
   const [visitDateSchedulesLoadError, setVisitDateSchedulesLoadError] = useState(false)
+  const [visitDateSchedulesRetry, setVisitDateSchedulesRetry] = useState(0)
   const [caregiverAvailabilitySlots, setCaregiverAvailabilitySlots] = useState<CaregiverAvailabilitySlotRow[]>([])
   const [caregiverAvailabilityStatus, setCaregiverAvailabilityStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle')
   const [editVisitModalOpen, setEditVisitModalOpen] = useState(false)
@@ -502,7 +509,7 @@ export default function ClientDetailContent({ client, representatives = [], care
   useEffect(() => {
     setScheduleLimitWarning(null)
     setScheduleOverrideReason('')
-  }, [visitForm, editRecurringApplyScope])
+  }, [visitForm, editRecurringApplyScope, taskAssignmentMode, refreshCarePlanTasks])
 
   // Caregiver dropdown (Add/Edit Visit modal, Schedule tab).
   const [caregiverPickerOpen, setCaregiverPickerOpen] = useState(false)
@@ -714,7 +721,7 @@ export default function ClientDetailContent({ client, representatives = [], care
   }, [agencyId, staffList, weekSchedules])
 
   useEffect(() => {
-    const dateForFetch = visitForm.isRecurring ? visitForm.repeatStart : visitForm.date
+    const dateForFetch = editVisitModalOpen || !visitForm.isRecurring ? visitForm.date : visitForm.repeatStart
     setVisitDateSchedulesForDate(null)
     setVisitDateSchedulesLoadError(false)
     if ((!addVisitModalOpen && !editVisitModalOpen) || !dateForFetch || !schedulingAgencyId) {
@@ -748,6 +755,7 @@ export default function ClientDetailContent({ client, representatives = [], care
     visitForm.isRecurring,
     visitForm.repeatStart,
     schedulingAgencyId,
+    visitDateSchedulesRetry,
   ])
 
   useEffect(() => {
@@ -2111,6 +2119,12 @@ export default function ClientDetailContent({ client, representatives = [], care
     visitForm.endTime, visitDateSchedulesForDate, visitDateSchedules, selectedVisitContract,
     localAdls, localAdlSchedules, localSkilledCarePlanTasks, localSkilledSchedules, localClient.id])
 
+  useEffect(() => {
+    if (!addVisitModalOpen || !visitForm.isRecurring) return
+    manualVisitTaskChoices.current.clear()
+    setVisitAdlSelected(new Set())
+  }, [addVisitModalOpen, visitForm.isRecurring, visitForm.repeatStart, visitForm.contractId])
+
 
   useEffect(() => {
     const list = patientServiceContractsSelectableForBillingVisit(serviceContracts, visitContractAsOfDate)
@@ -2149,7 +2163,8 @@ export default function ClientDetailContent({ client, representatives = [], care
         }`}
       >
         Tasks
-        {visitAdlSelected.size > 0 && (
+        {visitAdlSelected.size > 0 && !(visitForm.isRecurring && taskAssignmentMode === 'care_plan' &&
+          (addVisitModalOpen || editRecurringApplyScope !== 'this_visit' || refreshCarePlanTasks)) && (
           <span className="rounded-full bg-green-100 text-green-800 text-xs px-1.5 py-0.5 font-semibold tabular-nums">
             {visitAdlSelected.size}
           </span>
@@ -2157,6 +2172,40 @@ export default function ClientDetailContent({ client, representatives = [], care
       </button>
     </div>
   )
+
+  const recurringTaskPreviewDates = addVisitModalOpen && addVisitTab === 'adls' && visitForm.isRecurring &&
+    taskAssignmentMode === 'care_plan' && visitForm.repeatFrequency && visitForm.repeatStart
+    ? (() => {
+        const window = getThreeWeekRollingWindowPacific()
+        return expandSeriesOccurrences({
+          repeat_frequency: visitForm.repeatFrequency,
+          repeat_start: visitForm.repeatStart,
+          repeat_end: visitForm.repeatEnd || null,
+          days_of_week: visitForm.repeatDays,
+          repeat_monthly_rules: visitForm.repeatMonthlyRules.filter(
+            (rule): rule is { ordinal: number; weekday: number } => rule.ordinal !== null && rule.weekday !== null),
+          rangeStart: window.windowStart, rangeEnd: window.horizonEnd,
+        }, 'initial').slice(0, 7)
+      })()
+    : []
+  const automaticTaskNames = new Map(localSkilledCarePlanTasks.map(task => [task.task_id, task.name]))
+  const taskModeOptions = (allowModeChange: boolean) => <fieldset className="space-y-2">
+    <legend className="text-sm font-medium text-gray-900">Task assignment</legend>
+    {allowModeChange ? <>
+      <label className="flex items-start gap-2 text-sm rounded-lg border border-gray-200 p-3">
+        <input type="radio" name="recurring-task-mode" checked={taskAssignmentMode === 'care_plan'}
+          onChange={() => { setTaskAssignmentMode('care_plan'); setRefreshCarePlanTasks(false) }} />
+        <span><span className="font-medium">Follow client care plan</span><br />
+          <span className="text-gray-600">Each visit includes the tasks due on its own date and time.</span></span>
+      </label>
+      <label className="flex items-start gap-2 text-sm rounded-lg border border-gray-200 p-3">
+        <input type="radio" name="recurring-task-mode" checked={taskAssignmentMode === 'fixed'}
+          onChange={() => { setTaskAssignmentMode('fixed'); setRefreshCarePlanTasks(false) }} />
+        <span><span className="font-medium">Use selected tasks</span><br />
+          <span className="text-gray-600">Repeat the selected checklist for every visit.</span></span>
+      </label>
+    </> : <p className="text-sm text-gray-700">{taskAssignmentMode === 'care_plan' ? 'Follow client care plan' : 'Use selected tasks'}. Choose all upcoming visits to change the series mode.</p>}
+  </fieldset>
 
   /** US ZIP: first 5 digits for `zipcodes` lookup (strips ZIP+4). */
   const normalizeUsZipForLookup = (zip: unknown): string | null => {
@@ -2189,7 +2238,7 @@ export default function ClientDetailContent({ client, representatives = [], care
   },[caregiverPickerOpen,caregiverMatcher])
   const caregiverMatchOptions = useMemo(() => {
     if (!caregiverPickerOpen || !caregiverMatcher || caregiverAvailabilityStatus !== 'ready') return []
-    const visitDate = visitForm.isRecurring ? visitForm.repeatStart : visitForm.date
+    const visitDate = editVisitModalOpen || !visitForm.isRecurring ? visitForm.date : visitForm.repeatStart
     const selectedAddr = addresses.find(a => a.id === visitForm.addressId)
     const clientZip = normalizeUsZipForLookup(selectedAddr?.zip_code ?? localClient.zip_code)
 
@@ -2241,6 +2290,7 @@ export default function ClientDetailContent({ client, representatives = [], care
     visitForm.date,
     visitForm.repeatStart,
     visitForm.isRecurring,
+    editVisitModalOpen,
     visitForm.addressId,
     addresses,
     visitDateSchedules,
@@ -2330,6 +2380,8 @@ export default function ClientDetailContent({ client, representatives = [], care
     setCaregiverPickerOpen(false)
     setCaregiverAvailabilityStatus('idle')
     manualVisitTaskChoices.current.clear()
+    setTaskAssignmentMode('care_plan')
+    setRefreshCarePlanTasks(false)
     setVisitDateSchedulesForDate(null)
     setVisitDateSchedulesLoadError(false)
     setVisitForm({
@@ -2364,6 +2416,8 @@ export default function ClientDetailContent({ client, representatives = [], care
     setCaregiverPickerOpen(false)
     setCaregiverAvailabilityStatus('idle')
     manualVisitTaskChoices.current.clear()
+    setTaskAssignmentMode('care_plan')
+    setRefreshCarePlanTasks(false)
     setVisitDateSchedulesForDate(null)
     setVisitDateSchedulesLoadError(false)
     setVisitForm({
@@ -2399,13 +2453,16 @@ export default function ClientDetailContent({ client, representatives = [], care
     }
   }
 
-  const openEditVisitModal = (schedule: ScheduleRow) => {
+  const openEditVisitModal = (schedule: ScheduleRow, reviewingSeries = false) => {
     const start = (schedule.start_time ?? '09:00').slice(0, 5)
     const end = (schedule.end_time ?? '10:00').slice(0, 5)
     setCaregiverPickerOpen(false)
     setCaregiverAvailabilityStatus('idle')
     setEditingSchedule(schedule)
-    setEditRecurringApplyScope(schedule.is_recurring ? 'weekday_in_series' : 'this_visit')
+    setTaskAssignmentMode(schedule.task_assignment_mode ?? 'fixed')
+    setRefreshCarePlanTasks(false)
+    setEditRecurringApplyScope(reviewingSeries ? 'this_and_future'
+      : schedule.is_recurring && schedule.task_assignment_mode !== 'care_plan' ? 'weekday_in_series' : 'this_visit')
     setVisitForm({
       date: schedule.date,
       endDate: schedule.end_date ?? schedule.date,
@@ -2479,7 +2536,12 @@ export default function ClientDetailContent({ client, representatives = [], care
       setVisitError('Please select a billing contract.')
       return
     }
-    if (visitAdlSelected.size === 0) {
+    const automatic = visitForm.isRecurring && taskAssignmentMode === 'care_plan'
+    if (automatic && !visitForm.addressId) {
+      setVisitError('Select a saved visit address for automatic recurring visits.')
+      return
+    }
+    if (!automatic && visitAdlSelected.size === 0) {
       setVisitError(
         selectedVisitContract?.service_type === 'skilled'
           ? 'Please select at least one skilled task in the Tasks tab.'
@@ -2495,12 +2557,17 @@ export default function ClientDetailContent({ client, representatives = [], care
       setVisitError('Please set Start Date in the Recurring section.')
       return
     }
-    if (visitForm.isRecurring && visitForm.repeatFrequency === 'daily' && !visitForm.repeatEnd) {
-      setVisitError('Please set End Date in the Recurring section for daily recurrence.')
+    if (visitForm.isRecurring && visitForm.repeatEnd && visitForm.repeatEnd < visitForm.repeatStart) {
+      setVisitError('End Date must be on or after Start Date.')
       return
     }
     if (visitForm.isRecurring && visitForm.repeatFrequency === 'weekly' && visitForm.repeatDays.length === 0) {
       setVisitError('Please select at least one day of the week.')
+      return
+    }
+    const taskDate = visitForm.isRecurring ? visitForm.repeatStart : visitForm.date
+    if (!automatic && visitDateSchedulesForDate !== taskDate) {
+      setVisitError(visitDateSchedulesLoadError ? 'Retry loading the available tasks in the Tasks tab.' : 'Please wait for the available tasks to load.')
       return
     }
     setVisitError(null)
@@ -2590,7 +2657,7 @@ export default function ClientDetailContent({ client, representatives = [], care
         type: visitForm.type || 'Routine',
         caregiver_id: visitForm.caregiverId || null,
         notes: visitForm.notes || null,
-        adl_codes: Array.from(visitAdlSelected),
+        adl_codes: automatic ? [] : Array.from(visitAdlSelected),
         is_recurring: visitForm.isRecurring,
         repeat_frequency: visitForm.isRecurring ? visitForm.repeatFrequency || null : null,
         days_of_week:
@@ -2635,6 +2702,7 @@ export default function ClientDetailContent({ client, representatives = [], care
             dates: datesToInsert,
             repeat_start: repeatStart,
             repeat_end: repeatEndForSeries,
+            task_assignment_mode: taskAssignmentMode,
           },
         }, scheduleReviewPurpose === 'save' ? scheduleOverride : undefined)
         if (result.limitReview) return showScheduleLimitReview(result.limitReview)
@@ -2683,12 +2751,23 @@ export default function ClientDetailContent({ client, representatives = [], care
     }
     const selectedContract = activeContracts.find((c) => c.id === visitForm.contractId) ?? null
     const selectedServiceType = selectedContract?.service_type ?? 'non_skilled'
-    if (visitAdlSelected.size === 0) {
+    const automatic = Boolean(editingSchedule.is_recurring && editRecurringApplyScope !== 'this_visit' && taskAssignmentMode === 'care_plan')
+    const singleRefresh = editingSchedule.task_assignment_mode === 'care_plan' && editRecurringApplyScope === 'this_visit' && refreshCarePlanTasks
+    if (automatic && editingSchedule.task_assignment_mode !== 'care_plan' && !refreshCarePlanTasks) {
+      setVisitError('In the Tasks tab, confirm applying the current care plan to upcoming visits.')
+      return
+    }
+    if (!automatic && !singleRefresh && visitAdlSelected.size === 0 &&
+      (editingSchedule.task_assignment_mode !== 'care_plan' || editRecurringApplyScope !== 'this_visit')) {
       setVisitError(
         selectedVisitContract?.service_type === 'skilled'
           ? 'Please select at least one skilled task in the Tasks tab.'
           : 'Please select at least one ADL task in the Tasks tab.'
       )
+      return
+    }
+    if (!automatic && !singleRefresh && visitDateSchedulesForDate !== visitForm.date) {
+      setVisitError(visitDateSchedulesLoadError ? 'Retry loading the available tasks in the Tasks tab.' : 'Please wait for the available tasks to load.')
       return
     }
     if (!visitForm.isRecurring && !visitForm.date) {
@@ -2723,21 +2802,39 @@ export default function ClientDetailContent({ client, representatives = [], care
           date: undefined,
           end_date: undefined,
         }
+        const detailsUnchanged = dateToSave === editingSchedule.date &&
+          updatePatch.start_time === (editingSchedule.start_time ?? '09:00').slice(0,5) &&
+          updatePatch.end_time === (editingSchedule.end_time ?? '10:00').slice(0,5) &&
+          updatePatch.end_date === (editingSchedule.end_date && editingSchedule.end_date > editingSchedule.date ? editingSchedule.end_date : null) &&
+          updatePatch.contract_id === editingSchedule.contract_id &&
+          updatePatch.service_type === (editingSchedule.service_type ?? 'non_skilled') &&
+          updatePatch.description === (editingSchedule.description || null) &&
+          updatePatch.type === (editingSchedule.type || 'Routine') &&
+          updatePatch.caregiver_id === (editingSchedule.caregiver_id ?? null) &&
+          updatePatch.notes === (editingSchedule.notes || null) &&
+          updatePatch.patient_address_id === (editingSchedule.patient_address_id ?? null)
+        const refreshOnly = Boolean(automatic && refreshCarePlanTasks && editingSchedule.refill_ready && detailsUnchanged)
         const bulk = await q.updateRecurringSchedulesByScope({
           seed_schedule_id: editingSchedule.id,
           scope: editRecurringApplyScope,
           apply_from_date: editingSchedule.date,
-          end_day_offset: offset,
+          end_day_offset: refreshOnly ? undefined : offset,
           confirm_refill_template: editRecurringApplyScope !== 'weekday_in_series' || editingSchedule.refill_ready === true,
-          patch: bulkPatch,
+          task_assignment_mode: taskAssignmentMode,
+          refresh_care_plan_tasks: automatic && refreshCarePlanTasks,
+          refresh_care_plan_tasks_only: refreshOnly,
+          patch: refreshOnly ? {} : bulkPatch,
         }, scheduleReviewPurpose === 'save' ? scheduleOverride : undefined)
         if (bulk.limitReview) return showScheduleLimitReview(bulk.limitReview)
         if (bulk.error) {
           setVisitError(bulk.error.message ?? 'Failed to update recurring visits.')
           return
         }
+        if (bulk.taskRefresh) toast.success(`Care plan reviewed for ${bulk.taskRefresh.refreshed} upcoming visits; ${bulk.taskRefresh.skipped} visits retained their checklists.`)
       } else {
-        const result = await q.updateSchedule(editingSchedule.id, updatePatch, scheduleReviewPurpose === 'save' ? scheduleOverride : undefined)
+        const result = await q.updateSchedule(editingSchedule.id, singleRefresh
+          ? { ...updatePatch, adl_codes: undefined, refresh_care_plan_tasks: true }
+          : updatePatch, scheduleReviewPurpose === 'save' ? scheduleOverride : undefined)
         if (result.limitReview) return showScheduleLimitReview(result.limitReview)
         if (result.error) {
           setVisitError(result.error.message ?? 'Failed to update visit.')
@@ -4021,7 +4118,7 @@ export default function ClientDetailContent({ client, representatives = [], care
                 {refillReviewVisit && (
                   <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
                     <p role="status">Refill needs review for {refillReviewVisit.refill_review_date}. {refillReviewLabels[refillReviewVisit.refill_review_code ?? '']}</p>
-                    <Button variant="secondary" size="sm" type="button" onClick={() => openEditVisitModal(refillReviewVisit)}>Review series</Button>
+                    <Button variant="secondary" size="sm" type="button" onClick={() => openEditVisitModal(refillReviewVisit, true)}>Review series</Button>
                   </div>
                 )}
                 {/* Calendar grid with unassigned task counts */}
@@ -5803,6 +5900,7 @@ export default function ClientDetailContent({ client, representatives = [], care
                       />
                       <Calendar className="absolute right-2.5 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400 pointer-events-none" />
                     </div>
+                    <p className="mt-1 text-xs text-gray-600">Leave blank for an ongoing series if the contract permits it.</p>
                   </div>
                 </div>
               </div>
@@ -5812,6 +5910,14 @@ export default function ClientDetailContent({ client, representatives = [], care
 
         {addVisitTab === 'adls' && (
           <div className="space-y-4">
+            {visitForm.isRecurring && taskModeOptions(true)}
+            {visitForm.isRecurring && taskAssignmentMode === 'care_plan' ? (
+              <RecurringCarePlanPreview patientId={localClient.id} contractId={visitForm.contractId} addressId={visitForm.addressId}
+                dates={recurringTaskPreviewDates} startTime={visitForm.startTime.slice(0,5)} endTime={visitForm.endTime.slice(0,5)}
+                endOffset={visitForm.endDate > visitForm.date
+                  ? Math.round((Date.parse(`${visitForm.endDate}T00:00:00Z`) - Date.parse(`${visitForm.date}T00:00:00Z`))/86_400_000) : 0}
+                names={automaticTaskNames} />
+            ) : <>
             <div className="flex items-center justify-between text-sm">
               <span className="font-medium text-gray-700">
                 {selectedVisitContract?.service_type === 'skilled'
@@ -5824,8 +5930,11 @@ export default function ClientDetailContent({ client, representatives = [], care
             </div>
             <div className="max-h-160 overflow-y-auto space-y-2 border border-gray-200 rounded-lg p-2">
               {visitDateSchedulesLoadError ? (
-                <p className="text-sm text-red-600 p-3" role="alert">Unable to load available tasks. Close and reopen the visit to try again.</p>
-              ) : !visitForm.isRecurring && visitForm.date && visitDateSchedulesForDate !== visitForm.date ? (
+                <div className="flex items-center gap-2 p-3">
+                  <p className="text-sm text-red-600" role="alert">Unable to load available tasks.</p>
+                  <Button variant="secondary" size="sm" type="button" onClick={() => setVisitDateSchedulesRetry(value => value + 1)}>Retry</Button>
+                </div>
+              ) : (visitForm.isRecurring ? visitForm.repeatStart : visitForm.date) && visitDateSchedulesForDate !== (visitForm.isRecurring ? visitForm.repeatStart : visitForm.date) ? (
                 <p className="text-sm text-gray-500 p-3" role="status">Loading available tasks for this date...</p>
               ) : selectedVisitContract?.service_type === 'skilled'
                 ? localSkilledCarePlanTasks.length === 0 ? (
@@ -5873,6 +5982,7 @@ export default function ClientDetailContent({ client, representatives = [], care
                 {new Date((visitForm.isRecurring ? visitForm.repeatStart : visitForm.date)! + 'T12:00:00').toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })}.
               </p>
             )}
+            </>}
           </div>
         )}
 
@@ -6061,7 +6171,12 @@ export default function ClientDetailContent({ client, representatives = [], care
               <div className="space-y-2 rounded-lg border border-gray-200 bg-gray-50 p-3">
                 <label htmlFor="visit-series-edit-scope" className="block text-sm font-medium text-gray-900">Apply changes to</label>
                 <select id="visit-series-edit-scope" value={editRecurringApplyScope}
-                  onChange={(event) => setEditRecurringApplyScope(event.target.value as typeof editRecurringApplyScope)}
+                  onChange={(event) => {
+                    const scope = event.target.value as typeof editRecurringApplyScope
+                    setEditRecurringApplyScope(scope)
+                    if (scope !== 'all_in_series') setTaskAssignmentMode(editingSchedule.task_assignment_mode ?? 'fixed')
+                    setRefreshCarePlanTasks(false)
+                  }}
                   className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"
                   disabled={isSavingVisit}>
                   <option value="this_visit">This visit only</option>
@@ -6088,6 +6203,27 @@ export default function ClientDetailContent({ client, representatives = [], care
 
         {addVisitTab === 'adls' && (
           <div className="space-y-4">
+            {editingSchedule?.is_recurring && editRecurringApplyScope !== 'this_visit' &&
+              taskModeOptions(editRecurringApplyScope === 'all_in_series')}
+            {editingSchedule?.task_assignment_mode === 'care_plan' && editRecurringApplyScope === 'this_visit' && (
+              <label className="flex items-start gap-2 rounded-lg border border-gray-200 p-3 text-sm">
+                <input type="checkbox" checked={refreshCarePlanTasks} disabled={isSavingVisit}
+                  onChange={event => setRefreshCarePlanTasks(event.target.checked)} />
+                <span><span className="font-medium">Apply the current care plan to this visit</span><br />
+                  <span className="text-gray-600">Refresh from the current plan or restore automatic assignment after a manual override. Moving an automatically managed visit also recalculates its tasks.</span></span>
+              </label>
+            )}
+            {editingSchedule?.is_recurring && editRecurringApplyScope !== 'this_visit' && taskAssignmentMode === 'care_plan' ? (
+              <label className="flex items-start gap-2 rounded-lg border border-gray-200 p-3 text-sm">
+                <input type="checkbox" checked={refreshCarePlanTasks}
+                  disabled={isSavingVisit}
+                  onChange={event => setRefreshCarePlanTasks(event.target.checked)} />
+                <span><span className="font-medium">Apply the current care plan to upcoming visits in the selected scope</span><br />
+                  <span className="text-gray-600">Individual overrides and visits with recorded care are preserved. Schedule changes and new refills use the current plan.</span></span>
+              </label>
+            ) : editingSchedule?.task_assignment_mode === 'care_plan' && editRecurringApplyScope === 'this_visit' && refreshCarePlanTasks ? (
+              <p className="text-sm text-gray-600">The checklist will be recalculated when you save.</p>
+            ) : <>
             <div className="flex items-center justify-between text-sm">
               <span className="font-medium text-gray-700">
                 {selectedVisitContract?.service_type === 'skilled'
@@ -6099,7 +6235,14 @@ export default function ClientDetailContent({ client, representatives = [], care
               )}
             </div>
             <div className="max-h-160 overflow-y-auto space-y-2 border border-gray-200 rounded-lg p-2">
-              {selectedVisitContract?.service_type === 'skilled'
+              {visitDateSchedulesLoadError ? (
+                <div className="flex items-center gap-2 p-3">
+                  <p className="text-sm text-red-600" role="alert">Unable to load available tasks.</p>
+                  <Button variant="secondary" size="sm" type="button" onClick={() => setVisitDateSchedulesRetry(value => value + 1)}>Retry</Button>
+                </div>
+              ) : visitForm.date && visitDateSchedulesForDate !== visitForm.date ? (
+                <p className="text-sm text-gray-500 p-3" role="status">Loading available tasks for this date...</p>
+              ) : selectedVisitContract?.service_type === 'skilled'
                 ? localSkilledCarePlanTasks.length === 0 ? (
                     <p className="text-sm text-gray-500 p-3">
                       No skilled tasks configured. Add them in the Skilled Tasks tab and set days/times first.
@@ -6139,14 +6282,15 @@ export default function ClientDetailContent({ client, representatives = [], care
                     return renderVisitAdlSelectionList(dayOfWeekDb, assignedSlots)
                   })()}
             </div>
-            {(visitForm.isRecurring ? visitForm.repeatStart : visitForm.date) && (
+            {visitForm.date && (
               <p className="text-xs text-gray-500">
                 {selectedVisitContract?.service_type === 'skilled'
                   ? 'Task slots already assigned to another visit are shown below as unavailable for '
                   : 'ADL/IADL slots already assigned to another visit are shown below as unavailable for '}
-                {new Date((visitForm.isRecurring ? visitForm.repeatStart : visitForm.date)! + 'T12:00:00').toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })}.
+                {new Date(visitForm.date + 'T12:00:00').toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })}.
               </p>
             )}
+            </>}
           </div>
         )}
 

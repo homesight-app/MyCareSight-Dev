@@ -9,6 +9,7 @@ import {
   type ManagerVisitEditSnapshot,
 } from '@/lib/schemas/manager-visit-edit'
 import { resolveVisitTimezoneFromZip } from '@/lib/visit-location-timezone'
+import { refreshMovedManagedCarePlanTasks } from '@/lib/repositories/recurring-care-plan-tasks'
 import type { VisitLocationExceptionReason } from '@/lib/visit-location-exceptions'
 import { enforceWeeklyScheduleLimits, lockScheduleClientByVisit, readWeeklyScheduleChanges, WeeklyScheduleReviewRequired } from '@/lib/repositories/weekly-scheduling-limits'
 import type { WeeklyScheduleLimitReview, WeeklyScheduleOverride } from '@/lib/schemas/weekly-scheduling-limits'
@@ -28,6 +29,7 @@ type VisitRow = {
   visit_timezone: ManagerVisitEditSnapshot['visitTimezone']
   status: string
   updated_at: string
+  care_plan_managed_tasks: boolean
 }
 
 type TimeRow = {
@@ -106,10 +108,10 @@ function hasRecordedTime(entry: TimeRow | undefined) {
 async function loadVisitForActor(agencyId: string, visitId: string, lock = false) {
   const rows = lock
     ? await sql<VisitRow[]>`SELECT id,agency_id,patient_id,caregiver_member_id,contract_id,service_type,
-        visit_date,scheduled_end_date,scheduled_start_time,scheduled_end_time,visit_timezone,status,updated_at,patient_address_id
+        visit_date,scheduled_end_date,scheduled_start_time,scheduled_end_time,visit_timezone,status,updated_at,patient_address_id,care_plan_managed_tasks
         FROM public.scheduled_visits WHERE id=${visitId}::uuid AND agency_id=${agencyId}::uuid FOR UPDATE`
     : await sql<VisitRow[]>`SELECT id,agency_id,patient_id,caregiver_member_id,contract_id,service_type,
-        visit_date,scheduled_end_date,scheduled_start_time,scheduled_end_time,visit_timezone,status,updated_at,patient_address_id
+        visit_date,scheduled_end_date,scheduled_start_time,scheduled_end_time,visit_timezone,status,updated_at,patient_address_id,care_plan_managed_tasks
         FROM public.scheduled_visits WHERE id=${visitId}::uuid AND agency_id=${agencyId}::uuid`
   const visit = rows[0]
   if (!visit) throw new ManagerVisitEditError('Visit not found in your agency.')
@@ -356,6 +358,13 @@ export async function updateManagerVisit(input: ManagerVisitEditInput, override?
       const updatedVisit = updatedRows[0]
       if (!updatedVisit) throw new Error('Visit was not updated')
       if (checkHours) await enforceWeeklyScheduleLimits(actor,visit.patient_id,before,[visit.id],override)
+      if (data.scope === 'schedule') {
+        const refreshed = await refreshMovedManagedCarePlanTasks({agencyId:actor.agencyId,patientId:visit.patient_id,previous:[visit]})
+        if (refreshed?.refreshed) await sql`INSERT INTO public.audit_log
+          (agency_id,table_name,record_id,action,performed_by_user_id,details)
+          VALUES(${actor.agencyId}::uuid,'scheduled_visits',${visit.id}::uuid,'UPDATE',${actor.id}::uuid,
+            ${JSON.stringify({operation:'refresh_recurring_care_plan_tasks',count:refreshed.refreshed})}::jsonb)`
+      }
       const correctedStatus = updatedVisit.status
 
       let entryId = entry?.id ?? null

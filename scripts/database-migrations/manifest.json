@@ -656,6 +656,44 @@
         "production",
         "environment-base"
       ]
+    },
+    {
+      "id": "071",
+      "name": "recurring-care-plan-task-assignment",
+      "file": "071-recurring-care-plan-task-assignment.sql",
+      "verifier": "071-verify-recurring-care-plan-task-assignment.sql",
+      "checksumSha256": "ece9c06171ee7911e518bd5e639db00f0cb0b09ea5e89f82e4b6b765e8be27da",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": []
+      },
+      "environments": [
+        "development",
+        "uat",
+        "production-staging",
+        "production",
+        "environment-base"
+      ]
+    },
+    {
+      "id": "072",
+      "name": "recurring-care-plan-task-reconciliation",
+      "file": "072-recurring-care-plan-task-reconciliation.sql",
+      "verifier": "072-verify-recurring-care-plan-task-reconciliation.sql",
+      "checksumSha256": "b123e86f53093fbccbc3e90299b917b8e44169fdd5089de6ff84672afc597d5d",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": []
+      },
+      "environments": [
+        "development",
+        "uat",
+        "production-staging",
+        "production",
+        "environment-base"
+      ]
     }
   ]
 }

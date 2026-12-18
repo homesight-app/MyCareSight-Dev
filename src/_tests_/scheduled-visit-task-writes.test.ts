@@ -62,18 +62,29 @@ test('recurring checklist creation inserts 100,000 task rows using three SQL bin
 }, 30_000)
 
 test.each([
-  { requested: ['Practice task'], status: 'scheduled', hasTime: false, hasEvidence: true, rejected: false },
-  { requested: ['Replacement'], status: 'scheduled', hasTime: false, hasEvidence: true, rejected: true },
-  { requested: ['Replacement'], status: 'completed', hasTime: false, hasEvidence: false, rejected: true },
-  { requested: ['Replacement'], status: 'scheduled', hasTime: true, hasEvidence: false, rejected: true },
-])('checklist edit preserves records when requested=$requested, status=$status, time=$hasTime, task details=$hasEvidence', async ({ requested, status, hasTime, hasEvidence, rejected }) => {
+  { requested: ['Practice task'], status: 'scheduled', hasTime: false, hasEvidence: true, hasDocumentation: false, rejected: false, replaces: false },
+  { requested: ['Replacement'], status: 'scheduled', hasTime: false, hasEvidence: true, hasDocumentation: false, rejected: true, replaces: false },
+  { requested: ['Replacement'], status: 'completed', hasTime: false, hasEvidence: false, hasDocumentation: false, rejected: true, replaces: false },
+  { requested: ['Replacement'], status: 'scheduled', hasTime: true, hasEvidence: false, hasDocumentation: false, rejected: true, replaces: false },
+  { requested: ['Replacement'], status: 'scheduled', hasTime: false, hasEvidence: false, hasDocumentation: true, rejected: true, replaces: false },
+  { requested: ['Replacement'], status: 'scheduled', hasTime: false, hasEvidence: false, hasDocumentation: false, rejected: false, replaces: true },
+])('checklist edit when requested=$requested, status=$status, time=$hasTime, task details=$hasEvidence, documentation=$hasDocumentation', async ({ requested, status, hasTime, hasEvidence, hasDocumentation, rejected, replaces }) => {
   tag.mockClear()
-  tag.mockImplementation((strings: TemplateStringsArray) => {
+  tag.mockImplementation((strings: TemplateStringsArray, ...values: unknown[]) => {
     if (!('raw' in strings)) return {}
     const query = strings.join(' ')
     if (query.includes('FROM scheduled_visits')) return [{ agency_id: agencyId, status }]
+    if (query.includes('FROM visit_time_entries')) {
+      expect(query).toContain('JOIN visit_task_documentation documentation')
+      expect(values).toEqual([agencyId, visit.id, agencyId, visit.id])
+      return [{ exists: hasTime || hasDocumentation }]
+    }
+    if (query.includes('DELETE FROM scheduled_visit_tasks')) return []
+    if (query.includes('INSERT INTO scheduled_visit_tasks')) {
+      expect(values).toEqual([agencyId, [visit.id], requested])
+      return []
+    }
     if (query.includes('FROM scheduled_visit_tasks')) return [{ legacy_task_code: 'Practice task', sort_order: 0, has_evidence: hasEvidence }]
-    if (query.includes('FROM visit_time_entries')) return hasTime ? [{}] : []
     if (query.includes('UPDATE scheduled_visits')) return [visit]
     throw new Error('Unexpected synthetic query')
   })
@@ -81,6 +92,8 @@ test.each([
   if (rejected) expect(result.error?.message).toMatch(/recorded visit details/i)
   else expect(result.data?.adl_codes).toEqual(requested)
   const statements = tag.mock.calls.map(([strings]) => 'raw' in strings ? strings.join(' ') : '')
-  expect(statements.some((statement) => statement.includes('DELETE FROM scheduled_visit_tasks'))).toBe(false)
+  expect(statements.some((statement) => statement.includes('DELETE FROM scheduled_visit_tasks'))).toBe(replaces)
+  expect(statements.some((statement) => statement.includes('INSERT INTO scheduled_visit_tasks'))).toBe(replaces)
+  expect(statements.some((statement) => statement.includes('FROM visit_time_entries'))).toBe(requested[0] !== 'Practice task')
   expect(statements.some((statement) => statement.includes('UPDATE scheduled_visits'))).toBe(!rejected)
 })

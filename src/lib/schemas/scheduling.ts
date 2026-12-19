@@ -28,12 +28,17 @@ export const scheduleCreateSchema = z.object({
   end_date: date.nullable().optional(),
 }).strict()
 
+const taskAssignmentMode = z.enum(['fixed','care_plan','selected_care_plan'])
+const selectedCarePlanTasks = z.array(z.string().trim().min(1).max(300).refine(code=>!code.includes('::'))).min(1).max(100)
+
 export const recurringScheduleCreateSchema = scheduleCreateSchema.omit({ date: true }).extend({
   dates: z.array(date).min(1).max(1000),
   repeat_start: date,
   end_day_offset: z.number().int().min(0).max(7).optional(),
-  task_assignment_mode: z.enum(['fixed','care_plan']).optional(),
-}).strict()
+  task_assignment_mode: taskAssignmentMode.optional(),
+  selected_care_plan_tasks: selectedCarePlanTasks.optional(),
+}).strict().refine(input => (input.task_assignment_mode === 'selected_care_plan') === !!input.selected_care_plan_tasks,
+  'Select care plan tasks for the selected-task assignment mode.')
 
 export const scheduleUpdateSchema = z.object({
   date: date.optional(), start_time: time, end_time: time, description: text,
@@ -57,7 +62,8 @@ export const recurringScheduleUpdateSchema = z.object({
   apply_from_date: date.nullable().optional(),
   end_day_offset: z.number().int().min(0).max(7).optional(),
   confirm_refill_template: z.boolean().optional(),
-  task_assignment_mode: z.enum(['fixed','care_plan']).optional(),
+  task_assignment_mode: taskAssignmentMode.optional(),
+  selected_care_plan_tasks: selectedCarePlanTasks.optional(),
   refresh_care_plan_tasks: z.boolean().optional(),
   refresh_care_plan_tasks_only: z.boolean().optional(),
   patch: scheduleUpdateSchema,

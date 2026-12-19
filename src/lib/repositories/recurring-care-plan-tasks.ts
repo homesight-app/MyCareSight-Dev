@@ -4,8 +4,9 @@ import sql from '@/db'
 import { z } from 'zod'
 import type { FinancialReadActor } from '@/lib/repositories/visit-financial-reads'
 import { resolveVisitTimezoneFromZip } from '@/lib/visit-location-timezone'
+import { isCompletePatientAddress, type PatientAddressData } from '@/lib/schemas/patient-address'
 
-export type TaskAssignmentMode = 'fixed' | 'care_plan'
+export type TaskAssignmentMode = 'fixed' | 'care_plan' | 'selected_care_plan'
 export type RecurringTaskPreview = { date: string; codes: string[] }
 export type ManagedVisitSchedule = {
   id: string
@@ -29,14 +30,15 @@ export async function previewRecurringCarePlan(actor: FinancialReadActor, input:
   if (!parsed.success) return { error: 'Select a contract, address, visit times and recurrence first.' }
   const { patientId, contractId, addressId, dates, startTime, endTime, endOffset } = parsed.data
   try {
-    const [scope] = await sql<{ zip_code: string; service_type: string }[]>`
-        SELECT address.zip_code,contract.service_type FROM public.patients patient
+    const [scope] = await sql<(PatientAddressData & {service_type:string})[]>`
+        SELECT address.label,address.street_address,address.city,address.state,address.zip_code,address.is_primary,contract.service_type FROM public.patients patient
         JOIN public.patient_addresses address ON address.patient_id=patient.id AND address.agency_id=patient.agency_id
         JOIN public.patient_service_contracts contract ON contract.patient_id=patient.id AND contract.agency_id=patient.agency_id
         WHERE patient.id=${patientId}::uuid AND patient.agency_id=${actor.agencyId}::uuid
           AND address.id=${addressId}::uuid AND contract.id=${contractId}::uuid AND contract.contract_type<>'weekly_hours'
     `
     if (!scope) return { error: 'Visit address or contract could not be found.' }
+    if (!isCompletePatientAddress(scope)) return { error:'Select a complete visit location to preview tasks.' }
     const timezone = resolveVisitTimezoneFromZip(scope.zip_code)
     if (!timezone) return { error: 'Select a visit address with a supported time zone.' }
     const storageTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone
@@ -49,7 +51,7 @@ export async function previewRecurringCarePlan(actor: FinancialReadActor, input:
     await sql`INSERT INTO public.audit_log(agency_id,table_name,record_id,action,performed_by_user_id,details)
         VALUES(${actor.agencyId}::uuid,'patient_care_plan_tasks',${patientId}::uuid,'READ',${actor.id}::uuid,
           ${JSON.stringify({ operation: 'preview_recurring_care_plan_tasks', count: rows.length })}::jsonb)`
-    if (rows.some(row => row.codes.length > 100)) return { error: 'A visit has more than 100 due tasks. Review the client care plan.' }
+    // A selected subset can fit the per-visit limit even if the full plan exceeds it.
     return { data: rows }
   } catch {
     return { error: 'Unable to preview the care plan. Try again.' }
@@ -59,14 +61,14 @@ export async function previewRecurringCarePlan(actor: FinancialReadActor, input:
 /** All dates are distinct occurrences in one patient-locked recurring creation. */
 export async function assignInitialRecurringCareTasks(input: {
   agencyId: string; patientId: string; serviceType: string; visitIds: string[];
-  startTime: string; endTime: string; endOffset: number;
+  startTime: string; endTime: string; endOffset: number; selectedTasks?: string[];
 }): Promise<Map<string, string[]>> {
   const storageTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone
   const rows = await sql<{ id: string; codes: string[] }[]>`
     WITH resolved AS MATERIALIZED (
-      SELECT visit.id,public.resolve_recurring_care_tasks(${input.agencyId}::uuid,${input.patientId}::uuid,
+      SELECT visit.id,public.restrict_recurring_care_tasks(public.resolve_recurring_care_tasks(${input.agencyId}::uuid,${input.patientId}::uuid,
         ${input.serviceType},visit.series_occurrence_date,${input.startTime}::time,${input.endTime}::time,
-        ${input.endOffset},${storageTimezone},visit.id) AS codes
+        ${input.endOffset},${storageTimezone},visit.id),${input.selectedTasks ?? null}::text[]) AS codes
       FROM public.scheduled_visits visit WHERE visit.agency_id=${input.agencyId}::uuid
         AND visit.patient_id=${input.patientId}::uuid AND visit.id=ANY(${input.visitIds}::uuid[])
     ), inserted AS (
@@ -96,11 +98,12 @@ export async function refreshScheduledCarePlanTasks(input: {
     WITH eligible AS MATERIALIZED (
       SELECT visit.id,visit.agency_id,visit.patient_id,coalesce(visit.service_type,'non_skilled') AS service,
         visit.visit_date+visit.scheduled_start_time AS starts_at,
-        local_times.starts::date AS care_day,
+        local_times.starts::date AS care_day, series.selected_care_plan_tasks,
         coalesce(${input.startTime ?? null}::time,local_times.starts::time) AS start_time,
         coalesce(${input.endTime ?? null}::time,local_times.ends::time) AS end_time,
         coalesce(${input.endOffset ?? null}::integer,greatest(0,local_times.ends::date-local_times.starts::date)) AS end_offset
       FROM public.scheduled_visits visit
+      LEFT JOIN public.visit_series series ON series.id=visit.visit_series_id AND series.agency_id=visit.agency_id AND series.patient_id=visit.patient_id
       CROSS JOIN LATERAL (SELECT
         ((visit.visit_date+visit.scheduled_start_time) AT TIME ZONE 'UTC' AT TIME ZONE ${storageTimezone}) AS starts,
         ((coalesce(visit.scheduled_end_date,visit.visit_date)+visit.scheduled_end_time)
@@ -120,9 +123,9 @@ export async function refreshScheduledCarePlanTasks(input: {
     ), assigned AS (
       SELECT grouped.id,task.code,task.ordinal,
         row_number() OVER(PARTITION BY grouped.care_day,task.code ORDER BY grouped.starts_at,grouped.id) AS priority
-      FROM grouped CROSS JOIN LATERAL unnest(public.resolve_recurring_care_tasks(grouped.agency_id,grouped.patient_id,
+      FROM grouped CROSS JOIN LATERAL unnest(public.restrict_recurring_care_tasks(public.resolve_recurring_care_tasks(grouped.agency_id,grouped.patient_id,
         grouped.service,grouped.care_day,grouped.start_time,grouped.end_time,grouped.end_offset,
-        ${storageTimezone},grouped.id,grouped.replaced_ids)) WITH ORDINALITY task(code,ordinal)
+        ${storageTimezone},grouped.id,grouped.replaced_ids),grouped.selected_care_plan_tasks)) WITH ORDINALITY task(code,ordinal)
     )
     SELECT eligible.id,
       ARRAY(SELECT assigned.code FROM assigned WHERE assigned.id=eligible.id AND assigned.priority=1 ORDER BY assigned.ordinal) AS codes,
@@ -164,7 +167,7 @@ export async function refreshMovedManagedCarePlanTasks(input: {
     JOIN public.visit_series series ON series.id=visit.visit_series_id AND series.agency_id=visit.agency_id
       AND series.patient_id=visit.patient_id
     WHERE visit.agency_id=${input.agencyId}::uuid AND visit.patient_id=${input.patientId}::uuid
-      AND visit.care_plan_managed_tasks AND series.task_assignment_mode='care_plan' AND series.status='active'
+      AND visit.care_plan_managed_tasks AND series.task_assignment_mode IN ('care_plan','selected_care_plan') AND series.status='active'
       AND (visit.visit_date,visit.scheduled_start_time,visit.scheduled_end_time,
         coalesce(visit.scheduled_end_date,visit.visit_date),coalesce(visit.service_type,'non_skilled'))
         IS DISTINCT FROM (previous.visit_date,previous.scheduled_start_time,previous.scheduled_end_time,

@@ -182,7 +182,7 @@ function LocationForm({ snapshot, onClose, onSubmit, onSaved }: Pick<Props, 'sna
     mode: 'onBlur',
     defaultValues: {
       scope: 'location', scheduledVisitId: snapshot.scheduledVisitId, expectedUpdatedAt: snapshot.updatedAt,
-      patientAddressId: snapshot.patientAddressId ?? '', changeNote: '',
+      patientAddressId: snapshot.visitLocations.some(location=>location.id===snapshot.patientAddressId) ? snapshot.patientAddressId! : '', changeNote: '',
     },
   })
   const submit = handleSubmit(async values => {
@@ -206,6 +206,7 @@ function LocationForm({ snapshot, onClose, onSubmit, onSaved }: Pick<Props, 'sna
         </option>)}
       </select>
       <p className="mt-1 text-xs text-gray-500">The visit time zone is stored automatically from the selected address.</p>
+      {!snapshot.visitLocations.length && <p role="status" className="mt-1 text-sm text-amber-700">Add or complete an address in the client profile before changing the visit location.</p>}
       <FieldError message={errors.patientAddressId?.message} />
     </div>
     <NoteField register={register} error={errors.changeNote?.message} />

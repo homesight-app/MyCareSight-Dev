@@ -9,6 +9,7 @@ import {
   type ManagerVisitEditSnapshot,
 } from '@/lib/schemas/manager-visit-edit'
 import { resolveVisitTimezoneFromZip } from '@/lib/visit-location-timezone'
+import { isCompletePatientAddress } from '@/lib/schemas/patient-address'
 import { refreshMovedManagedCarePlanTasks } from '@/lib/repositories/recurring-care-plan-tasks'
 import type { VisitLocationExceptionReason } from '@/lib/visit-location-exceptions'
 import { enforceWeeklyScheduleLimits, lockScheduleClientByVisit, readWeeklyScheduleChanges, WeeklyScheduleReviewRequired } from '@/lib/repositories/weekly-scheduling-limits'
@@ -162,7 +163,7 @@ export async function readManagerVisitEditSnapshot(scheduledVisitId: string): Pr
         scheduledVisitId: visit.id,
         updatedAt: visit.updated_at,
         patientAddressId: visit.patient_address_id,
-        visitLocations: visitLocations.map(address => ({
+        visitLocations: visitLocations.filter(isCompletePatientAddress).map(address => ({
           id: address.id,
           label: `${address.label}${address.is_primary ? ' (Primary)' : ''}`,
           displayAddress: `${address.street_address}, ${address.city}, ${address.state} ${address.zip_code}`,
@@ -260,10 +261,10 @@ export async function updateManagerVisit(input: ManagerVisitEditInput, override?
       let scheduleTimezone = visit.visit_timezone
 
       if (data.scope === 'location') {
-        const [address] = await sql<{id:string;zip_code:string}[]>`SELECT id,zip_code FROM public.patient_addresses
+        const [address] = await sql<VisitLocationRow[]>`SELECT id,label,street_address,city,state,zip_code,is_primary FROM public.patient_addresses
           WHERE id=${data.patientAddressId}::uuid AND agency_id=${actor.agencyId}::uuid
             AND patient_id=${visit.patient_id}::uuid FOR UPDATE`
-        if (!address) throw new ManagerVisitEditError('Select a saved address for this client.')
+        if (!address || !isCompletePatientAddress(address)) throw new ManagerVisitEditError('Select a complete saved address for this client.')
         patientAddressId = address.id
         if (address.id !== visit.patient_address_id || !scheduleTimezone) {
           scheduleTimezone = resolveVisitTimezoneFromZip(address.zip_code)

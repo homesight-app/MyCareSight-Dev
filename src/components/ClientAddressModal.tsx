@@ -12,8 +12,9 @@ import { patientAddressSchema, type PatientAddressData } from '@/lib/schemas/pat
 import { addPatientAddressAction, updatePatientAddressAction } from '@/app/actions/patient-addresses'
 import type { PatientAddress } from '@/lib/supabase/query/patient-addresses'
 
-export default function ClientAddressModal({ patientId, address, firstAddress, onClose, onSaved }: {
+export default function ClientAddressModal({ patientId, address, firstAddress, nested = false, onClose, onSaved }: {
   patientId: string; address: PatientAddress | null; firstAddress: boolean
+  nested?: boolean
   onClose: () => void; onSaved: (address: PatientAddress) => void
 }) {
   const mounted = useRef(true)
@@ -49,7 +50,8 @@ export default function ClientAddressModal({ patientId, address, firstAddress, o
   const a11y = (key: keyof PatientAddressData) => ({
     'aria-invalid': !!errors[key], 'aria-describedby': errors[key] ? `address-${key}-error` : undefined,
   })
-  return <Modal isOpen onClose={close} title={address ? 'Edit Address' : 'Add Address'} closeOnBackdropClick={false} closeOnEscape={!isSubmitting}>
+  return <Modal isOpen onClose={close} title={address ? 'Edit Address' : 'Add Address'} closeOnBackdropClick={false} closeOnEscape={!isSubmitting}
+    overlayClassName={nested ? 'z-[100]' : undefined} lockBodyScroll={!nested}>
     <form noValidate onSubmit={submit} aria-label="Client address" className="space-y-4">
       <div><label htmlFor="address-label" className="block text-sm font-medium text-gray-700 mb-1">Label</label>
         <select id="address-label" className={`${controlClass} bg-white`} disabled={isSubmitting} {...register('label')} {...a11y('label')}>

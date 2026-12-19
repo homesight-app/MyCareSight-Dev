@@ -58,6 +58,8 @@ beforeEach(async () => {
     SET ROLE mycaresight_schema_owner;
     CREATE TABLE patients(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),agency_id uuid,status text DEFAULT 'active',updated_at timestamptz,created_at timestamptz DEFAULT now(),service_start_date date,service_end_date date,initial_assessment_date date,
       CONSTRAINT patients_status_check CHECK(status IN ('active','inactive','pending')));
+    CREATE TABLE patient_addresses(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),agency_id uuid,patient_id uuid,
+      label text,street_address text,city text,state text,zip_code text,is_primary boolean);
     CREATE TABLE user_profiles(id uuid PRIMARY KEY,agency_id uuid,role text,is_active boolean);
     CREATE TABLE user_agency_roles(user_id uuid,agency_id uuid,role text,status text);
     CREATE TABLE patient_status_schedules(id uuid,agency_id uuid,patient_id uuid,requested_by uuid,request_id uuid,
@@ -76,6 +78,8 @@ beforeEach(async () => {
     CREATE TABLE application_playbook_items(id uuid,application_id uuid);
     RESET ROLE;
     INSERT INTO patients(id,agency_id,status) VALUES ('${PATIENT}','${AGENCY}','pending'),('${FOREIGN}','${OTHER}','inactive');
+    INSERT INTO patient_addresses(agency_id,patient_id,label,street_address,city,state,zip_code,is_primary)
+      VALUES('${AGENCY}','${PATIENT}','Home','123 Synthetic Street','Synthetic City','CA','92056',true);
     INSERT INTO user_profiles VALUES ('${OWNER}','${AGENCY}','company_owner',true);
     INSERT INTO user_agency_roles VALUES ('${OWNER}','${AGENCY}','company_owner','active');
     ALTER TABLE patients ENABLE ROW LEVEL SECURITY; ALTER TABLE patients FORCE ROW LEVEL SECURITY;
@@ -100,6 +104,21 @@ async function snapshot() {
     notes:(await db.query('SELECT * FROM internal_notes ORDER BY id')).rows,
     audit:(await db.query('SELECT * FROM audit_log ORDER BY record_id,table_name')).rows }
 }
+test('activation requires a complete primary address for the same client and agency',async()=>{
+  await db.exec("UPDATE patient_addresses SET is_primary=false")
+  await db.query(`INSERT INTO patient_addresses(agency_id,patient_id,label,street_address,city,state,zip_code,is_primary)
+    VALUES($1,$2,'Home','123 Synthetic Street','Synthetic City','CA','92056',true),
+      ($3,$4,'Home','123 Synthetic Street','Synthetic City','CA','92056',true)`,[OTHER,PATIENT,AGENCY,FOREIGN])
+  const before=await snapshot()
+  await expect(changeClientStatus(request('active'))).rejects.toThrow('primary address')
+  expect(await snapshot()).toEqual(before)
+  await db.query("UPDATE patient_addresses SET is_primary=true,city='' WHERE agency_id=$1 AND patient_id=$2",[AGENCY,PATIENT])
+  await expect(changeClientStatus(request('active'))).rejects.toThrow('primary address')
+  await db.query("UPDATE patient_addresses SET city='Synthetic City' WHERE agency_id=$1 AND patient_id=$2",[AGENCY,PATIENT])
+  expect(await changeClientStatus(request('active'))).toMatchObject({status:'active',changed:true})
+  await db.query("UPDATE patient_addresses SET is_primary=false WHERE agency_id=$1 AND patient_id=$2",[AGENCY,PATIENT])
+  expect(await changeClientStatus(request('active','active'))).toMatchObject({status:'active',changed:false})
+})
 test('migration maps only Intake; keeps existing inactive; sets default, removes maintenance policies and preserves FORCE RLS',async()=>{
   expect((await db.query('SELECT status FROM patients ORDER BY id')).rows).toEqual([{status:'in_progress'},{status:'inactive'}])
   expect((await db.query("INSERT INTO patients(agency_id) VALUES ($1) RETURNING status",[AGENCY])).rows[0]).toEqual({status:'in_progress'})

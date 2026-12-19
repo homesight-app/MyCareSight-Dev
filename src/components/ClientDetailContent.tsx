@@ -57,8 +57,9 @@ import * as q from '@/app/actions/query-bridge'
 import WeeklyScheduleOverrideField from '@/components/WeeklyScheduleOverrideField'
 import type { WeeklyScheduleLimitReview } from '@/lib/schemas/weekly-scheduling-limits'
 import type { PatientAddress } from '@/lib/supabase/query/patient-addresses'
+import { isCompletePatientAddress } from '@/lib/schemas/patient-address'
 import { markScheduleMissedAction, markScheduleCancelledAction, markScheduleOnHoldAction, reinstateScheduleAction } from '@/app/actions/schedule-assignment-requests'
-import { deletePatientAddressAction, setPrimaryPatientAddressAction } from '@/app/actions/patient-addresses'
+import { deletePatientAddressAction, retryPatientAddressesAction, setPrimaryPatientAddressAction } from '@/app/actions/patient-addresses'
 import ClientAddressModal from './ClientAddressModal'
 import type { PatientRepresentative } from '@/lib/supabase/query/patients-representatives'
 import type { PatientDocument } from '@/lib/supabase/query/patients'
@@ -289,6 +290,7 @@ interface ClientDetailContentProps {
   skilledTaskCatalog?: Array<{ id: string; code: string; name: string; category: string; description: string | null }>
   serviceContracts?: PatientServiceContractRow[] | null
   initialAddresses?: PatientAddress[]
+  initialAddressLoadFailed?: boolean
   canManageNotes?: boolean
   agencyId?: string
   canSchedule?: boolean
@@ -302,7 +304,7 @@ export default function ClientDetailContent({ client, representatives = [], care
   adlTaskCatalog = [],
   skilledTaskCatalog = [],
   serviceContracts: initialServiceContracts = [],
-  initialAddresses = [],
+  initialAddresses = [], initialAddressLoadFailed = false,
   canManageNotes = false,
   agencyId,
   canSchedule = false,
@@ -342,8 +344,15 @@ export default function ClientDetailContent({ client, representatives = [], care
 
   // --- Patient addresses ---
   const [addresses, setAddresses] = useState<PatientAddress[]>(initialAddresses)
+  const [addressLoadFailed,setAddressLoadFailed]=useState(initialAddressLoadFailed)
+  const [addressLoading,setAddressLoading]=useState(false)
+  const [primaryAddressSaving,setPrimaryAddressSaving]=useState(false)
+  const primaryAddress = addresses.find(address => address.is_primary)
+  const visitAddresses = addresses.filter(isCompletePatientAddress).sort((a, b) => Number(b.is_primary) - Number(a.is_primary))
+  const hasCompletePrimaryAddress = isCompletePatientAddress(primaryAddress)
   const [addressModalOpen, setAddressModalOpen] = useState(false)
   const [editingAddress, setEditingAddress] = useState<PatientAddress | null>(null)
+  const visitAddressTriggerRef = useRef<HTMLButtonElement>(null)
   const [caregiverRequirements, setCaregiverRequirements] = useState<string[]>(initialCaregiverRequirements?.skill_codes ?? [])
   const [preferredCaregiverSkills, setPreferredCaregiverSkills] = useState<string[]>(
     initialCaregiverRequirements?.preferred_skill_codes ?? []
@@ -470,6 +479,7 @@ export default function ClientDetailContent({ client, representatives = [], care
   })
   const [visitAdlSelected, setVisitAdlSelected] = useState<Set<string>>(new Set())
   const [taskAssignmentMode, setTaskAssignmentMode] = useState<TaskAssignmentMode>('care_plan')
+  const [selectedCarePlanTasks, setSelectedCarePlanTasks] = useState<Set<string>>(new Set())
   const [refreshCarePlanTasks, setRefreshCarePlanTasks] = useState(false)
   const manualVisitTaskChoices = useRef(new Map<string, boolean>())
   const [isSavingVisit, setIsSavingVisit] = useState(false)
@@ -509,7 +519,7 @@ export default function ClientDetailContent({ client, representatives = [], care
   useEffect(() => {
     setScheduleLimitWarning(null)
     setScheduleOverrideReason('')
-  }, [visitForm, editRecurringApplyScope, taskAssignmentMode, refreshCarePlanTasks])
+  }, [visitForm, editRecurringApplyScope, taskAssignmentMode, refreshCarePlanTasks, selectedCarePlanTasks])
 
   // Caregiver dropdown (Add/Edit Visit modal, Schedule tab).
   const [caregiverPickerOpen, setCaregiverPickerOpen] = useState(false)
@@ -2124,6 +2134,9 @@ export default function ClientDetailContent({ client, representatives = [], care
     manualVisitTaskChoices.current.clear()
     setVisitAdlSelected(new Set())
   }, [addVisitModalOpen, visitForm.isRecurring, visitForm.repeatStart, visitForm.contractId])
+  useEffect(() => {
+    if (addVisitModalOpen) setSelectedCarePlanTasks(new Set())
+  }, [addVisitModalOpen, visitForm.contractId])
 
 
   useEffect(() => {
@@ -2163,7 +2176,7 @@ export default function ClientDetailContent({ client, representatives = [], care
         }`}
       >
         Tasks
-        {visitAdlSelected.size > 0 && !(visitForm.isRecurring && taskAssignmentMode === 'care_plan' &&
+        {visitAdlSelected.size > 0 && !(visitForm.isRecurring && taskAssignmentMode !== 'fixed' &&
           (addVisitModalOpen || editRecurringApplyScope !== 'this_visit' || refreshCarePlanTasks)) && (
           <span className="rounded-full bg-green-100 text-green-800 text-xs px-1.5 py-0.5 font-semibold tabular-nums">
             {visitAdlSelected.size}
@@ -2174,7 +2187,7 @@ export default function ClientDetailContent({ client, representatives = [], care
   )
 
   const recurringTaskPreviewDates = addVisitModalOpen && addVisitTab === 'adls' && visitForm.isRecurring &&
-    taskAssignmentMode === 'care_plan' && visitForm.repeatFrequency && visitForm.repeatStart
+    taskAssignmentMode !== 'fixed' && visitForm.repeatFrequency && visitForm.repeatStart
     ? (() => {
         const window = getThreeWeekRollingWindowPacific()
         return expandSeriesOccurrences({
@@ -2189,22 +2202,47 @@ export default function ClientDetailContent({ client, representatives = [], care
       })()
     : []
   const automaticTaskNames = new Map(localSkilledCarePlanTasks.map(task => [task.task_id, task.name]))
+  const hasRequiredSchedule = (schedule:PatientAdlDaySchedule|PatientSkilledTaskDaySchedule) => schedule.schedule_type==='always'||
+    (schedule.schedule_type==='specific_times'&&[schedule.slot_morning,schedule.slot_afternoon,schedule.slot_evening,schedule.slot_night].includes('always'))
+  const requiredSkilledTasks=new Set(localSkilledSchedules.filter(hasRequiredSchedule).map(schedule=>schedule.task_id))
+  const requiredAdlTasks=new Set(localAdlSchedules.filter(hasRequiredSchedule).map(schedule=>schedule.adl_code))
+  const seriesTaskOptions = selectedVisitContract?.service_type === 'skilled'
+    ? localSkilledCarePlanTasks.filter(task=>requiredSkilledTasks.has(task.task_id)).map(task=>({code:task.task_id,label:task.name}))
+    : localAdls.filter(task=>requiredAdlTasks.has(task.adl_code)).map(task=>({code:task.adl_code,label:task.adl_code}))
+  const renderSeriesTaskSelection = (editable:boolean) => <fieldset className="space-y-2">
+    <legend className="text-sm font-medium">Care plan tasks <span className="text-red-500">*</span></legend>
+    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-48 overflow-y-auto rounded-lg border border-gray-200 p-3">
+      {seriesTaskOptions.map(task=><label key={task.code} className="flex items-center gap-2 text-sm">
+        <input type="checkbox" checked={selectedCarePlanTasks.has(task.code)} disabled={!editable||isSavingVisit}
+          onChange={event=>{setSelectedCarePlanTasks(previous=>{const next=new Set(previous);if(event.target.checked)next.add(task.code);else next.delete(task.code);return next});setRefreshCarePlanTasks(false)}} />{task.label}
+      </label>)}
+      {!seriesTaskOptions.length && <p className="text-sm text-gray-600">No tasks with a required care plan schedule. Configure days and times in the care plan first.</p>}
+      {[...selectedCarePlanTasks].filter(code=>!seriesTaskOptions.some(task=>task.code===code)).map(code=><label key={code} className="flex items-center gap-2 text-sm text-gray-600">
+        <input type="checkbox" checked disabled={!editable||isSavingVisit} onChange={()=>{setSelectedCarePlanTasks(previous=>new Set([...previous].filter(value=>value!==code)));setRefreshCarePlanTasks(false)}} />{automaticTaskNames.get(code)??code} (no current required schedule)
+      </label>)}
+    </div>
+    <p className="text-xs text-gray-600">{selectedCarePlanTasks.size} selected. Each task follows its configured days, times and frequency.</p>
+  </fieldset>
   const taskModeOptions = (allowModeChange: boolean) => <fieldset className="space-y-2">
-    <legend className="text-sm font-medium text-gray-900">Task assignment</legend>
+    <legend className="text-sm font-semibold text-gray-900">How should tasks be assigned?</legend>
     {allowModeChange ? <>
-      <label className="flex items-start gap-2 text-sm rounded-lg border border-gray-200 p-3">
-        <input type="radio" name="recurring-task-mode" checked={taskAssignmentMode === 'care_plan'}
+      <label className={`flex items-start gap-2 text-sm rounded-lg border p-3 ${taskAssignmentMode==='care_plan'?'border-blue-500 bg-blue-50':'border-gray-200'}`}>
+        <input type="radio" name="recurring-task-mode" checked={taskAssignmentMode === 'care_plan'} disabled={isSavingVisit}
           onChange={() => { setTaskAssignmentMode('care_plan'); setRefreshCarePlanTasks(false) }} />
-        <span><span className="font-medium">Follow client care plan</span><br />
-          <span className="text-gray-600">Each visit includes the tasks due on its own date and time.</span></span>
+        <span><span className="font-medium">Automatically assign all available tasks</span><br />
+          <span className="text-gray-600">Include all eligible care plan tasks for each visit’s scheduled date and time.</span></span>
       </label>
-      <label className="flex items-start gap-2 text-sm rounded-lg border border-gray-200 p-3">
-        <input type="radio" name="recurring-task-mode" checked={taskAssignmentMode === 'fixed'}
-          onChange={() => { setTaskAssignmentMode('fixed'); setRefreshCarePlanTasks(false) }} />
-        <span><span className="font-medium">Use selected tasks</span><br />
-          <span className="text-gray-600">Repeat the selected checklist for every visit.</span></span>
+      <label className={`flex items-start gap-2 text-sm rounded-lg border p-3 ${taskAssignmentMode==='selected_care_plan'?'border-blue-500 bg-blue-50':'border-gray-200'}`}>
+        <input type="radio" name="recurring-task-mode" checked={taskAssignmentMode === 'selected_care_plan'} disabled={isSavingVisit}
+          onChange={() => { setTaskAssignmentMode('selected_care_plan'); setRefreshCarePlanTasks(false) }} />
+        <span><span className="font-medium">Assign selected tasks only</span><br />
+          <span className="text-gray-600">Choose specific tasks to repeat whenever they are available for a visit.</span></span>
       </label>
-    </> : <p className="text-sm text-gray-700">{taskAssignmentMode === 'care_plan' ? 'Follow client care plan' : 'Use selected tasks'}. Choose all upcoming visits to change the series mode.</p>}
+      {editingSchedule?.task_assignment_mode==='fixed'&&<label className="flex items-start gap-2 text-sm rounded-lg border border-gray-200 p-3">
+        <input type="radio" name="recurring-task-mode" checked={taskAssignmentMode==='fixed'} disabled={isSavingVisit} onChange={()=>{setTaskAssignmentMode('fixed');setRefreshCarePlanTasks(false)}} />
+        <span><span className="font-medium">Keep the existing fixed checklist</span><br /><span className="text-gray-600">Repeat the same checklist on every visit in this existing series.</span></span>
+      </label>}
+    </> : <p className="text-sm text-gray-700">{taskAssignmentMode === 'care_plan' ? 'Automatically assign all available tasks' : taskAssignmentMode==='selected_care_plan'?'Assign selected tasks only':'Existing fixed checklist'}. Choose all upcoming visits to change the series rule.</p>}
   </fieldset>
 
   /** US ZIP: first 5 digits for `zipcodes` lookup (strips ZIP+4). */
@@ -2374,13 +2412,32 @@ export default function ClientDetailContent({ client, representatives = [], care
     return { bg: '#dbfce7', border: '#00c950', text: '#417e5a' }
   }
 
+  const retryClientAddresses = async () => {
+    setAddressLoading(true)
+    try {
+      const result=await retryPatientAddressesAction(localClient.id)
+      if (!result.success || !result.addresses) {setAddressLoadFailed(true);return}
+      setAddresses(result.addresses)
+      setAddressLoadFailed(false)
+      const primary=result.addresses.find(address=>address.is_primary && isCompletePatientAddress(address))
+      if (addVisitModalOpen && primary) setVisitForm(previous=>({...previous,addressId:previous.addressId || primary.id}))
+      setVisitError(null)
+    } catch {setAddressLoadFailed(true)} finally {setAddressLoading(false)}
+  }
+
+  const addressRetryFeedback = <div className="flex items-center gap-2 text-sm" role="status">
+    <span className="text-gray-600">{addressLoading?'Loading addresses…':'Unable to load saved addresses.'}</span>
+    <Button variant="secondary" size="sm" type="button" disabled={addressLoading} onClick={retryClientAddresses}>Retry</Button>
+  </div>
+
   const openAddVisitModal = () => {
     const today = toLocalDateString(new Date())
-    const primaryAddr = addresses.find(a => a.is_primary)
+    const primaryAddr = visitAddresses.find(a => a.is_primary)
     setCaregiverPickerOpen(false)
     setCaregiverAvailabilityStatus('idle')
     manualVisitTaskChoices.current.clear()
     setTaskAssignmentMode('care_plan')
+    setSelectedCarePlanTasks(new Set())
     setRefreshCarePlanTasks(false)
     setVisitDateSchedulesForDate(null)
     setVisitDateSchedulesLoadError(false)
@@ -2410,13 +2467,14 @@ export default function ClientDetailContent({ client, representatives = [], care
   }
 
   const openAddVisitModalForDate = (dateStr: string, hour: number) => {
-    const primaryAddr = addresses.find(a => a.is_primary)
+    const primaryAddr = visitAddresses.find(a => a.is_primary)
     const startTime = `${String(hour).padStart(2, '0')}:00`
     const endTime = hour < 23 ? `${String(hour + 1).padStart(2, '0')}:00` : '23:59'
     setCaregiverPickerOpen(false)
     setCaregiverAvailabilityStatus('idle')
     manualVisitTaskChoices.current.clear()
     setTaskAssignmentMode('care_plan')
+    setSelectedCarePlanTasks(new Set())
     setRefreshCarePlanTasks(false)
     setVisitDateSchedulesForDate(null)
     setVisitDateSchedulesLoadError(false)
@@ -2460,9 +2518,10 @@ export default function ClientDetailContent({ client, representatives = [], care
     setCaregiverAvailabilityStatus('idle')
     setEditingSchedule(schedule)
     setTaskAssignmentMode(schedule.task_assignment_mode ?? 'fixed')
+    setSelectedCarePlanTasks(new Set(schedule.selected_care_plan_tasks??[]))
     setRefreshCarePlanTasks(false)
     setEditRecurringApplyScope(reviewingSeries ? 'this_and_future'
-      : schedule.is_recurring && schedule.task_assignment_mode !== 'care_plan' ? 'weekday_in_series' : 'this_visit')
+      : schedule.is_recurring && schedule.task_assignment_mode === 'fixed' ? 'weekday_in_series' : 'this_visit')
     setVisitForm({
       date: schedule.date,
       endDate: schedule.end_date ?? schedule.date,
@@ -2485,7 +2544,7 @@ export default function ClientDetailContent({ client, representatives = [], care
       })(),
       repeatStart: schedule.repeat_start ?? schedule.date,
       repeatEnd: schedule.repeat_end ?? '',
-      addressId: (schedule as { patient_address_id?: string }).patient_address_id ?? addresses.find(a => a.is_primary)?.id ?? '',
+      addressId: schedule.patient_address_id ?? '',
     })
     {
       const dow = getDayOfWeekDb(schedule.date)
@@ -2536,9 +2595,13 @@ export default function ClientDetailContent({ client, representatives = [], care
       setVisitError('Please select a billing contract.')
       return
     }
-    const automatic = visitForm.isRecurring && taskAssignmentMode === 'care_plan'
-    if (automatic && !visitForm.addressId) {
-      setVisitError('Select a saved visit address for automatic recurring visits.')
+    const automatic = visitForm.isRecurring && taskAssignmentMode !== 'fixed'
+    if (visitForm.isRecurring && taskAssignmentMode==='selected_care_plan' && !selectedCarePlanTasks.size) {
+      setAddVisitTab('adls');setVisitError('Select at least one care plan task.');return
+    }
+    if (!visitAddresses.some(address => address.id === visitForm.addressId)) {
+      setAddVisitTab('details')
+      setVisitError(addressLoadFailed ? 'Retry loading the saved addresses before scheduling.' : 'Select or add a complete visit location.')
       return
     }
     if (!automatic && visitAdlSelected.size === 0) {
@@ -2672,7 +2735,7 @@ export default function ClientDetailContent({ client, representatives = [], care
             : null,
         repeat_start: visitForm.isRecurring ? visitForm.repeatStart || null : null,
         repeat_end: visitForm.isRecurring && visitForm.repeatEnd ? visitForm.repeatEnd : null,
-        patient_address_id: visitForm.addressId || null,
+        patient_address_id: visitForm.addressId,
         end_date: visitForm.endDate && visitForm.endDate > visitForm.date ? visitForm.endDate : null,
         end_day_offset: visitForm.endDate && visitForm.endDate > visitForm.date
           ? Math.max(0, Math.round((new Date(visitForm.endDate + 'T12:00:00').getTime() - new Date(visitForm.date + 'T12:00:00').getTime()) / 86_400_000))
@@ -2703,6 +2766,7 @@ export default function ClientDetailContent({ client, representatives = [], care
             repeat_start: repeatStart,
             repeat_end: repeatEndForSeries,
             task_assignment_mode: taskAssignmentMode,
+            selected_care_plan_tasks: taskAssignmentMode==='selected_care_plan'?[...selectedCarePlanTasks]:undefined,
           },
         }, scheduleReviewPurpose === 'save' ? scheduleOverride : undefined)
         if (result.limitReview) return showScheduleLimitReview(result.limitReview)
@@ -2751,14 +2815,19 @@ export default function ClientDetailContent({ client, representatives = [], care
     }
     const selectedContract = activeContracts.find((c) => c.id === visitForm.contractId) ?? null
     const selectedServiceType = selectedContract?.service_type ?? 'non_skilled'
-    const automatic = Boolean(editingSchedule.is_recurring && editRecurringApplyScope !== 'this_visit' && taskAssignmentMode === 'care_plan')
-    const singleRefresh = editingSchedule.task_assignment_mode === 'care_plan' && editRecurringApplyScope === 'this_visit' && refreshCarePlanTasks
-    if (automatic && editingSchedule.task_assignment_mode !== 'care_plan' && !refreshCarePlanTasks) {
+    const automatic = Boolean(editingSchedule.is_recurring && editRecurringApplyScope !== 'this_visit' && taskAssignmentMode !== 'fixed')
+    const existingAutomatic = editingSchedule.task_assignment_mode !== undefined && editingSchedule.task_assignment_mode !== 'fixed'
+    const singleRefresh = existingAutomatic && editRecurringApplyScope === 'this_visit' && refreshCarePlanTasks
+    const selectionChanged = taskAssignmentMode==='selected_care_plan' && JSON.stringify([...selectedCarePlanTasks].sort())!==JSON.stringify([...(editingSchedule.selected_care_plan_tasks??[])].sort())
+    if (automatic && taskAssignmentMode==='selected_care_plan' && !selectedCarePlanTasks.size) {
+      setAddVisitTab('adls');setVisitError('Select at least one care plan task.');return
+    }
+    if (automatic && (editingSchedule.task_assignment_mode !== taskAssignmentMode || selectionChanged) && !refreshCarePlanTasks) {
       setVisitError('In the Tasks tab, confirm applying the current care plan to upcoming visits.')
       return
     }
     if (!automatic && !singleRefresh && visitAdlSelected.size === 0 &&
-      (editingSchedule.task_assignment_mode !== 'care_plan' || editRecurringApplyScope !== 'this_visit')) {
+      (!existingAutomatic || editRecurringApplyScope !== 'this_visit')) {
       setVisitError(
         selectedVisitContract?.service_type === 'skilled'
           ? 'Please select at least one skilled task in the Tasks tab.'
@@ -2789,7 +2858,7 @@ export default function ClientDetailContent({ client, representatives = [], care
         caregiver_id: visitForm.caregiverId || null,
         notes: visitForm.notes || null,
         adl_codes: Array.from(visitAdlSelected),
-        patient_address_id: visitForm.addressId || null,
+        patient_address_id: visitForm.addressId || undefined,
         end_date: visitForm.endDate && visitForm.endDate > dateToSave ? visitForm.endDate : null,
       }
       if (editingSchedule.is_recurring && editRecurringApplyScope !== 'this_visit') {
@@ -2812,7 +2881,7 @@ export default function ClientDetailContent({ client, representatives = [], care
           updatePatch.type === (editingSchedule.type || 'Routine') &&
           updatePatch.caregiver_id === (editingSchedule.caregiver_id ?? null) &&
           updatePatch.notes === (editingSchedule.notes || null) &&
-          updatePatch.patient_address_id === (editingSchedule.patient_address_id ?? null)
+          (updatePatch.patient_address_id ?? null) === (editingSchedule.patient_address_id ?? null)
         const refreshOnly = Boolean(automatic && refreshCarePlanTasks && editingSchedule.refill_ready && detailsUnchanged)
         const bulk = await q.updateRecurringSchedulesByScope({
           seed_schedule_id: editingSchedule.id,
@@ -2821,6 +2890,7 @@ export default function ClientDetailContent({ client, representatives = [], care
           end_day_offset: refreshOnly ? undefined : offset,
           confirm_refill_template: editRecurringApplyScope !== 'weekday_in_series' || editingSchedule.refill_ready === true,
           task_assignment_mode: taskAssignmentMode,
+          ...(taskAssignmentMode==='selected_care_plan' && editRecurringApplyScope==='all_in_series' ? {selected_care_plan_tasks:[...selectedCarePlanTasks]} : {}),
           refresh_care_plan_tasks: automatic && refreshCarePlanTasks,
           refresh_care_plan_tasks_only: refreshOnly,
           patch: refreshOnly ? {} : bulkPatch,
@@ -3473,7 +3543,7 @@ export default function ClientDetailContent({ client, representatives = [], care
                 onSaved={data => { setLocalClient(previous => ({ ...previous, ...data })); router.refresh() }} />
 
               {/* Status Management Card */}
-              <ClientStatusManagement patientId={client.id} status={clientStatus} endDate={localClient.service_end_date ?? null}
+              <ClientStatusManagement patientId={client.id} status={clientStatus} endDate={localClient.service_end_date ?? null} hasPrimaryAddress={addressLoadFailed?undefined:hasCompletePrimaryAddress}
                 onSaved={(status, endDate) => {
                   setLocalClient(previous => ({ ...previous, service_end_date: endDate ?? null }))
                   setClientStatus(status); router.refresh()
@@ -3488,13 +3558,14 @@ export default function ClientDetailContent({ client, representatives = [], care
                       setEditingAddress(null)
                       setAddressModalOpen(true)
                     }}
+                    disabled={addressLoadFailed || addressLoading || primaryAddressSaving}
                     className="flex items-center gap-1 text-sm font-medium text-blue-700 hover:underline"
                   >
                     <Plus className="w-4 h-4" />
                     Add Address
                   </button>
                 </div>
-                {addresses.length === 0 ? (
+                {addressLoadFailed || addressLoading ? addressRetryFeedback : addresses.length === 0 ? (
                   <p className="text-sm text-gray-400">No addresses on file.</p>
                 ) : (
                   <div className="space-y-3">
@@ -3508,24 +3579,29 @@ export default function ClientDetailContent({ client, representatives = [], care
                             )}
                           </div>
                           <p className="text-sm text-gray-600">{addr.street_address}, {addr.city}, {addr.state} {addr.zip_code}</p>
+                          {!isCompletePatientAddress(addr)&&<p className="text-xs text-amber-700">Complete this address before using it for visits.</p>}
                         </div>
                         <div className="flex items-center gap-1 shrink-0">
                           {!addr.is_primary && (
                             <button
-                              title="Set as primary"
+                              title={isCompletePatientAddress(addr)?'Set as primary':'Complete the address first'}
+                              disabled={primaryAddressSaving || !isCompletePatientAddress(addr)}
                               onClick={async () => {
-                                const prev = addresses
-                                setAddresses(addresses.map(a => ({ ...a, is_primary: a.id === addr.id })))
-                                const { error } = await setPrimaryPatientAddressAction(localClient.id, addr.id)
-                                if (error) setAddresses(prev)
+                                setPrimaryAddressSaving(true)
+                                try {
+                                  const result=await setPrimaryPatientAddressAction(localClient.id, addr.id)
+                                  if (!result.success || !result.address) {toast.error(result.error??'Unable to set the primary address.');return}
+                                  setAddresses(previous=>previous.map(a=>a.id===addr.id?result.address!:{...a,is_primary:false}))
+                                } catch {toast.error('Unable to set the primary address.')} finally {setPrimaryAddressSaving(false)}
                               }}
-                              className="text-xs text-blue-700 hover:underline px-2 py-1 rounded hover:bg-blue-50"
+                              className="text-xs text-blue-700 hover:underline px-2 py-1 rounded hover:bg-blue-50 disabled:opacity-50 disabled:no-underline"
                             >
                               Set Primary
                             </button>
                           )}
                           <button
                             title="Edit address"
+                            disabled={primaryAddressSaving}
                             onClick={() => {
                               setEditingAddress(addr)
                               setAddressModalOpen(true)
@@ -3537,6 +3613,7 @@ export default function ClientDetailContent({ client, representatives = [], care
                           {!addr.is_primary && addresses.length > 1 && (
                             <button
                               title="Delete address"
+                              disabled={primaryAddressSaving}
                               onClick={async () => {
                                 if (!confirm('Delete this address?')) return
                                 const prev = addresses
@@ -5576,9 +5653,13 @@ export default function ClientDetailContent({ client, representatives = [], care
         isOpen={addVisitModalOpen}
         onClose={closeAddVisitModal}
         title="Add Visit"
-        subtitle={`Add a new visit for ${patientFullName(localClient)}.`}
+        subtitle={addVisitTab==='adls' && visitForm.isRecurring
+          ? `${patientFullName(localClient)} · ${visitForm.repeatFrequency ? visitForm.repeatFrequency[0].toUpperCase()+visitForm.repeatFrequency.slice(1) : 'Recurring'} · ${formatVisitTimeRange(visitForm.startTime,visitForm.endTime)}`
+          : `Add a new visit for ${patientFullName(localClient)}.`}
         headerAccessory={visitModalHeaderTabs}
-        size="lg"
+        size={visitForm.isRecurring ? 'xl' : 'lg'}
+        closeOnEscape={!addressModalOpen && !serviceContractsModalOpen}
+        closeOnBackdropClick={!addressModalOpen && !serviceContractsModalOpen}
       >
         {addVisitTab === 'details' && (
           <div className="space-y-4">
@@ -5641,24 +5722,30 @@ export default function ClientDetailContent({ client, representatives = [], care
                 />
               </div>
             </div>
-            {addresses.length > 0 && (
               <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Visit Location</label>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label htmlFor="add-visit-location" className="block text-sm font-medium text-gray-700">Visit Location <span className="text-red-500">*</span></label>
+                  <button ref={visitAddressTriggerRef} type="button" className="text-xs font-medium text-blue-700 hover:underline" disabled={isSavingVisit || addressLoadFailed || addressLoading}
+                    onClick={() => { setEditingAddress(primaryAddress && !hasCompletePrimaryAddress ? primaryAddress : null); setAddressModalOpen(true) }}>
+                    {primaryAddress && !hasCompletePrimaryAddress ? 'Complete Primary Address' : 'Add Address'}
+                  </button>
+                </div>
                 <select
+                  id="add-visit-location" required aria-describedby="add-visit-location-help"
                   value={visitForm.addressId}
                   onChange={(e) => setVisitForm((p) => ({ ...p, addressId: e.target.value }))}
                   className="w-full rounded border border-gray-300 px-3 py-2 text-sm bg-white text-gray-900"
-                  disabled={isSavingVisit}
+                  disabled={isSavingVisit || addressLoadFailed || addressLoading}
                 >
-                  <option value="">— No address selected —</option>
-                  {addresses.map((a) => (
+                  <option value="" disabled>Select visit location</option>
+                  {visitAddresses.map((a) => (
                     <option key={a.id} value={a.id}>
                       {a.label}{a.is_primary ? ' (Primary)' : ''} — {a.street_address}, {a.city}, {a.state} {a.zip_code}
                     </option>
                   ))}
                 </select>
+                <div id="add-visit-location-help" className="mt-1 text-xs text-gray-500">{addressLoadFailed || addressLoading ? addressRetryFeedback : visitAddresses.length ? 'Defaults to the client’s primary address when available.' : 'Add or complete a client address before scheduling this visit.'}</div>
               </div>
-            )}
             <div>
               <div className="flex items-center justify-between mb-1">
                 <label className="block text-sm font-medium text-gray-700">Billing Contract <span className="text-red-500">*</span></label>
@@ -5911,13 +5998,14 @@ export default function ClientDetailContent({ client, representatives = [], care
         {addVisitTab === 'adls' && (
           <div className="space-y-4">
             {visitForm.isRecurring && taskModeOptions(true)}
-            {visitForm.isRecurring && taskAssignmentMode === 'care_plan' ? (
+            {visitForm.isRecurring && taskAssignmentMode !== 'fixed' ? (<>
+              {taskAssignmentMode==='selected_care_plan' && renderSeriesTaskSelection(true)}
               <RecurringCarePlanPreview patientId={localClient.id} contractId={visitForm.contractId} addressId={visitForm.addressId}
                 dates={recurringTaskPreviewDates} startTime={visitForm.startTime.slice(0,5)} endTime={visitForm.endTime.slice(0,5)}
                 endOffset={visitForm.endDate > visitForm.date
                   ? Math.round((Date.parse(`${visitForm.endDate}T00:00:00Z`) - Date.parse(`${visitForm.date}T00:00:00Z`))/86_400_000) : 0}
-                names={automaticTaskNames} />
-            ) : <>
+                names={automaticTaskNames} selectedTasks={taskAssignmentMode==='selected_care_plan'?[...selectedCarePlanTasks]:undefined} />
+            </>) : <>
             <div className="flex items-center justify-between text-sm">
               <span className="font-medium text-gray-700">
                 {selectedVisitContract?.service_type === 'skilled'
@@ -5992,7 +6080,8 @@ export default function ClientDetailContent({ client, representatives = [], care
         {scheduleLimitWarning && (
           <WeeklyScheduleOverrideField review={scheduleLimitWarning} reason={scheduleOverrideReason} onReasonChange={setScheduleOverrideReason} />
         )}
-        <div className="flex justify-end gap-2 mt-6">
+        <div className="sticky bottom-0 bg-white flex items-center justify-end gap-2 mt-6 py-3 border-t border-gray-200">
+          {addVisitTab==='adls'&&<Button type="button" variant="ghost" className="mr-auto" onClick={()=>setAddVisitTab('details')} disabled={isSavingVisit}>Back</Button>}
           <Button
             variant="secondary"
             type="button"
@@ -6004,11 +6093,11 @@ export default function ClientDetailContent({ client, representatives = [], care
           <Button
             variant="primary"
             type="button"
-            onClick={handleAddVisitSubmit}
+            onClick={visitForm.isRecurring && addVisitTab==='details' ? ()=>setAddVisitTab('adls') : handleAddVisitSubmit}
             disabled={isSavingVisit || Boolean(scheduleLimitWarning && !scheduleOverride)}
             loading={isSavingVisit}
           >
-            {scheduleLimitWarning ? 'Override and Add Visit' : 'Add Visit'}
+            {scheduleLimitWarning ? 'Override and Add Visit' : visitForm.isRecurring ? addVisitTab==='details'?'Next: Tasks':'Create Recurring Visits' : 'Add Visit'}
           </Button>
         </div>
       </Modal>
@@ -6083,17 +6172,18 @@ export default function ClientDetailContent({ client, representatives = [], care
                 />
               </div>
             </div>
-            {addresses.length > 0 && (
+            {addressLoadFailed || addressLoading ? addressRetryFeedback : addresses.length > 0 && (
               <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Visit Location</label>
+                <label htmlFor="edit-visit-location" className="block text-sm font-medium text-gray-700 mb-1">Visit Location</label>
                 <select
+                  id="edit-visit-location"
                   value={visitForm.addressId}
                   onChange={(e) => setVisitForm((p) => ({ ...p, addressId: e.target.value }))}
                   className="w-full rounded border border-gray-300 px-3 py-2 text-sm bg-white text-gray-900"
                   disabled={isSavingVisit}
                 >
-                  <option value="">— No address selected —</option>
-                  {addresses.map((a) => (
+                  <option value="" disabled={Boolean(visitForm.addressId)}>Select visit location</option>
+                  {addresses.filter(a=>isCompletePatientAddress(a)||a.id===editingSchedule?.patient_address_id).map((a) => (
                     <option key={a.id} value={a.id}>
                       {a.label}{a.is_primary ? ' (Primary)' : ''} — {a.street_address}, {a.city}, {a.state} {a.zip_code}
                     </option>
@@ -6174,7 +6264,10 @@ export default function ClientDetailContent({ client, representatives = [], care
                   onChange={(event) => {
                     const scope = event.target.value as typeof editRecurringApplyScope
                     setEditRecurringApplyScope(scope)
-                    if (scope !== 'all_in_series') setTaskAssignmentMode(editingSchedule.task_assignment_mode ?? 'fixed')
+                    if (scope !== 'all_in_series') {
+                      setTaskAssignmentMode(editingSchedule.task_assignment_mode ?? 'fixed')
+                      setSelectedCarePlanTasks(new Set(editingSchedule.selected_care_plan_tasks??[]))
+                    }
                     setRefreshCarePlanTasks(false)
                   }}
                   className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"
@@ -6205,7 +6298,7 @@ export default function ClientDetailContent({ client, representatives = [], care
           <div className="space-y-4">
             {editingSchedule?.is_recurring && editRecurringApplyScope !== 'this_visit' &&
               taskModeOptions(editRecurringApplyScope === 'all_in_series')}
-            {editingSchedule?.task_assignment_mode === 'care_plan' && editRecurringApplyScope === 'this_visit' && (
+            {editingSchedule?.task_assignment_mode && editingSchedule.task_assignment_mode !== 'fixed' && editRecurringApplyScope === 'this_visit' && (
               <label className="flex items-start gap-2 rounded-lg border border-gray-200 p-3 text-sm">
                 <input type="checkbox" checked={refreshCarePlanTasks} disabled={isSavingVisit}
                   onChange={event => setRefreshCarePlanTasks(event.target.checked)} />
@@ -6213,7 +6306,8 @@ export default function ClientDetailContent({ client, representatives = [], care
                   <span className="text-gray-600">Refresh from the current plan or restore automatic assignment after a manual override. Moving an automatically managed visit also recalculates its tasks.</span></span>
               </label>
             )}
-            {editingSchedule?.is_recurring && editRecurringApplyScope !== 'this_visit' && taskAssignmentMode === 'care_plan' ? (
+            {editingSchedule?.is_recurring && editRecurringApplyScope !== 'this_visit' && taskAssignmentMode !== 'fixed' ? (<>
+              {taskAssignmentMode==='selected_care_plan'&&renderSeriesTaskSelection(editRecurringApplyScope==='all_in_series')}
               <label className="flex items-start gap-2 rounded-lg border border-gray-200 p-3 text-sm">
                 <input type="checkbox" checked={refreshCarePlanTasks}
                   disabled={isSavingVisit}
@@ -6221,7 +6315,7 @@ export default function ClientDetailContent({ client, representatives = [], care
                 <span><span className="font-medium">Apply the current care plan to upcoming visits in the selected scope</span><br />
                   <span className="text-gray-600">Individual overrides and visits with recorded care are preserved. Schedule changes and new refills use the current plan.</span></span>
               </label>
-            ) : editingSchedule?.task_assignment_mode === 'care_plan' && editRecurringApplyScope === 'this_visit' && refreshCarePlanTasks ? (
+            </>) : editingSchedule?.task_assignment_mode && editingSchedule.task_assignment_mode !== 'fixed' && editRecurringApplyScope === 'this_visit' && refreshCarePlanTasks ? (
               <p className="text-sm text-gray-600">The checklist will be recalculated when you save.</p>
             ) : <>
             <div className="flex items-center justify-between text-sm">
@@ -6486,8 +6580,8 @@ export default function ClientDetailContent({ client, representatives = [], care
       {/* Address editor reuses the shared validated form and modal. */}
       {addressModalOpen && <ClientAddressModal
         key={localClient.id + ':' + (editingAddress?.id ?? 'new')}
-        patientId={localClient.id} address={editingAddress} firstAddress={addresses.length === 0}
-        onClose={() => setAddressModalOpen(false)}
+        patientId={localClient.id} address={editingAddress} firstAddress={!primaryAddress && !editingAddress} nested={addVisitModalOpen}
+        onClose={() => {setAddressModalOpen(false); if(addVisitModalOpen) requestAnimationFrame(()=>visitAddressTriggerRef.current?.focus())}}
         onSaved={saved => {
           setAddresses(previous => {
             const next = previous.some(address => address.id === saved.id)
@@ -6495,6 +6589,11 @@ export default function ClientDetailContent({ client, representatives = [], care
               : [...previous, saved]
             return saved.is_primary ? next.map(address => address.id === saved.id ? address : { ...address, is_primary: false }) : next
           })
+          if (addVisitModalOpen) {
+            setVisitForm(previous => ({ ...previous, addressId: saved.id }))
+            setVisitError(null)
+            requestAnimationFrame(()=>visitAddressTriggerRef.current?.focus())
+          }
           setAddressModalOpen(false)
         }}
       />}

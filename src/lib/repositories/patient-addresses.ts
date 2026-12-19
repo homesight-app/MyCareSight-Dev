@@ -2,12 +2,12 @@ import 'server-only'
 import sql, { withUserContext } from '@/db'
 import { getSession } from '@/lib/auth'
 import { z } from 'zod'
-import { BranchError } from './agency-branches'
+import { BranchError, withBranchActor } from './agency-branches'
 import { assertAgencyCapability } from '@/lib/feature-access'
 import { PLATFORM_OR_AGENCY_MANAGER_ROLES } from '@/lib/role-capabilities'
 import { normalizeDatabaseRow } from '@/lib/database-date-contract'
-import type { PatientAddress } from '@/lib/supabase/query/patient-addresses'
-import type { PatientAddressData } from '@/lib/schemas/patient-address'
+import { getPatientAddresses, type PatientAddress } from '@/lib/supabase/query/patient-addresses'
+import { isCompletePatientAddress, type PatientAddressData } from '@/lib/schemas/patient-address'
 import type { UserRole } from '@/types/auth'
 
 type Actor = { id: string; agencyId: string; patientId: string }
@@ -63,11 +63,26 @@ async function target(actor: Actor, addressId: string) {
 
 const normalize = (address: PatientAddress) => normalizeDatabaseRow(address, { timestamps: ['created_at', 'updated_at'] })
 
+/** Retry the address section without reloading the rest of the client detail. */
+export function readPatientAddressesForAgency(patientId: string) {
+  return withBranchActor(false,async actor=>{
+    await assertAgencyCapability(actor.agencyId,'client_management')
+    const [patient]=await sql`SELECT id FROM public.patients WHERE id=${patientId}::uuid AND agency_id=${actor.agencyId}::uuid`
+    if (!patient) throw new BranchError('Client not found or not authorized.')
+    const result=await getPatientAddresses(patientId)
+    if (result.error || !result.data) throw new Error('Unable to load addresses')
+    await sql`INSERT INTO public.audit_log(agency_id,patient_id,table_name,record_id,action,performed_by_user_id,details)
+      VALUES(${actor.agencyId}::uuid,${patientId}::uuid,'patient_addresses',${patientId}::uuid,'READ',${actor.id}::uuid,
+        ${JSON.stringify({operation:'read_patient_addresses',count:result.data.length})}::jsonb)`
+    return result.data.map(normalize)
+  },false)
+}
+
 export function createPatientAddress(patientId: string, data: PatientAddressData, expectedAgencyId?: string) {
   return withAddressManager(patientId, async actor => {
     if (expectedAgencyId !== undefined && expectedAgencyId !== actor.agencyId) throw new BranchError('Client not found or not authorized.')
     const [existing] = await sql<{ any: boolean }[]>`SELECT EXISTS (
-      SELECT 1 FROM public.patient_addresses WHERE patient_id = ${patientId}::uuid AND agency_id = ${actor.agencyId}::uuid
+      SELECT 1 FROM public.patient_addresses WHERE patient_id = ${patientId}::uuid AND agency_id = ${actor.agencyId}::uuid AND is_primary
     ) AS any`
     const primary = data.is_primary || !existing.any
     if (primary) await demoteOthers(actor, null)
@@ -85,6 +100,9 @@ export function updatePatientAddress(patientId: string, addressId: string, data:
   return withAddressManager(patientId, async actor => {
     const current = await target(actor, addressId)
     if (current.is_primary && data.is_primary === false) throw new BranchError('Choose another primary address first.')
+    if (data.is_primary && !isCompletePatientAddress({...current,...data})) {
+      throw new BranchError('Complete the address before setting it as primary.')
+    }
     if (data.is_primary) await demoteOthers(actor, addressId)
     const [saved] = await sql<PatientAddress[]>`UPDATE public.patient_addresses
       SET label = ${data.label ?? current.label}, street_address = ${data.street_address ?? current.street_address},

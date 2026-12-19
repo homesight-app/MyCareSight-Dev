@@ -61,6 +61,7 @@ export interface ScheduleRow {
   refill_review_code?: string | null
   series_occurrence_date?: string | null
   task_assignment_mode?: TaskAssignmentMode
+  selected_care_plan_tasks?: string[] | null
 }
 
 function pad2(n: number): string {
@@ -178,6 +179,7 @@ type VisitSeriesNested = {
   refill_review_date?: string | null
   refill_review_code?: string | null
   task_assignment_mode?: TaskAssignmentMode
+  selected_care_plan_tasks?: string[] | null
 }
 
 function parseMonthlyRules(raw: unknown): { ordinal: number; weekday: number }[] | null {
@@ -235,6 +237,7 @@ function toScheduleRow(v: ScheduledVisitDbRowWithTasks, adlCodes: string[]): Sch
     refill_review_code: series?.refill_review_code ?? null,
     series_occurrence_date: v.series_occurrence_date ?? null,
     task_assignment_mode: series?.task_assignment_mode ?? 'fixed',
+    selected_care_plan_tasks: series?.selected_care_plan_tasks ?? null,
   }
 }
 
@@ -320,6 +323,7 @@ const visitColsWithTasks = sql`
       'repeat_end', vs.repeat_end,
       'repeat_monthly_rules', vs.repeat_monthly_rules,
       'task_assignment_mode', vs.task_assignment_mode,
+      'selected_care_plan_tasks', vs.selected_care_plan_tasks,
       'refill_ready', EXISTS (
         SELECT 1 FROM public.visit_series_refill_templates t WHERE t.series_id=vs.id AND t.weekday=-1
       ),
@@ -616,6 +620,7 @@ export async function insertRecurringSchedulesFromSeries(
     mileage_miles?: number | null
     end_day_offset?: number
     task_assignment_mode?: TaskAssignmentMode
+    selected_care_plan_tasks?: string[]
   },
   visitTimezone: string | null = null
 ): Promise<{ data: ScheduleRow[] | null; error: { message: string } | Error | null }> {
@@ -630,7 +635,7 @@ export async function insertRecurringSchedulesFromSeries(
         : null
 
     const endDayOffset = data.end_day_offset || (data.start_time && data.end_time && data.end_time < data.start_time ? 1 : 0)
-    const automatic = data.task_assignment_mode === 'care_plan'
+    const automatic = data.task_assignment_mode === 'care_plan' || data.task_assignment_mode === 'selected_care_plan'
     if (automatic && (!data.start_time || !data.end_time || !data.patient_address_id || !visitTimezone)) {
       return { data: null, error: { message: 'Select visit times and a saved address with a supported time zone.' } }
     }
@@ -650,7 +655,7 @@ export async function insertRecurringSchedulesFromSeries(
       INSERT INTO visit_series (
         agency_id, patient_id, primary_caregiver_member_id, contract_id, service_type,
         series_name, repeat_frequency, days_of_week, repeat_start, repeat_end,
-        repeat_monthly_rules, notes, status, end_day_offset, task_assignment_mode
+        repeat_monthly_rules, notes, status, end_day_offset, task_assignment_mode, selected_care_plan_tasks
       ) VALUES (
         ${agency.agency_id}, ${data.patient_id}, ${data.caregiver_id ?? null},
         ${data.contract_id ?? null}, ${data.service_type ?? 'non_skilled'},
@@ -658,7 +663,7 @@ export async function insertRecurringSchedulesFromSeries(
         ${data.days_of_week?.length ? data.days_of_week.map(Number) : null},
         ${data.repeat_start}, ${data.repeat_end ?? null},
         ${monthly as unknown as string}, ${data.notes ?? null},
-        'active', ${endDayOffset}, ${data.task_assignment_mode ?? 'fixed'}
+        'active', ${endDayOffset}, ${data.task_assignment_mode ?? 'fixed'}, ${data.selected_care_plan_tasks ?? null}::text[]
       )
       RETURNING id
     `
@@ -666,7 +671,7 @@ export async function insertRecurringSchedulesFromSeries(
     const seriesId = seriesInserted[0].id as string
 
     await writeRecurringVisitTemplate({ id: seriesId, agencyId: agency.agency_id, patientId: data.patient_id },
-      data.repeat_start, -1, data, endDayOffset, visitTimezone)
+      data.repeat_start, -1, automatic ? {...data,adl_codes:[]} : data, endDayOffset, visitTimezone)
 
     const visitRows = data.dates.map((dateStr) => {
       const utcParts = toUtcVisitParts(dateStr, data.start_time ?? null, data.end_time ?? null)
@@ -707,9 +712,10 @@ export async function insertRecurringSchedulesFromSeries(
       const codesByVisit = await assignInitialRecurringCareTasks({
         agencyId: agency.agency_id, patientId: data.patient_id, serviceType: data.service_type ?? 'non_skilled',
         visitIds: visits.map(visit => visit.id), startTime: data.start_time!, endTime: data.end_time!,
-        endOffset: endDayOffset,
+        endOffset: endDayOffset, selectedTasks:data.selected_care_plan_tasks,
       })
-      return { data: visits.map(visit => ({ ...toScheduleRow(visit, codesByVisit.get(visit.id) ?? []), task_assignment_mode: 'care_plan' })), error: null }
+      return { data: visits.map(visit => ({ ...toScheduleRow(visit, codesByVisit.get(visit.id) ?? []), task_assignment_mode: data.task_assignment_mode,
+        selected_care_plan_tasks:data.selected_care_plan_tasks ?? null })), error: null }
     }
     await insertVisitTasks(
       agency.agency_id,
@@ -870,6 +876,7 @@ export async function updateRecurringSchedulesByScope(
     end_day_offset?: number
     confirm_refill_template?: boolean
     task_assignment_mode?: TaskAssignmentMode
+    selected_care_plan_tasks?: string[]
     refresh_care_plan_tasks?: boolean
     refresh_care_plan_tasks_only?: boolean
     patch: Parameters<typeof updateSchedule>[1]

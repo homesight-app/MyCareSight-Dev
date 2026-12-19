@@ -6,10 +6,10 @@ import type { ClientStatus } from '@/lib/client-status'
 
 jest.mock('@/app/actions/client-status', () => ({ changeClientStatusAction: jest.fn(), cancelClientStatusScheduleAction: jest.fn() }))
 jest.mock('sonner', () => ({ toast: { error: jest.fn(), success: jest.fn() } }))
-function ProfileStatus() {
-  const [status, setStatus] = useState<ClientStatus>('active')
+function ProfileStatus({ initialStatus = 'active', hasPrimaryAddress }: { initialStatus?: ClientStatus; hasPrimaryAddress?: boolean }) {
+  const [status, setStatus] = useState<ClientStatus>(initialStatus)
   const [end, setEnd] = useState<string | null>(null)
-  return <><output aria-label="Current Service End Date">{end ?? 'Not set'}</output><ClientStatusManagement patientId="95000000-0000-4000-8000-000000000001" status={status} endDate={end}
+  return <><output aria-label="Current Service End Date">{end ?? 'Not set'}</output><ClientStatusManagement patientId="95000000-0000-4000-8000-000000000001" status={status} endDate={end} hasPrimaryAddress={hasPrimaryAddress}
     onSaved={(next, date) => { setStatus(next); setEnd(date === undefined ? end : date) }} /></>
 }
 beforeEach(() => {
@@ -18,6 +18,15 @@ beforeEach(() => {
     const data = input as { status: ClientStatus; endDate?: string }
     return { success: true, status: data.status, changed: true, serviceEndDate: data.endDate ?? null }
   })
+})
+test('activation explains the missing primary address and prevents saving until resolved',()=>{
+  render(<ProfileStatus initialStatus="in_progress" hasPrimaryAddress={false} />)
+  fireEvent.change(screen.getByRole('combobox',{name:'Client Status'}),{target:{value:'active'}})
+  expect(screen.getByRole('alert')).toHaveTextContent('primary address')
+  expect(screen.getByRole('button',{name:'Save Status'})).toBeDisabled()
+  expect(changeClientStatusAction).not.toHaveBeenCalled()
+  fireEvent.change(screen.getByRole('combobox',{name:/^Status/}),{target:{value:'on_hold'}})
+  expect(screen.getByRole('button',{name:'Save Status'})).toBeEnabled()
 })
 test('future dates apply the selected status immediately and have no scheduling or time-zone controls', async () => {
   render(<ProfileStatus />)

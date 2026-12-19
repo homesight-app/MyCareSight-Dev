@@ -72,6 +72,7 @@ export default async function ClientDetailPage({
       skilledTaskCatalog={bundle.skilledTaskCatalog}
       serviceContracts={bundle.serviceContracts}
       initialAddresses={addresses.data ?? []}
+      initialAddressLoadFailed={'error' in addresses && Boolean(addresses.error)}
       canManageNotes={canManageNotes}
       agencyId={agencyId ?? undefined}
       canSchedule={canSchedule}

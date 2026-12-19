@@ -2,7 +2,7 @@
 import { PGlite } from '@electric-sql/pglite'
 import fs from 'node:fs'
 import { getSession } from '@/lib/auth'
-import { addPatientAddressAction, updatePatientAddressAction, deletePatientAddressAction, setPrimaryPatientAddressAction } from '@/app/actions/patient-addresses'
+import { addPatientAddressAction, updatePatientAddressAction, deletePatientAddressAction, setPrimaryPatientAddressAction, retryPatientAddressesAction } from '@/app/actions/patient-addresses'
 import { insertPatientAddress as legacyInsert } from '@/app/actions/query-bridge'
 import { assertAgencyCapability } from '@/lib/feature-access'
 import { getPatientAddresses } from '@/lib/supabase/query/patient-addresses'
@@ -75,6 +75,23 @@ afterAll(async () => { await db?.close() })
 const addresses = async () => (await db.query<{ id: string; patient_id: string; agency_id: string; is_primary: boolean; street_address: string }>(
   'SELECT id,patient_id,agency_id,is_primary,street_address FROM patient_addresses ORDER BY id')).rows
 
+test('retry returns the authorized address list and refuses a foreign client or revoked membership',async()=>{
+  const result=await addPatientAddressAction(patient,form)
+  expect(result.success).toBe(true)
+  expect(await retryPatientAddressesAction(patient)).toMatchObject({success:true,addresses:[{id:result.id,is_primary:true}]})
+  expect(await retryPatientAddressesAction(foreignPatient)).toMatchObject({success:false})
+  await db.exec("UPDATE user_agency_roles SET status='inactive'")
+  expect(await retryPatientAddressesAction(patient)).toMatchObject({success:false})
+})
+
+test('promoting an incomplete legacy address cannot demote a complete primary address',async()=>{
+  const primary=await addPatientAddressAction(patient,form)
+  const alternate=await addPatientAddressAction(patient,{...form,label:'Work',is_primary:false})
+  await db.query("UPDATE patient_addresses SET city='' WHERE id=$1",[alternate.id])
+  expect(await setPrimaryPatientAddressAction(patient,alternate.id!)).toMatchObject({success:false,error:expect.stringContaining('Complete the address')})
+  expect((await addresses()).filter(row=>row.is_primary)).toEqual([expect.objectContaining({id:primary.id})])
+})
+
 test('creation binds the authorized parent and agency; strict updates reject ownership and server-managed fields', async () => {
   expect(await addPatientAddressAction(patient, { ...form, patient_id: foreignPatient })).toMatchObject({ success: false })
   expect(await addPatientAddressAction(patient, { ...form, agency_id: otherAgency })).toMatchObject({ success: false })
@@ -116,6 +133,16 @@ test('inactive profiles, caregivers and anonymous callers are denied; active coo
   }
   jest.mocked(getSession).mockResolvedValue(null)
   expect(await addPatientAddressAction(patient, form)).toMatchObject({ success: false, error: 'Not authenticated' })
+})
+
+test('a new address becomes primary when legacy addresses have no primary',async()=>{
+  const first=await addPatientAddressAction(patient,form)
+  expect(first.success).toBe(true)
+  await db.exec('UPDATE patient_addresses SET is_primary=false')
+  const second=await addPatientAddressAction(patient,{...form,label:'Work',is_primary:false})
+  expect(second.success).toBe(true)
+  expect(second.address?.is_primary).toBe(true)
+  expect((await addresses()).filter(row=>row.is_primary)).toHaveLength(1)
 })
 
 test('promotions lock the parent before children and keep one primary through successive updates', async () => {

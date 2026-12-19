@@ -32,6 +32,8 @@ test('automatic initial occurrences use the same SQL resolver as refill, with no
     await db.exec(reconciliation.slice(reconciliation.indexOf('CREATE FUNCTION public.resolve_recurring_care_tasks'),
       reconciliation.indexOf('REVOKE ALL ON FUNCTION public.resolve_recurring_care_tasks')))
     await db.exec(reconciliation.slice(reconciliation.indexOf('CREATE OR REPLACE FUNCTION public.resolve_recurring_care_tasks')))
+    const selectedMigration=readFileSync('scripts/migrations/073-selected-recurring-care-plan-tasks.sql','utf8')
+    await db.exec(selectedMigration.slice(selectedMigration.indexOf('CREATE FUNCTION public.restrict_recurring_care_tasks'),selectedMigration.indexOf('REVOKE ALL ON FUNCTION public.restrict_recurring_care_tasks')))
     const patientId = uuid(3), monday = uuid(10), tuesday = uuid(11), wednesday = uuid(12), existing = uuid(13)
     await db.query(`INSERT INTO scheduled_visits VALUES
       ($1,$5,$6,'2026-12-28','2026-12-28','09:00','scheduled','UTC'),
@@ -78,7 +80,15 @@ test('automatic initial occurrences use the same SQL resolver as refill, with no
     const overnight = await db.query<{codes:string[]}>(`SELECT public.resolve_recurring_care_tasks($1,$2,'non_skilled','2026-12-29','23:30','02:00',1,'UTC',$3) AS codes`,[agencyId,patientId,tuesday])
     expect(overnight.rows[0]?.codes).toEqual(['night::Night task'])
 
-    await db.exec(`ALTER TABLE scheduled_visits ADD COLUMN care_plan_managed_tasks boolean DEFAULT false,
+    await db.query(`DELETE FROM scheduled_visit_tasks WHERE scheduled_visit_id=ANY($1::uuid[])`,[[monday,tuesday,wednesday]])
+    const selected=await assignInitialRecurringCareTasks({agencyId,patientId,serviceType:'non_skilled',visitIds:[monday,tuesday,wednesday],
+      startTime:'08:00',endTime:'09:00',endOffset:0,selectedTasks:['Bathing']})
+    expect(selected.get(monday)).toEqual(['morning::Bathing'])
+    expect(selected.get(tuesday)).toEqual([])
+    expect(selected.get(wednesday)).toEqual([])
+
+    await db.exec(`CREATE TABLE visit_series(id uuid,agency_id uuid,patient_id uuid,selected_care_plan_tasks text[]);
+      ALTER TABLE scheduled_visits ADD COLUMN visit_series_id uuid, ADD COLUMN care_plan_managed_tasks boolean DEFAULT false,
       ADD COLUMN service_type text DEFAULT 'non_skilled', ADD COLUMN scheduled_end_time time DEFAULT '09:00',
       ADD COLUMN scheduled_end_date date;
       ALTER TABLE scheduled_visit_tasks ADD COLUMN notes text, ADD COLUMN completed_at timestamptz;
@@ -115,12 +125,18 @@ test('automatic initial occurrences use the same SQL resolver as refill, with no
       [early,late,agencyId,patientId])
     await db.query(`INSERT INTO patient_care_plan_tasks(agency_id,patient_id,service_type,legacy_task_code,day_of_week,schedule_type)
       VALUES($1,$2,'non_skilled','New shared task',extract(isodow from current_date+10),'always')`,[agencyId,patientId])
+    const seriesId=uuid(32)
+    await db.query(`INSERT INTO visit_series VALUES($1,$2,$3,ARRAY['New shared task'])`,[seriesId,agencyId,patientId])
+    await db.query(`UPDATE scheduled_visits SET visit_series_id=$1 WHERE id=ANY($2::uuid[])`,[seriesId,[early,late]])
+    await db.query(`INSERT INTO patient_care_plan_tasks(agency_id,patient_id,service_type,legacy_task_code,day_of_week,schedule_type)
+      VALUES($1,$2,'non_skilled','Unselected shared task',extract(isodow from current_date+10),'always')`,[agencyId,patientId])
     await db.query(`INSERT INTO scheduled_visit_tasks(agency_id,scheduled_visit_id,legacy_task_code,sort_order)
       VALUES($1,$2,'Old early task',0),($1,$3,'Old late task',0)`,[agencyId,early,late])
     expect(await refreshScheduledCarePlanTasks({agencyId,patientId,visitIds:[early,late],converting:false}))
       .toEqual({refreshed:2,skipped:0})
     expect((await db.query(`SELECT scheduled_visit_id FROM scheduled_visit_tasks WHERE legacy_task_code='any::New shared task'
       AND scheduled_visit_id=ANY($1::uuid[])`,[[early,late]])).rows).toEqual([{scheduled_visit_id:early}])
+    expect((await db.query(`SELECT 1 FROM scheduled_visit_tasks WHERE legacy_task_code='any::Unselected shared task' AND scheduled_visit_id=ANY($1::uuid[])`,[[early,late]])).rows).toHaveLength(0)
   } finally {
     await db.close()
     tag.mockReset()

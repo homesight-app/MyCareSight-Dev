@@ -694,6 +694,25 @@
         "production",
         "environment-base"
       ]
+    },
+    {
+      "id": "073",
+      "name": "selected-recurring-care-plan-tasks",
+      "file": "073-selected-recurring-care-plan-tasks.sql",
+      "verifier": "073-verify-selected-recurring-care-plan-tasks.sql",
+      "checksumSha256": "7e8dbf0d419996471a93d20786f9c92237cf165257c85730a48260344e877b04",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": []
+      },
+      "environments": [
+        "development",
+        "uat",
+        "production-staging",
+        "production",
+        "environment-base"
+      ]
     }
   ]
 }

@@ -6,10 +6,11 @@ import ClientStatusModal from './ClientStatusModal'
 import { CLIENT_STATUSES, clientStatusLabel, clientStatusNeedsReason, type ClientStatus } from '@/lib/client-status'
 
 /** Discoverable status selection; the existing dialog owns confirmation and required reasons. */
-export default function ClientStatusManagement({ patientId, status, endDate, onSaved }: {
+export default function ClientStatusManagement({ patientId, status, endDate, hasPrimaryAddress, onSaved }: {
   patientId: string
   status: ClientStatus
   endDate: string | null
+  hasPrimaryAddress?: boolean
   onSaved: (status: ClientStatus, endDate?: string | null) => void
 }) {
   const id = useId()
@@ -24,8 +25,9 @@ export default function ClientStatusManagement({ patientId, status, endDate, onS
         {CLIENT_STATUSES.map(value => <option key={value} value={value}>{clientStatusLabel(value)}</option>)}
       </select>
     </div>
+    {hasPrimaryAddress === false && <p className="mt-3 text-sm text-amber-700" role="status">Add or complete a primary address in Addresses {status === 'active' ? 'for this active client.' : 'before activating this client.'}</p>}
     {clientStatusNeedsReason(status) && <Button type="button" variant="ghost" size="sm" className="mt-3" onClick={() => setSelection(status)}>Edit Service End Date</Button>}
-    {selection && <ClientStatusModal patientId={patientId} currentStatus={status} initialStatus={selection} currentEndDate={endDate}
+    {selection && <ClientStatusModal patientId={patientId} currentStatus={status} initialStatus={selection} currentEndDate={endDate} hasPrimaryAddress={hasPrimaryAddress}
       onClose={() => setSelection(null)} onSaved={(nextStatus, nextEnd) => { setSelection(null); onSaved(nextStatus, nextEnd) }} />}
   </div>
 }

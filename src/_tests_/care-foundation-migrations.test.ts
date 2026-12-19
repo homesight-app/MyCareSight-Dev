@@ -123,6 +123,9 @@ test('068 refill uses the confirmed template, avoids duplicates and sends over-l
   await apply('072-recurring-care-plan-task-reconciliation')
   const reconciledVerifier = await db.query<Record<string,boolean>>(source('072-verify-recurring-care-plan-task-reconciliation'))
   expect(Object.values(reconciledVerifier.rows[0] ?? {}).every(Boolean)).toBe(true)
+  await apply('073-selected-recurring-care-plan-tasks')
+  const selectionVerifier=await db.query<Record<string,boolean>>(source('073-verify-selected-recurring-care-plan-tasks'))
+  expect(Object.values(selectionVerifier.rows[0]??{}).every(Boolean)).toBe(true)
   const { rows: [dates] } = await db.query<{ monday: string; tuesday: string; wednesday: string; thursday: string }>(`SELECT
     (date_trunc('week',now() AT TIME ZONE 'America/Los_Angeles')::date+7)::text AS monday,
     (date_trunc('week',now() AT TIME ZONE 'America/Los_Angeles')::date+8)::text AS tuesday,
@@ -163,6 +166,14 @@ test('068 refill uses the confirmed template, avoids duplicates and sends over-l
       ($3,$4,'non_skilled','Other tenant',1,'always',1,NULL,NULL,0)`,[A,P,B,Q])
   const preview = await db.query<{codes:string[]}>(`SELECT public.resolve_recurring_care_tasks($1,$2,'non_skilled',$3,'08:00','09:00',0,'America/Los_Angeles',NULL) AS codes`,[A,P,dates.monday])
   expect(preview.rows[0]?.codes).toEqual(['morning::Meal','any::Bathing','any::Hydration::2::1','any::Hydration::2::2'])
+  const selectedSeries=uuid(96)
+  await db.query(`INSERT INTO visit_series(id,agency_id,patient_id,contract_id,repeat_start,repeat_frequency,end_day_offset,service_type,status,task_assignment_mode,selected_care_plan_tasks)
+    VALUES($1,$2,$3,$4,$5,'daily',0,'non_skilled','active','selected_care_plan',ARRAY['Afternoon'])`,[selectedSeries,A,P,overnightContract,dates.monday])
+  await db.query(`INSERT INTO public.visit_series_refill_templates
+    (agency_id,patient_id,series_id,effective_from,start_time,end_time,end_day_offset,storage_timezone,visit_timezone,patient_address_id,task_codes)
+    VALUES($1,$2,$3,$4,'14:00','15:00',0,'America/Los_Angeles','America/Los_Angeles',$5,ARRAY['Ignored fixed task'])`,[A,P,selectedSeries,dates.monday,ADDRESS])
+  await db.query(`INSERT INTO patient_care_plan_tasks(agency_id,patient_id,service_type,legacy_task_code,day_of_week,schedule_type,times_per_day,slot_afternoon,display_order)
+    VALUES($1,$2,'non_skilled','Unselected afternoon',1,'specific_times',1,'always',5),($1,$2,'non_skilled','Unselected afternoon',2,'specific_times',1,'always',5)`,[A,P])
   // PGlite retains the simulated session identity. Use a separate snapshot for
   // the worker login so it cannot change the identity of the remaining test fixtures.
   const worker = new PGlite({ loadDataDir: await db.dumpDataDir() })
@@ -200,6 +211,11 @@ test('068 refill uses the confirmed template, avoids duplicates and sends over-l
       'SELECT legacy_task_code FROM scheduled_visit_tasks WHERE scheduled_visit_id=$1 ORDER BY sort_order',[visitId])).rows.map(task=>task.legacy_task_code)
     expect(await taskCodes(automaticMonday?.visit_id)).toEqual(preview.rows[0]?.codes)
     expect(await taskCodes(automaticTuesday?.visit_id)).toEqual(['morning::Meal','any::Laundry'])
+    const selectedMonday=await refill(A,dates.monday,selectedSeries),selectedTuesday=await refill(A,dates.tuesday,selectedSeries)
+    expect(selectedMonday?.review_code).toBeNull()
+    expect(selectedTuesday?.review_code).toBeNull()
+    expect(await taskCodes(selectedMonday?.visit_id)).toEqual(['afternoon::Afternoon'])
+    expect(await taskCodes(selectedTuesday?.visit_id)).toEqual([])
     expect(await refill(A, dates.monday, automaticSeries)).toEqual({ visit_id:null,review_code:'ALREADY_SCHEDULED' })
   } finally {
     await worker.close()

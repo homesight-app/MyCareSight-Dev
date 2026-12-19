@@ -27,14 +27,16 @@ test.beforeAll(async () => {
     const addressId='98000000-0000-4000-8000-000000000099';
     export async function addPatientAddressAction(patientId,input){window.profileReview.addressSaves.push(input);return {success:true,error:null,address:{...input,id:addressId,patient_id:patientId,agency_id:'98000000-0000-4000-8000-000000000002',created_at:'2026-12-09T12:00:00Z',updated_at:'2026-12-09T12:00:00Z'}}}
     export async function updatePatientAddressAction(id,patientId,input){if(window.profileReview.addressFailure)return {success:false,error:'Check the highlighted fields.',fieldErrors:{street_address:['Synthetic address validation']}};return addPatientAddressAction(patientId,input)}
+    export async function previewRecurringCarePlanAction(input){window.profileReview.previewCalls=(window.profileReview.previewCalls??0)+1;return {data:input.dates.map((date,index)=>({date,codes:[...(index===1||index===6?['morning::Bathing']:[]),...(index===0||index===1||index===4?['any::Mobility']:[])]}))}}
     export const toast={error:()=>{},success:()=>{}};`)
   fs.writeFileSync(entry, `import React,{useState} from 'react';import {createRoot} from 'react-dom/client';
-    import Profile from '@/components/ClientPersonalInfo';import Tabs from '@/components/ClientDetailTabs';import StatusManagement from '@/components/ClientStatusManagement';import AddressModal from '@/components/ClientAddressModal';import {formatDate as displayDate} from '@/lib/format-date';
+    import Profile from '@/components/ClientPersonalInfo';import Tabs from '@/components/ClientDetailTabs';import StatusManagement from '@/components/ClientStatusManagement';import AddressModal from '@/components/ClientAddressModal';import Preview from '@/components/RecurringCarePlanPreview';import {formatDate as displayDate} from '@/lib/format-date';
+    function PreviewHarness(){const [open,setOpen]=useState(false),[selected,setSelected]=useState(false);return <section data-testid="recurring-preview-harness"><button onClick={()=>setOpen(true)}>Open recurring preview</button>{open&&<div className="max-w-3xl"><label><input type="checkbox" checked={selected} onChange={event=>setSelected(event.target.checked)}/>Selected tasks only</label><Preview patientId="synthetic-client" contractId="synthetic-contract" addressId="synthetic-address" dates={['2026-12-18','2026-12-19','2026-12-20','2026-12-21','2026-12-22','2026-12-23','2026-12-24']} startTime="08:00" endTime="09:00" endOffset={0} names={new Map()} selectedTasks={selected?['Bathing']:undefined}/></div>}</section>}
     function AddressHarness(){const [open,setOpen]=useState(false),[saved,setSaved]=useState(null);return <section><button onClick={()=>setOpen(true)}>{saved?'Edit client address':'Add client address'}</button><p data-testid="saved-address">{saved?.street_address??'No address'}</p>{open&&<AddressModal patientId="98000000-0000-4000-8000-000000000001" address={saved} firstAddress={!saved} onClose={()=>setOpen(false)} onSaved={value=>{setSaved(value);setOpen(false)}}/>}</section>}
     const tabs=[['overview','Overview'],['medical','Medical Info'],['representatives','Representatives'],['contracts','Service Contracts'],['schedule','Schedule'],['adls','Non-Skilled Tasks'],['skilled-tasks','Skilled Tasks'],['documents','Documents'],['caregiver-requirements','Caregiver Competencies'],['incidents','Incidents'],['notes','Notes']].map(([id,label])=>({id,label}));
     function App(){const [client,setClient]=useState({id:'98000000-0000-4000-8000-000000000001',first_name:'Synthetic',last_name:'Client',gender:'Other',date_of_birth:'1980-01-02',phone_number:'',email_address:'',created_at:'2026-11-01T12:00:00Z',first_visit_date:'2026-11-21',service_start_date:null,service_end_date:null,status:'active'});
       return <main className="p-6 space-y-6"><h1 className="text-xl">Synthetic client profile review</h1><Tabs tabs={tabs} activeTab="overview" canUseCareOperations={false} onLocked={()=>{}} onNavigate={()=>{}}/>
-        <div className="max-w-3xl"><Profile client={client} formatDate={value=>displayDate(value,{month:'long',day:'numeric',year:'numeric'})} dobFromAge={()=>'1980-01-02'} onSaved={data=>{window.profileReview.savedClientData=data;setClient(previous=>({...previous,...data}))}}/></div><StatusManagement patientId={client.id} status={client.status} endDate={client.service_end_date} onSaved={(status,end)=>setClient(previous=>({...previous,status,service_end_date:end}))}/><AddressHarness/></main>}
+        <div className="max-w-3xl"><Profile client={client} formatDate={value=>displayDate(value,{month:'long',day:'numeric',year:'numeric'})} dobFromAge={()=>'1980-01-02'} onSaved={data=>{window.profileReview.savedClientData=data;setClient(previous=>({...previous,...data}))}}/></div><StatusManagement patientId={client.id} status={client.status} endDate={client.service_end_date} onSaved={(status,end)=>setClient(previous=>({...previous,status,service_end_date:end}))}/><AddressHarness/><PreviewHarness/></main>}
     createRoot(document.getElementById('root')).render(<App/>);`)
   await new Promise<void>((resolve, reject) => {
     const compiler = webpack({
@@ -45,6 +47,7 @@ test.beforeAll(async () => {
         '@/app/actions/client-status$': adapter,
         '@/app/actions/agency-branches$': adapter,
         '@/app/actions/patient-addresses$': adapter,
+        '@/app/actions/recurring-care-plan$': adapter,
         'sonner$': adapter, '@': path.resolve('src'),
       } },
       module: { rules: [{ test: /\.tsx?$/, exclude: (resource: string) => resource.includes('node_modules') && !resource.startsWith(directory), use: loader }] },
@@ -65,6 +68,31 @@ test.beforeEach(async ({ page }) => {
   await page.goto('https://app.example.test/')
   await page.addStyleTag({ content: css })
   await page.addScriptTag({ content: bundle })
+})
+
+test('recurring preview displays a seven-visit matrix, updates selection without fetching and scrolls locally on mobile',async({page},testInfo)=>{
+  test.skip(baseline)
+  expect(await page.evaluate(()=> (window as any).profileReview.previewCalls??0)).toBe(0)
+  await page.getByRole('button',{name:'Open recurring preview'}).click()
+  const table=page.getByRole('table')
+  await expect(table.getByRole('columnheader')).toHaveCount(8)
+  await expect(table.getByRole('rowheader',{name:'Mobility'})).toBeVisible()
+  await page.getByRole('checkbox',{name:'Selected tasks only'}).check()
+  await expect(table.getByRole('rowheader',{name:'Mobility'})).toHaveCount(0)
+  await expect(table.getByRole('rowheader',{name:'Bathing'})).toBeVisible()
+  await expect(page.getByText('5 upcoming visits have no assigned tasks.')).toBeVisible()
+  expect(await page.evaluate(()=> (window as any).profileReview.previewCalls)).toBe(1)
+  await page.getByRole('checkbox',{name:'Selected tasks only'}).uncheck()
+  await page.getByRole('region',{name:'Visit task preview table'}).screenshot({path:testInfo.outputPath('synthetic-recurring-preview.png')})
+  await page.setViewportSize({width:390,height:844})
+  // The profile harness also contains desktop profile and navigation controls.
+  // Measure the recurring preview independently, as it appears in the visit dialog.
+  await page.addStyleTag({content:'main > :not([data-testid="recurring-preview-harness"]) {display:none}'})
+  const region=page.getByRole('region',{name:'Visit task preview table'})
+  await region.focus()
+  await expect(region).toBeFocused()
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBeTruthy()
+  expect(await region.evaluate(element=>element.scrollWidth>element.clientWidth)).toBeTruthy()
 })
 
 test('address editor validates inline, preserves failed drafts and saves only confirmed server values', async ({ page }, testInfo) => {

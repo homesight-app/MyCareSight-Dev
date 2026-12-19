@@ -18,3 +18,8 @@ export const patientAddressCreateSchema = patientAddressSchema.extend({
 export const patientAddressUpdateSchema = patientAddressSchema.partial().strict()
   .refine(value => Object.values(value).some(item => item !== undefined), 'Choose a field to update.')
 export type PatientAddressData = z.infer<typeof patientAddressSchema>
+
+/** Saved addresses may predate the required address fields. */
+export function isCompletePatientAddress(address: unknown): boolean {
+  return patientAddressSchema.strip().safeParse(address).success
+}

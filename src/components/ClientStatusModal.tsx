@@ -11,8 +11,9 @@ import { changeClientStatusAction } from '@/app/actions/client-status'
 import { localDateInputValue } from '@/lib/format-date'
 
 /** Mounted only while open; selection and reason stay local until a successful atomic save. */
-export default function ClientStatusModal({ patientId, currentStatus, currentEndDate, initialStatus = currentStatus, onClose, onSaved }: {
+export default function ClientStatusModal({ patientId, currentStatus, currentEndDate, initialStatus = currentStatus, hasPrimaryAddress, onClose, onSaved }: {
   patientId: string; currentStatus: ClientStatus; initialStatus?: ClientStatus; currentEndDate?: string | null
+  hasPrimaryAddress?: boolean
   onClose: () => void; onSaved: (status: ClientStatus, serviceEndDate?: string | null) => void
 }) {
   const { register, handleSubmit, watch, setValue, getValues, setError, setFocus, formState: { errors, isSubmitting } } = useForm<ClientStatusChangeInput, unknown, ReturnType<typeof clientStatusChangeSchema.parse>>({
@@ -26,6 +27,7 @@ export default function ClientStatusModal({ patientId, currentStatus, currentEnd
     return () => { if (previous instanceof HTMLElement && previous.isConnected) previous.focus() }
   }, [setFocus])
   const status = watch('status')
+  const missingPrimaryAddress = status === 'active' && currentStatus !== 'active' && hasPrimaryAddress === false
   const endDate = watch('endDate')
   const closing = clientStatusNeedsReason(status)
   const correctingEnd = closing && currentEndDate !== undefined && endDate !== currentEndDate
@@ -36,6 +38,7 @@ export default function ClientStatusModal({ patientId, currentStatus, currentEnd
       setValue('endDate', status === currentStatus ? currentEndDate ?? localDateInputValue() : localDateInputValue())
   }, [status, currentStatus, currentEndDate, setValue, getValues])
   async function save(data: ReturnType<typeof clientStatusChangeSchema.parse>) {
+    if (missingPrimaryAddress) return
     try {
       const result = await changeClientStatusAction({ ...data, endDate: closing ? data.endDate : undefined })
       if (!result.success) {
@@ -63,6 +66,7 @@ export default function ClientStatusModal({ patientId, currentStatus, currentEnd
           {CLIENT_STATUSES.map(value => <option key={value} value={value}>{clientStatusLabel(value)}</option>)}
         </select>
         {errors.status && <p id="client-status-error" role="alert" className="text-sm text-red-600">{errors.status.message}</p>}
+        {missingPrimaryAddress && <p role="alert" className="mt-1 text-sm text-amber-700">Add or complete a primary address in the client Overview before activating.</p>}
       </div>
       {closing && <div>
         <label htmlFor="client-service-end" className="block text-sm font-medium mb-1">Service End Date <span className="text-red-500">*</span></label>
@@ -80,7 +84,7 @@ export default function ClientStatusModal({ patientId, currentStatus, currentEnd
       </div>}
       <div className="flex justify-end gap-3">
         <Button type="button" variant="secondary" disabled={isSubmitting} onClick={onClose}>Cancel</Button>
-        <Button type="submit" disabled={isSubmitting || (status === currentStatus && !correctingEnd)}>{isSubmitting ? 'Saving…' : 'Save Status'}</Button>
+        <Button type="submit" disabled={isSubmitting || missingPrimaryAddress || (status === currentStatus && !correctingEnd)}>{isSubmitting ? 'Saving…' : 'Save Status'}</Button>
       </div>
     </form>
   </Modal>

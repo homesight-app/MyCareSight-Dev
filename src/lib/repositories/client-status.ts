@@ -9,6 +9,7 @@ import { firstRecordedClientServiceDate } from './client-service-dates'
 import { databaseDate } from '@/lib/database-date-contract'
 import type { ClientStatusSaveResult } from '@/lib/client-status'
 import { reportDatabaseDiagnostic } from '@/lib/observability/database-diagnostics'
+import { isCompletePatientAddress } from '@/lib/schemas/patient-address'
 
 /** No write retries: the row lock, note and both audit events share the actor transaction. */
 export async function changeClientStatus(input: unknown): Promise<ClientStatusSaveResult> {
@@ -38,6 +39,14 @@ export async function changeClientStatus(input: unknown): Promise<ClientStatusSa
       return { status: patient.status, changed: false, serviceEndDate: oldEnd }
     }
     if (patient.status !== data.expectedStatus) throw new BranchError('Client status changed. Refresh before saving again.')
+    if (data.status === 'active' && patient.status !== 'active') {
+      const [primary] = await sql`SELECT label,street_address,city,state,zip_code,is_primary
+        FROM public.patient_addresses WHERE agency_id=${actor.agencyId}::uuid
+          AND patient_id=${data.patientId}::uuid AND is_primary LIMIT 1`
+      if (!isCompletePatientAddress(primary)) {
+        throw new BranchError('Add or complete a primary address in the client Overview before activating this client.')
+      }
+    }
     if (patient.status === data.status && (data.expectedEndDate === undefined || data.expectedEndDate !== oldEnd))
       throw new BranchError('Service end date changed. Refresh before saving again.')
     let noteId: string | null = null

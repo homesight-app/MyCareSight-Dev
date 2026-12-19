@@ -23,6 +23,12 @@ function revalidateClientPaths(patientId: string) {
   } catch { /* A cache failure does not undo a committed save. */ }
 }
 
+export async function retryPatientAddressesAction(patientId:string):Promise<{success:boolean;addresses?:PatientAddress[];error?:string}> {
+  if (!z.uuid().safeParse(patientId).success) return {success:false,error:'Invalid client.'}
+  try {return {success:true,addresses:await addresses.readPatientAddressesForAgency(patientId)}}
+  catch {return {success:false,error:'Unable to load addresses. Try again.'}}
+}
+
 export async function addPatientAddressAction(patientId: string, input: unknown): Promise<Result> {
   if (!z.uuid().safeParse(patientId).success) return invalid()
   const parsed = patientAddressCreateSchema.safeParse(input)

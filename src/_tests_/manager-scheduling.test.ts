@@ -63,8 +63,11 @@ beforeEach(async()=>{failAudit=false;jest.clearAllMocks();await db.exec(`
   CREATE TABLE patient_skill_requirement_items(patient_id uuid,agency_id uuid,credential_id uuid,requirement_level text);
   CREATE TABLE patient_service_contracts(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,effective_date date DEFAULT '2020-01-01',end_date date,status text DEFAULT 'active',service_type text DEFAULT 'non_skilled',contract_type text DEFAULT 'Private Pay',contract_name text,weekly_hours_limit numeric);
   CREATE TABLE patient_addresses(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,zip_code text,
+    label text DEFAULT 'Home',street_address text DEFAULT '123 Synthetic Street',city text DEFAULT 'Synthetic City',state text DEFAULT 'CA',
     is_primary boolean DEFAULT false,created_at timestamptz DEFAULT now());
-  CREATE TABLE visit_series(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,status text,task_assignment_mode text DEFAULT 'fixed');
+  CREATE TABLE visit_series(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,status text,task_assignment_mode text DEFAULT 'fixed',selected_care_plan_tasks text[]);
+  CREATE TABLE patient_care_plan_tasks(agency_id uuid,patient_id uuid,service_type text,task_id uuid,legacy_task_code text);
+  CREATE FUNCTION restrict_recurring_care_tasks(codes text[],selected text[]) RETURNS text[] LANGUAGE sql AS 'SELECT coalesce(array_agg(code ORDER BY ordinal),ARRAY[]::text[]) FROM unnest(codes) WITH ORDINALITY AS task(code,ordinal) WHERE selected IS NULL OR split_part(code,''::'',2)=ANY(selected)';
   CREATE TABLE scheduled_visits(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,visit_series_id uuid,status text,
     caregiver_member_id uuid,visit_date date,scheduled_start_time time,scheduled_end_time time,scheduled_end_date date,
     status_reason text,updated_at timestamptz,patient_address_id uuid,visit_timezone text,contract_id uuid,service_type text,mileage_miles numeric,
@@ -93,6 +96,74 @@ beforeEach(async()=>{failAudit=false;jest.clearAllMocks();await db.exec(`
   jest.mocked(getSession).mockResolvedValue({user:{id:USER},profile:{role:'admin',agency_id:FOREIGN}} as Awaited<ReturnType<typeof getSession>>)
 })
 afterAll(async()=>{await db?.close()})
+
+test('new single and recurring visits persist the primary location and allow a different owned location',async()=>{
+  const alternate=id(41)
+  await db.query(`INSERT INTO patient_addresses(id,agency_id,patient_id,zip_code) VALUES($1,$2,$3,'78701')`,[alternate,AGENCY,PATIENT])
+  jest.mocked(scheduleQueries.insertSchedule).mockResolvedValue({data:null,error:null})
+  jest.mocked(scheduleQueries.insertRecurringSchedulesFromSeries).mockResolvedValue({data:[],error:null})
+  expect((await managerInsertSchedule({patient_id:PATIENT,date:'2026-09-22'})).error).toBeNull()
+  expect(scheduleQueries.insertSchedule).toHaveBeenLastCalledWith(expect.objectContaining({patient_address_id:id(40)}))
+  expect((await managerInsertSchedule({patient_id:PATIENT,date:'2026-09-22',patient_address_id:alternate})).error).toBeNull()
+  expect(scheduleQueries.insertSchedule).toHaveBeenLastCalledWith(expect.objectContaining({patient_address_id:alternate}))
+  expect((await managerInsertRecurringSchedules({patient_id:PATIENT,dates:['2026-09-22'],repeat_start:'2026-09-22'})).error).toBeNull()
+  expect(scheduleQueries.insertRecurringSchedulesFromSeries).toHaveBeenCalledWith(expect.objectContaining({patient_address_id:id(40)}),'America/Los_Angeles')
+})
+
+test.each(['missing','incomplete','foreign','invalid ZIP'])('visit creation rejects a %s location before replacing a schedule',async problem=>{
+  const foreign=id(41)
+  if(problem==='missing') await db.exec('DELETE FROM patient_addresses')
+  if(problem==='incomplete') await db.exec("UPDATE patient_addresses SET city=''")
+  if(problem==='invalid ZIP') await db.exec("UPDATE patient_addresses SET zip_code='invalid'")
+  if(problem==='foreign') await db.query(`INSERT INTO patient_addresses(id,agency_id,patient_id,zip_code,is_primary) VALUES($1,$2,$3,'78701',true)`,[foreign,FOREIGN,FOREIGN_PATIENT])
+  const visit={patient_id:PATIENT,date:'2026-09-22',...(problem==='foreign'?{patient_address_id:foreign}:{})}
+  expect((await managerInsertSchedule(visit)).error).toBeTruthy()
+  const {date,...recurringVisit}=visit
+  expect((await managerInsertRecurringSchedules({...recurringVisit,dates:[date],repeat_start:date})).error).toBeTruthy()
+  expect((await managerReplaceSchedules({kind:'single',replaceVisitIds:[VISIT],visits:[visit]})).error).toBeTruthy()
+  expect(scheduleQueries.insertSchedule).not.toHaveBeenCalled()
+  expect(scheduleQueries.insertRecurringSchedulesFromSeries).not.toHaveBeenCalled()
+  expect(scheduleQueries.deleteSchedule).not.toHaveBeenCalled()
+  expect((await db.query('SELECT id,status FROM scheduled_visits')).rows).toEqual([{id:VISIT,status:'scheduled'}])
+})
+
+test('an assigned visit location cannot be removed from an individual or recurring visit edit',async()=>{
+  const future=addCalendarDays(todayPacificDate(),2)
+  await db.query('UPDATE scheduled_visits SET patient_address_id=$1,visit_date=$2 WHERE id=$3',[id(40),future,VISIT])
+  expect((await managerUpdateSchedule(VISIT,{patient_address_id:null})).error?.message).toMatch(/cannot be cleared/)
+  expect((await managerUpdateRecurringSchedules({seed_schedule_id:VISIT,scope:'all_in_series',patch:{patient_address_id:null}})).error?.message).toMatch(/cannot be cleared/)
+  expect(scheduleQueries.updateSchedule).not.toHaveBeenCalled()
+  expect(scheduleQueries.updateRecurringSchedulesByScope).not.toHaveBeenCalled()
+  expect((await db.query('SELECT patient_address_id FROM scheduled_visits WHERE id=$1',[VISIT])).rows).toEqual([{patient_address_id:id(40)}])
+})
+
+test('selected recurring tasks accept only task identities configured for the client and service',async()=>{
+  await db.query(`INSERT INTO patient_care_plan_tasks VALUES($1,$2,'non_skilled',NULL,'Bathing'),($3,$4,'non_skilled',NULL,'Foreign task')`,[AGENCY,PATIENT,FOREIGN,FOREIGN_PATIENT])
+  const input={patient_id:PATIENT,dates:['2026-09-22'],repeat_start:'2026-09-22',task_assignment_mode:'selected_care_plan' as const}
+  jest.mocked(scheduleQueries.insertRecurringSchedulesFromSeries).mockResolvedValue({data:[],error:null})
+  expect((await managerInsertRecurringSchedules({...input,selected_care_plan_tasks:['Foreign task']})).error).toBeTruthy()
+  expect(scheduleQueries.insertRecurringSchedulesFromSeries).not.toHaveBeenCalled()
+  expect((await managerInsertRecurringSchedules({...input,selected_care_plan_tasks:['Bathing','Bathing']})).error).toBeNull()
+  expect(scheduleQueries.insertRecurringSchedulesFromSeries).toHaveBeenCalledWith(expect.objectContaining({selected_care_plan_tasks:['Bathing']}),'America/Los_Angeles')
+})
+
+test('changing the selected series rule requires all upcoming visits and explicit refresh confirmation',async()=>{
+  await db.query("UPDATE visit_series SET task_assignment_mode='care_plan' WHERE id=$1",[SERIES])
+  await db.query(`INSERT INTO patient_care_plan_tasks VALUES($1,$2,'non_skilled',NULL,'Bathing')`,[AGENCY,PATIENT])
+  await db.exec('CREATE TABLE visit_series_refill_templates(series_id uuid,agency_id uuid,weekday int)')
+  await db.query('INSERT INTO visit_series_refill_templates VALUES($1,$2,-1)',[SERIES,AGENCY])
+  const input={seed_schedule_id:VISIT,task_assignment_mode:'selected_care_plan' as const,selected_care_plan_tasks:['Bathing'],patch:{}}
+  const partial=await managerUpdateRecurringSchedules({...input,scope:'this_and_future',refresh_care_plan_tasks:true})
+  expect(partial.error?.message).toMatch(/all upcoming/i)
+  const unconfirmed=await managerUpdateRecurringSchedules({...input,scope:'all_in_series'})
+  expect(unconfirmed.error?.message).toMatch(/confirm/i)
+  expect(scheduleQueries.updateRecurringSchedulesByScope).not.toHaveBeenCalled()
+  jest.mocked(scheduleQueries.updateRecurringSchedulesByScope).mockResolvedValue({updated_ids:[],error:null})
+  const confirmed=await managerUpdateRecurringSchedules({...input,scope:'all_in_series',refresh_care_plan_tasks:true,refresh_care_plan_tasks_only:true})
+  expect(confirmed.error).toBeNull()
+  expect((await db.query('SELECT task_assignment_mode,selected_care_plan_tasks FROM visit_series WHERE id=$1',[SERIES])).rows)
+    .toEqual([{task_assignment_mode:'selected_care_plan',selected_care_plan_tasks:['Bathing']}])
+})
 
 test.each(['foreign','patient','service','date','inactive','weekly'])('contract eligibility rejects %s without inserting visits',async mode=>{
   const contract=id(80)

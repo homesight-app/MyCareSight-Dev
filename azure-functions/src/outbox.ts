@@ -1,10 +1,11 @@
 import type { Db } from './db.js'
 import { finishRun, startRun, withRunFailure } from './job-control.js'
 import { jobQueue } from './queue.js'
+import { workerRelease } from './release.js'
 
 export async function dispatchOutbox(db: Db, batchSize = 100, now = new Date()) {
   const scheduleKey=now.toISOString().slice(0,16)
-  const runId=await startRun(db,'dispatch-job-outbox',scheduleKey,now,process.env.WEBSITE_COMMIT_SHA??null)
+  const runId=await startRun(db,'dispatch-job-outbox',scheduleKey,now,workerRelease)
   if (!runId) return { duplicate:true, claimed:0, published:0, failed:0 }
   return withRunFailure(db,runId,async()=>{
     const claimed = await db<{ id:string }[]>`

@@ -40,7 +40,7 @@ jobs:
           test "$(az group show --name rg-mycaresight-uat --query location --output tsv)" = "westus2"
 
       - name: Validate Bicep
-        run: az bicep build --file infra/uat-background-jobs/main.bicep --stdout > /dev/null
+        run: az bicep build --file infra/background-jobs/main.bicep --stdout > /dev/null
 
       - name: Azure what-if
         if: inputs.operation == 'what-if'
@@ -48,7 +48,7 @@ jobs:
           az deployment group what-if
           --name uat-background-jobs
           --resource-group rg-mycaresight-uat
-          --template-file infra/uat-background-jobs/main.bicep
+          --template-file infra/background-jobs/main.bicep
 
       - name: Deploy reviewed infrastructure
         if: inputs.operation == 'deploy'
@@ -56,5 +56,5 @@ jobs:
           az deployment group create
           --name uat-background-jobs
           --resource-group rg-mycaresight-uat
-          --template-file infra/uat-background-jobs/main.bicep
+          --template-file infra/background-jobs/main.bicep
           --output json

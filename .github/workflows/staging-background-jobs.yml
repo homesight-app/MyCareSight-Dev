@@ -1,0 +1,26 @@
+name: Staging background jobs
+run-name: Staging jobs - ${{ inputs.release_sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_sha:
+        description: Full SHA of the successful staging web release
+        required: true
+        type: string
+
+concurrency:
+  group: mycaresight-production-staging-deployment
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.repository == 'homesight-app/MyCareSight-Dev' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/deploy-background-jobs.yml
+    with:
+      target: production-staging
+      release_sha: ${{ inputs.release_sha }}

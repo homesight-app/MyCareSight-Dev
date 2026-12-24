@@ -4,14 +4,18 @@ on:
   pull_request:
     paths:
       - 'azure-functions/**'
-      - 'infra/uat-background-jobs/**'
+      - 'infra/background-jobs/**'
       - '.github/workflows/uat-background-jobs.yml'
+      - '.github/workflows/*background-jobs*.yml'
+      - 'scripts/background-jobs/**'
   push:
     branches: [main]
     paths:
       - 'azure-functions/**'
-      - 'infra/uat-background-jobs/**'
+      - 'infra/background-jobs/**'
       - '.github/workflows/uat-background-jobs.yml'
+      - '.github/workflows/*background-jobs*.yml'
+      - 'scripts/background-jobs/**'
   workflow_dispatch:
 
 concurrency:
@@ -34,9 +38,12 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - name: Validate shared deployment gates
+        working-directory: ${{ github.workspace }}
+        run: node --test scripts/background-jobs/validate.test.mjs
       - name: Validate UAT infrastructure template
         working-directory: ${{ github.workspace }}
-        run: az bicep build --file infra/uat-background-jobs/main.bicep --stdout > /dev/null
+        run: az bicep build --file infra/background-jobs/main.bicep --stdout > /dev/null
 
   deploy:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
@@ -59,6 +66,7 @@ jobs:
           npm ci
           npm run build
           npm prune --omit=dev
+          printf '%s\n' "$GITHUB_SHA" > dist/release-sha.txt
       - name: Login to UAT Azure subscription
         uses: azure/login@v2
         with:

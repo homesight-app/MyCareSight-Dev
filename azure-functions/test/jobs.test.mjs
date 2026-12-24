@@ -4,6 +4,39 @@ import { addUtcDays, utcDate, utcWeekday } from '../dist/dates.js'
 import { errorCode, sanitizedError } from '../dist/log.js'
 import { processQueueItem } from '../dist/worker.js'
 import { discoverVisitRefills } from '../dist/discovery.js'
+import { assertJobDatabaseTarget } from '../dist/database-target.js'
+import { jobEnvironment, reminderRecipient } from '../dist/config.js'
+
+test('higher-environment jobs require the expected Neon branch, database and restricted job role', async () => {
+  const env = { WEBSITE_SITE_NAME:'mycaresight-staging-jobs', JOBS_ENVIRONMENT:'production-staging',
+    JOBS_EXPECTED_BRANCH_ID:'br-staging-test', JOBS_EXPECTED_DATABASE:'neondb' }
+  const good = { database_name:'neondb', branch_id:'br-staging-test', role_ok:true }
+  let reads=0
+  const db = identity => async strings => {
+    reads++
+    assert.match(strings.join(''), /current_setting\('neon.branch_id',true\)/)
+    assert.match(strings.join(''), /session_user='mycaresight_jobs'/)
+    return [identity]
+  }
+  await assertJobDatabaseTarget(db(good),env)
+  for (const identity of [{...good, branch_id:'br-production-test'}, {...good,database_name:'other'}, {...good,role_ok:false}]) {
+    await assert.rejects(assertJobDatabaseTarget(db(identity),env), {code:'JOB_TARGET_MISMATCH'})
+  }
+  await assert.rejects(assertJobDatabaseTarget(db(good),{...env,JOBS_EXPECTED_BRANCH_ID:undefined}),{code:'JOB_TARGET_CONFIG_INVALID'})
+  await assert.rejects(assertJobDatabaseTarget(db(good),{...env,JOBS_ENVIRONMENT:'production'}),{code:'JOB_ENVIRONMENT_MISMATCH'})
+  await assert.rejects(assertJobDatabaseTarget(db(good),{WEBSITE_SITE_NAME:'mycaresight-prod-jobs'}),{code:'JOB_ENVIRONMENT_MISMATCH'})
+  assert.equal(reads,4)
+  await assertJobDatabaseTarget(db(good),{WEBSITE_SITE_NAME:'mycaresight-uat-jobs'})
+})
+
+test('staging reminders use the test recipient and other environments retain their recipient', () => {
+  const staging={WEBSITE_SITE_NAME:'mycaresight-staging-jobs',JOBS_ENVIRONMENT:'production-staging',JOBS_TEST_EMAIL_RECIPIENT:'test@example.test'}
+  assert.equal(reminderRecipient('original@example.test',staging),'test@example.test')
+  assert.throws(()=>reminderRecipient('original@example.test',{...staging,JOBS_TEST_EMAIL_RECIPIENT:''}),{code:'JOB_TEST_RECIPIENT_INVALID'})
+  assert.throws(()=>reminderRecipient('original@example.test',{...staging,JOBS_TEST_EMAIL_RECIPIENT:'test@example.test,other@example.test'}),{code:'JOB_TEST_RECIPIENT_INVALID'})
+  assert.equal(reminderRecipient('original@example.test',{WEBSITE_SITE_NAME:'mycaresight-prod-jobs',JOBS_ENVIRONMENT:'production'}),'original@example.test')
+  assert.equal(jobEnvironment({WEBSITE_SITE_NAME:'mycaresight-uat-jobs'}),'uat')
+})
 
 test('UTC recurrence calculations remain stable across month and leap boundaries', () => {
   assert.equal(addUtcDays('2028-02-09', 21), '2028-03-01')

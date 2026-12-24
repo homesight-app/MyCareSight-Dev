@@ -1,4 +1,5 @@
 name: Manual production deployment
+run-name: Production web - ${{ inputs.release_sha }}
 
 on:
   workflow_dispatch:

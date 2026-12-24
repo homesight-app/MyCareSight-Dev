@@ -1,0 +1,90 @@
+name: Staging and Production background-job infrastructure
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Environment to provision
+        required: true
+        type: choice
+        options:
+          - production-staging
+          - production
+      operation:
+        description: Review the what-if before deploying disabled infrastructure
+        required: true
+        default: what-if
+        type: choice
+        options:
+          - what-if
+          - deploy
+
+concurrency:
+  group: mycaresight-${{ inputs.target }}-deployment
+  cancel-in-progress: false
+
+jobs:
+  infrastructure:
+    if: github.repository == 'homesight-app/MyCareSight-Dev' && github.ref == 'refs/heads/main' && (inputs.target == 'production' || inputs.target == 'production-staging')
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.target == 'production' && 'Production' || 'production-staging' }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      JOBS_TARGET: ${{ inputs.target }}
+      AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      JOBS_AZURE_CLIENT_ID: ${{ vars.JOBS_INFRA_AZURE_CLIENT_ID }}
+      STAGING_BRANCH_ID: ${{ vars.STAGING_MIGRATION_EXPECTED_BRANCH_ID }}
+      STAGING_DATABASE: ${{ vars.STAGING_MIGRATION_EXPECTED_DATABASE }}
+      PRODUCTION_BRANCH_ID: ${{ vars.PRODUCTION_MIGRATION_EXPECTED_BRANCH_ID }}
+      PRODUCTION_DATABASE: ${{ vars.PRODUCTION_MIGRATION_EXPECTED_DATABASE }}
+      APP_URL: ${{ vars.NEXT_PUBLIC_APP_URL }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Resolve existing resource group, vault and database binding
+        id: target
+        run: bash scripts/background-jobs/resolve-target.sh
+      - name: Login to Azure using the infrastructure identity
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.JOBS_INFRA_AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Verify existing resource group and RBAC Key Vault
+        env:
+          RESOURCE_GROUP: ${{ steps.target.outputs.resource_group }}
+          VAULT_NAME: ${{ steps.target.outputs.vault_name }}
+        run: |
+          set -euo pipefail
+          test "$(az account show --query id --output tsv)" = "$AZURE_SUBSCRIPTION_ID"
+          test "$(az group show --name "$RESOURCE_GROUP" --query name --output tsv)" = "$RESOURCE_GROUP"
+          test "$(az keyvault show --name "$VAULT_NAME" --resource-group "$RESOURCE_GROUP" --query properties.enableRbacAuthorization --output tsv)" = true
+          if [[ "$JOBS_TARGET" == production-staging ]]; then
+            subnet_name=snet-functions-staging
+          else
+            subnet_name=snet-functions-prod
+          fi
+          test "$(az network vnet subnet show --resource-group "$RESOURCE_GROUP" --vnet-name vnet-mycaresight-prod --name "$subnet_name" --query "delegations[?serviceName=='Microsoft.App/environments'].serviceName | [0]" --output tsv)" = Microsoft.App/environments
+      - name: Validate shared infrastructure template
+        run: az bicep build --file infra/background-jobs/main.bicep --stdout > /dev/null
+      - name: Provision or review the environment-specific disabled resources
+        env:
+          OPERATION: ${{ inputs.operation }}
+          RESOURCE_GROUP: ${{ steps.target.outputs.resource_group }}
+          APP_NAME: ${{ steps.target.outputs.app_name }}
+          EXPECTED_BRANCH: ${{ steps.target.outputs.expected_branch }}
+          EXPECTED_DATABASE: ${{ steps.target.outputs.expected_database }}
+        run: |
+          set -euo pipefail
+          parameters=("deploymentEnvironment=$JOBS_TARGET" "functionAppName=$APP_NAME" "appUrl=$APP_URL" "expectedBranchId=$EXPECTED_BRANCH" "expectedDatabase=$EXPECTED_DATABASE" "location=westus2")
+          case "$OPERATION" in
+            what-if)
+              az deployment group what-if --name "$APP_NAME" --resource-group "$RESOURCE_GROUP" --template-file infra/background-jobs/main.bicep --parameters "${parameters[@]}" --mode Incremental ;;
+            deploy)
+              az deployment group create --name "$APP_NAME" --resource-group "$RESOURCE_GROUP" --template-file infra/background-jobs/main.bicep --parameters "${parameters[@]}" --mode Incremental --query properties.outputs --output json ;;
+            *) echo '::error::Unsupported infrastructure operation.'; exit 1 ;;
+          esac

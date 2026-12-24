@@ -1,5 +1,7 @@
 # UAT background-job migration
 
+For the current Azure/Neon Staging and Production worker rollout, see [Staging and Production background jobs](../operations/production-background-jobs.md). This page records the original UAT migration and acceptance sequence.
+
 ## Scope
 
 This controlled UAT slice replaces three active Supabase schedules for the Neon-backed

@@ -1,13 +1,25 @@
 targetScope = 'resourceGroup'
 
-@description('Azure region for the UAT background-job resources.')
+@description('Azure region for the background-job resources.')
 param location string = resourceGroup().location
 
-@description('Globally unique Azure Function App name.')
-param functionAppName string = 'mycaresight-uat-jobs'
+@allowed(['uat', 'production-staging', 'production'])
+param deploymentEnvironment string = 'uat'
 
-@description('Public UAT application origin used in content-free reminder links.')
+var nameSegment = deploymentEnvironment == 'uat' ? 'uat' : (deploymentEnvironment == 'production-staging' ? 'staging' : 'prod')
+var shortName = deploymentEnvironment == 'uat' ? 'uat' : (deploymentEnvironment == 'production-staging' ? 'stg' : 'prod')
+
+@description('Globally unique Azure Function App name.')
+param functionAppName string = 'mycaresight-${deploymentEnvironment == 'uat' ? 'uat' : (deploymentEnvironment == 'production-staging' ? 'staging' : 'prod')}-jobs'
+
+@description('Environment-specific application origin used in content-free reminder links.')
 param appUrl string = 'https://mycaresight-uat.azurewebsites.net'
+
+@description('Expected Neon branch ID for the higher-environment runtime guard.')
+param expectedBranchId string = ''
+
+@description('Expected Neon database name for the higher-environment runtime guard.')
+param expectedDatabase string = ''
 
 @description('Maximum Flex Consumption scale-out. The platform minimum is 40.')
 @minValue(40)
@@ -15,19 +27,24 @@ param appUrl string = 'https://mycaresight-uat.azurewebsites.net'
 param maximumInstanceCount int = 40
 
 var resourceToken = take(toLower(uniqueString(subscription().id, resourceGroup().id, location)), 10)
-var storageAccountName = 'stmcsuatjobs${resourceToken}'
-var keyVaultName = 'kv-mcs-uat-${resourceToken}'
-var identityName = 'id-mycaresight-uat-jobs'
-var planName = 'asp-mycaresight-uat-jobs-flex'
-var workspaceName = 'log-mycaresight-uat-jobs'
-var appInsightsName = 'appi-mycaresight-uat-jobs'
+var storageAccountName = 'stmcs${shortName}jobs${resourceToken}'
+var createKeyVault = deploymentEnvironment == 'uat'
+var keyVaultName = createKeyVault ? 'kv-mcs-uat-${resourceToken}' : (deploymentEnvironment == 'production-staging' ? 'kv-mycaresight-stg' : 'kv-mcs-prod-amc6lvbswu')
+var keyVaultUri = 'https://${keyVaultName}.vault.azure.net/'
+var functionSubnetId = resourceId('Microsoft.Network/virtualNetworks/subnets', 'vnet-mycaresight-prod', 'snet-functions-${nameSegment}')
+var identityName = 'id-mycaresight-${nameSegment}-jobs'
+var planName = 'asp-mycaresight-${nameSegment}-jobs-flex'
+var workspaceName = 'log-mycaresight-${nameSegment}-jobs'
+var appInsightsName = 'appi-mycaresight-${nameSegment}-jobs'
 var deploymentContainerName = 'function-releases'
 var queueName = 'mycaresight-background-jobs'
 
-var jobsDatabaseSecretName = 'uat-jobs-database-url'
-var mailgunApiKeySecretName = 'uat-mailgun-api-key'
-var mailgunDomainSecretName = 'uat-mailgun-domain'
-var mailgunFromEmailSecretName = 'uat-mailgun-from-email'
+var jobsDatabaseSecretName = '${nameSegment}-jobs-database-url'
+var mailgunSecretPrefix = createKeyVault ? 'uat' : '${nameSegment}-jobs'
+var mailgunApiKeySecretName = '${mailgunSecretPrefix}-mailgun-api-key'
+var mailgunDomainSecretName = '${mailgunSecretPrefix}-mailgun-domain'
+var mailgunFromEmailSecretName = '${mailgunSecretPrefix}-mailgun-from-email'
+var stagingRecipientSecretName = 'staging-jobs-test-recipient'
 
 var storageBlobDataOwnerRoleId = 'b7e6dc6d-f1e8-4753-8033-0f276bb0955b'
 var storageBlobDataContributorRoleId = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
@@ -38,9 +55,9 @@ var keyVaultSecretsUserRoleId = '4633458b-17de-408a-b874-0445c86b69e6'
 
 var commonTags = {
   application: 'MyCareSight'
-  environment: 'UAT'
+  environment: deploymentEnvironment == 'uat' ? 'UAT' : deploymentEnvironment
   workload: 'background-jobs'
-  dataClassification: 'no-phi-before-acceptance'
+  dataClassification: deploymentEnvironment == 'uat' ? 'no-phi-before-acceptance' : 'environment-restricted'
   managedBy: 'bicep'
 }
 
@@ -141,7 +158,7 @@ resource jobQueue 'Microsoft.Storage/storageAccounts/queueServices/queues@2023-0
   }
 }
 
-resource keyVault 'Microsoft.KeyVault/vaults@2023-07-01' = {
+resource keyVault 'Microsoft.KeyVault/vaults@2023-07-01' = if (createKeyVault) {
   name: keyVaultName
   location: location
   tags: commonTags
@@ -163,7 +180,7 @@ resource keyVault 'Microsoft.KeyVault/vaults@2023-07-01' = {
   }
 }
 
-resource keyVaultDiagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = {
+resource keyVaultDiagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = if (createKeyVault) {
   name: 'send-to-${workspaceName}'
   scope: keyVault
   properties: {
@@ -275,8 +292,8 @@ resource roleMetricsPublisher 'Microsoft.Authorization/roleAssignments@2022-04-0
   }
 }
 
-resource roleKeyVaultSecretsUser 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(keyVault.id, identity.id, keyVaultSecretsUserRoleId)
+resource roleKeyVaultSecretsUser 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (createKeyVault) {
+  name: guid(resourceId('Microsoft.KeyVault/vaults', keyVaultName), identity.id, keyVaultSecretsUserRoleId)
   scope: keyVault
   properties: {
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsUserRoleId)
@@ -296,7 +313,7 @@ resource functionApp 'Microsoft.Web/sites@2024-04-01' = {
       '${identity.id}': {}
     }
   }
-  properties: {
+  properties: union({
     serverFarmId: plan.id
     httpsOnly: true
     keyVaultReferenceIdentity: identity.id
@@ -327,7 +344,9 @@ resource functionApp 'Microsoft.Web/sites@2024-04-01' = {
         version: '22'
       }
     }
-  }
+  }, deploymentEnvironment == 'uat' ? {} : {
+    virtualNetworkSubnetId: functionSubnetId
+  })
   dependsOn: [
     deploymentContainer
     jobQueue
@@ -343,7 +362,7 @@ resource functionApp 'Microsoft.Web/sites@2024-04-01' = {
 resource appSettings 'Microsoft.Web/sites/config@2024-04-01' = {
   parent: functionApp
   name: 'appsettings'
-  properties: {
+  properties: union({
     AzureWebJobsStorage__accountName: storage.name
     AzureWebJobsStorage__credential: 'managedidentity'
     AzureWebJobsStorage__clientId: identity.properties.clientId
@@ -352,10 +371,10 @@ resource appSettings 'Microsoft.Web/sites/config@2024-04-01' = {
     APPLICATIONINSIGHTS_CONNECTION_STRING: applicationInsights.properties.ConnectionString
     APPLICATIONINSIGHTS_AUTHENTICATION_STRING: 'ClientId=${identity.properties.clientId};Authorization=AAD'
     APP_URL: appUrl
-    JOBS_DATABASE_URL: '@Microsoft.KeyVault(SecretUri=${keyVault.properties.vaultUri}secrets/${jobsDatabaseSecretName})'
-    MAILGUN_API_KEY: '@Microsoft.KeyVault(SecretUri=${keyVault.properties.vaultUri}secrets/${mailgunApiKeySecretName})'
-    MAILGUN_DOMAIN: '@Microsoft.KeyVault(SecretUri=${keyVault.properties.vaultUri}secrets/${mailgunDomainSecretName})'
-    MAILGUN_FROM_EMAIL: '@Microsoft.KeyVault(SecretUri=${keyVault.properties.vaultUri}secrets/${mailgunFromEmailSecretName})'
+    JOBS_DATABASE_URL: '@Microsoft.KeyVault(SecretUri=${keyVaultUri}secrets/${jobsDatabaseSecretName})'
+    MAILGUN_API_KEY: '@Microsoft.KeyVault(SecretUri=${keyVaultUri}secrets/${mailgunApiKeySecretName})'
+    MAILGUN_DOMAIN: '@Microsoft.KeyVault(SecretUri=${keyVaultUri}secrets/${mailgunDomainSecretName})'
+    MAILGUN_FROM_EMAIL: '@Microsoft.KeyVault(SecretUri=${keyVaultUri}secrets/${mailgunFromEmailSecretName})'
     JOBS_ENABLED: 'false'
     JOBS_QUEUE_NAME: queueName
     'AzureWebJobs.syncVisitStatuses.Disabled': 'true'
@@ -363,12 +382,18 @@ resource appSettings 'Microsoft.Web/sites/config@2024-04-01' = {
     'AzureWebJobs.discoverLeadReminders.Disabled': 'true'
     'AzureWebJobs.dispatchJobOutbox.Disabled': 'true'
     'AzureWebJobs.processBackgroundJob.Disabled': 'true'
-  }
+  }, deploymentEnvironment == 'uat' ? {} : {
+    JOBS_ENVIRONMENT: deploymentEnvironment
+    JOBS_EXPECTED_BRANCH_ID: expectedBranchId
+    JOBS_EXPECTED_DATABASE: expectedDatabase
+  }, deploymentEnvironment == 'production-staging' ? {
+    JOBS_TEST_EMAIL_RECIPIENT: '@Microsoft.KeyVault(SecretUri=${keyVaultUri}secrets/${stagingRecipientSecretName})'
+  } : {})
 }
 
 output deployedFunctionAppName string = functionApp.name
 output functionAppPrincipalId string = identity.properties.principalId
-output deployedKeyVaultName string = keyVault.name
+output deployedKeyVaultName string = keyVaultName
 output deployedJobsDatabaseSecretName string = jobsDatabaseSecretName
 output mailgunSecretNames array = [
   mailgunApiKeySecretName
@@ -377,3 +402,4 @@ output mailgunSecretNames array = [
 ]
 output deployedStorageAccountName string = storage.name
 output deployedQueueName string = queueName
+output stagingTestRecipientSecretName string = deploymentEnvironment == 'production-staging' ? stagingRecipientSecretName : ''

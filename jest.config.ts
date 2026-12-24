@@ -9,9 +9,10 @@ const config: Config = {
   setupFilesAfterEnv: ['<rootDir>/jest.setup.ts'],
   testPathIgnorePatterns: [
     '/node_modules/', '/.next/', '/azure-functions/', '/e2e/',
-    // Node's test runner owns these ESM suites. Jest executes them through the
-    // src/_tests_ wrappers, which assert their results instead of skipping coverage.
+    // Migration suites run through Node from the Jest wrappers in src/_tests_.
     '/scripts/database-migrations/.*\\.test\\.mjs$',
+    // The UAT background-jobs workflow runs this suite directly with node --test.
+    '/scripts/background-jobs/validate\\.test\\.mjs$',
   ],
 }
 

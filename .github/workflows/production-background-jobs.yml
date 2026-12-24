@@ -1,0 +1,44 @@
+name: Production background jobs
+run-name: Production jobs - ${{ inputs.release_sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_sha:
+        description: Full SHA of the successful Production web and staging jobs releases
+        required: true
+        type: string
+      confirmation:
+        description: Type DEPLOY PRODUCTION JOBS
+        required: true
+        type: string
+
+concurrency:
+  group: mycaresight-production-deployment
+  cancel-in-progress: false
+
+jobs:
+  confirm:
+    if: github.repository == 'homesight-app/MyCareSight-Dev' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Verify confirmation
+        env:
+          CONFIRMATION: ${{ inputs.confirmation }}
+        run: |
+          if [[ "$CONFIRMATION" != 'DEPLOY PRODUCTION JOBS' ]]; then
+            echo '::error::Production jobs confirmation did not match.'
+            exit 1
+          fi
+  deploy:
+    needs: confirm
+    if: github.repository == 'homesight-app/MyCareSight-Dev' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/deploy-background-jobs.yml
+    with:
+      target: production
+      release_sha: ${{ inputs.release_sha }}

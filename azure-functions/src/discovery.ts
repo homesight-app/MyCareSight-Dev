@@ -1,8 +1,9 @@
 import type { Db } from './db.js'
 import { utcDate } from './dates.js'
 import { enqueueItem, finishRun, startRun, withRunFailure } from './job-control.js'
+import { workerRelease } from './release.js'
 
-const VERSION = process.env.WEBSITE_COMMIT_SHA ?? null
+const VERSION = workerRelease
 
 export async function discoverVisitRefills(db: Db, now = new Date()) {
   const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now)

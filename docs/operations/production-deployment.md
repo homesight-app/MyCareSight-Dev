@@ -58,6 +58,8 @@ The environment must remain restricted to `main`. Keep administrator bypass disa
 9. Confirm the database migration status/apply/status step succeeds before the deployment step.
 10. Confirm the workflow's production health check succeeds before any broader acceptance testing.
 
+For releases that include or require background jobs, follow the matching worker promotion in [Staging and Production background jobs](production-background-jobs.md). After the Staging web release succeeds, deploy and accept the Staging worker for that same SHA before promotion. After the Production web release and migrations succeed, run **Production background jobs** for that exact SHA. Initial Function Apps are provisioned disabled and require one-time Azure/Key Vault setup.
+
 The workflow fails closed when the SHA is not on `main`, the exact SHA lacks a successful manual staging deployment, Production configuration is missing or points to staging, Azure selects a different subscription, the expected App Service cannot be resolved, or the database target, checksum, baseline, migration, verifier, or ledger checks fail.
 
 Do not put credentials, connection strings, patient data, or other PHI into workflow inputs, names, annotations, or logs.

@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useMemo, useState, useTransition } from 'react'
+import { useEffect, useMemo, useRef, useState, useTransition } from 'react'
 import { useRouter } from 'next/navigation'
 import { CalendarDays, ChevronDown, ChevronUp, ChevronLeft, ChevronRight, Pencil, SlidersHorizontal } from 'lucide-react'
 import type { TimeBillingFilterOptions, TimeBillingPageData, TimeBillingRow } from '@/lib/time-billing-dashboard'
@@ -12,6 +12,7 @@ import SearchInput from '@/components/ui/SearchInput'
 import Button from '@/components/ui/PrimaryButton'
 import TablePagination from '@/components/ui/TablePagination'
 import VisitLocationExceptionDetails from '@/components/VisitLocationExceptionDetails'
+import VisitApprovalDetailsModal from '@/components/VisitApprovalDetailsModal'
 import { formatVisitTimeRangeLabel } from '@/lib/visit-time-display'
 
 const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']
@@ -72,6 +73,12 @@ export default function TimeBillingContent({ initialPage, loadError, selectedMon
   const [billableHoursEditingId, setBillableHoursEditingId] = useState<string | null>(null)
   const [isPending, startTransition] = useTransition()
   const [error, setError] = useState<string | null>(null)
+  const [approvalDetails, setApprovalDetails] = useState<{row: TimeBillingRow; kind: 'caregiver' | 'client'} | null>(null)
+  const detailsTrigger = useRef<HTMLButtonElement | null>(null)
+  const closeApprovalDetails = () => {
+    setApprovalDetails(null)
+    detailsTrigger.current?.focus()
+  }
   const [query, setQuery] = useState('')
   const [filtersOpen, setFiltersOpen] = useState(false)
   const [filterCaregiverId, setFilterCaregiverId] = useState<string>('all')
@@ -409,8 +416,12 @@ export default function TimeBillingContent({ initialPage, loadError, selectedMon
                 return (
                   <tr key={row.id} className="border-t">
                     <td className="px-3 py-2">{row.date}</td>
-                    {activeTab !== 'voided' ? <td className="px-3 py-2">{row.clientName}</td> : null}
-                    <td className="px-3 py-2">{row.caregiverName}</td>
+                    {activeTab !== 'voided' ? <td className="px-3 py-2">{row.clientId ? <button type="button" aria-label={`View billing details for ${row.clientName}`} aria-haspopup="dialog"
+                      className="text-left font-medium text-blue-700 hover:underline rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+                      onClick={event => { detailsTrigger.current = event.currentTarget; setApprovalDetails({row,kind:'client'}) }}>{row.clientName}</button> : row.clientName}</td> : null}
+                    <td className="px-3 py-2">{row.caregiverId ? <button type="button" aria-label={`View pay details for ${row.caregiverName}`} aria-haspopup="dialog"
+                      className="text-left font-medium text-blue-700 hover:underline rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+                      onClick={event => { detailsTrigger.current = event.currentTarget; setApprovalDetails({row,kind:'caregiver'}) }}>{row.caregiverName}</button> : row.caregiverName}</td>
                     <td className="px-3 py-2">
                       {formatVisitTimeRangeLabel(row.timeLabel)}
                       <VisitLocationExceptionDetails
@@ -650,6 +661,10 @@ export default function TimeBillingContent({ initialPage, loadError, selectedMon
         )}
         </>}
       </div>
+      {approvalDetails && <VisitApprovalDetailsModal key={`${approvalDetails.row.id}:${approvalDetails.kind}`} row={approvalDetails.row} kind={approvalDetails.kind}
+        actualHours={approvalDetails.row.status === 'pending' ? Number(getEdit(approvalDetails.row).actualHours) : approvalDetails.row.actualHours}
+        billableHours={approvalDetails.row.status === 'pending' ? Number(getEdit(approvalDetails.row).billableHours) : approvalDetails.row.billableHours}
+        selectedServiceType={getEdit(approvalDetails.row).serviceType} onClose={closeApprovalDetails} />}
     </div>
   )
 }

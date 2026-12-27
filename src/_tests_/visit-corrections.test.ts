@@ -2,7 +2,7 @@
 import { PGlite } from '@electric-sql/pglite'
 import { getSession } from '@/lib/auth'
 import { correctVisit } from '@/lib/repositories/visit-corrections'
-import { decideTimeBillingVisit } from '@/lib/repositories/visit-financial-writes'
+import { decideTimeBillingVisit, readTimeBillingApprovalDetails } from '@/lib/repositories/visit-financial-writes'
 import { clockInCaregiverVisit, clockOutCaregiverVisit } from '@/lib/repositories/caregiver-visit-execution'
 import { fetchTimeBillingFilterOptions, fetchTimeBillingRows } from '@/lib/time-billing-dashboard'
 
@@ -78,7 +78,7 @@ beforeEach(async () => {
       service_type text,agency_id uuid,effective_start date,effective_end date);
     CREATE TABLE public.patient_service_contracts(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,
       billing_code_id uuid,bill_rate numeric,bill_unit_type text,service_type text,
-      contract_type text,status text,effective_date date,end_date date,
+      contract_type text,status text,effective_date date,end_date date,contract_name text,
       created_at timestamptz DEFAULT now(),updated_at timestamptz DEFAULT now());
     CREATE TABLE public.visit_time_entries(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),agency_id uuid,
       scheduled_visit_id uuid UNIQUE,patient_id uuid,caregiver_member_id uuid,
@@ -243,10 +243,12 @@ test('Time & Billing rejects a missed visit even when called directly', async ()
 test('Time & Billing requires recorded time and a pending financial record', async () => {
   await db.exec(`UPDATE scheduled_visits SET status='completed',caregiver_member_id='${CAREGIVER}'`)
   expect((await decideTimeBillingVisit(approvalInput)).error).toMatch(/No time entry/i)
+  expect(await readTimeBillingApprovalDetails({scheduledVisitId:VISIT,kind:'caregiver'})).toMatchObject({data:{issue:expect.stringMatching(/no time entry/i)}})
   await db.exec(`INSERT INTO visit_time_entries(id,agency_id,scheduled_visit_id,patient_id,
     caregiver_member_id,entry_status) VALUES ('${id(8)}','${AGENCY}','${VISIT}','${PATIENT}',
       '${CAREGIVER}','pending_review')`)
   expect((await decideTimeBillingVisit(approvalInput)).error).toMatch(/No pending financial record/i)
+  expect(await readTimeBillingApprovalDetails({scheduledVisitId:VISIT,kind:'client'})).toMatchObject({data:{issue:expect.stringMatching(/no pending financial record/i)}})
 })
 
 test('Time & Billing does not approve a pending record with no caregiver pay rate', async () => {
@@ -257,8 +259,22 @@ test('Time & Billing does not approve a pending record with no caregiver pay rat
     INSERT INTO visit_financials(id,agency_id,scheduled_visit_id,visit_time_entry_id,status,
       pay_rate,pay_unit_type,pay_amount,bill_rate,bill_unit_type,bill_amount)
       VALUES ('${id(7)}','${AGENCY}','${VISIT}','${id(8)}','pending',0,'hour',0,0,'hour',0);`)
+  await db.exec(`INSERT INTO caregiver_pay_rates(caregiver_member_id,pay_rate,unit_type,service_type,agency_id,effective_start)
+    VALUES ('${CAREGIVER}',24,'hour','skilled','${AGENCY}','2026-01-01'),
+      ('${CAREGIVER}',25,'hour','non_skilled','${AGENCY}','2026-10-20'),
+      ('${CAREGIVER}',90,'hour','non_skilled','${OTHER}','2026-01-01')`)
+  const request={scheduledVisitId:VISIT,kind:'caregiver'}
+  expect(await readTimeBillingApprovalDetails(request)).toMatchObject({error:null,data:{rate:null,issue:expect.stringMatching(/no valid caregiver pay rate/i),effectiveOn:'2026-10-19'}})
   expect((await decideTimeBillingVisit(approvalInput)).error).toMatch(/caregiver pay rate/i)
   expect((await db.query<{status:string}>('SELECT status FROM visit_financials')).rows[0].status).toBe('pending')
+  expect(await readTimeBillingApprovalDetails({...request,kind:'client'})).toMatchObject({data:{rate:null,issue:expect.stringMatching(/no valid client billing contract/i)}})
+  failAudit=true
+  expect(await readTimeBillingApprovalDetails(request)).toMatchObject({data:null,error:expect.any(String)})
+  failAudit=false
+  await db.exec(`UPDATE user_agency_roles SET status='inactive'`)
+  expect(await readTimeBillingApprovalDetails(request)).toMatchObject({data:null,error:expect.any(String)})
+  await db.exec(`UPDATE user_agency_roles SET status='active'; UPDATE scheduled_visits SET agency_id='${OTHER}'`)
+  expect(await readTimeBillingApprovalDetails(request)).toMatchObject({data:null,error:expect.stringMatching(/visit not found/i)})
 })
 
 test('Time & Billing preserves immutable rate and amount snapshots for approval and void', async () => {
@@ -267,7 +283,8 @@ test('Time & Billing preserves immutable rate and amount snapshots for approval 
   const contractId = id(9)
   await db.exec(`UPDATE scheduled_visits SET status='completed',caregiver_member_id='${CAREGIVER}';
     INSERT INTO caregiver_pay_rates(caregiver_member_id,pay_rate,unit_type,service_type,agency_id,effective_start)
-      VALUES ('${CAREGIVER}',20,'hour','non_skilled','${AGENCY}','2026-01-01');
+      VALUES ('${CAREGIVER}',20,'hour','non_skilled','${AGENCY}','2026-01-01'),
+        ('${CAREGIVER}',15,'hour',NULL,'${AGENCY}','2026-01-01');
     INSERT INTO patient_service_contracts(id,agency_id,patient_id,bill_rate,bill_unit_type,service_type,
       contract_type,status,effective_date)
       VALUES ('${contractId}','${AGENCY}','${PATIENT}',40,'hour','non_skilled','billing','active','2026-01-01');
@@ -279,7 +296,18 @@ test('Time & Billing preserves immutable rate and amount snapshots for approval 
       VALUES ('${financialId}','${AGENCY}','${VISIT}','${entryId}','${PATIENT}','${CAREGIVER}',
         'pending',0,'hour',0,0,'hour',0);`)
 
+  await db.exec(`UPDATE patient_service_contracts SET contract_name='Synthetic contract' WHERE id='${contractId}'`)
+  expect(await readTimeBillingApprovalDetails({scheduledVisitId:VISIT,kind:'caregiver'})).toMatchObject({error:null,data:{status:'pending',rate:20,unit:'hour',effectiveStart:'2026-01-01',rateServiceType:'non_skilled',issue:null}})
+  expect(await readTimeBillingApprovalDetails({scheduledVisitId:VISIT,kind:'client'})).toMatchObject({error:null,data:{status:'pending',rate:40,contractId,contractName:'Synthetic contract',issue:null}})
+  await db.exec(`INSERT INTO patient_service_contracts(id,agency_id,patient_id,bill_rate,bill_unit_type,service_type,contract_type,status,effective_date)
+    VALUES ('${id(10)}','${AGENCY}','${PATIENT}',60,'hour','non_skilled','billing','active','2026-01-01')`)
+  expect(await readTimeBillingApprovalDetails({scheduledVisitId:VISIT,kind:'client'})).toMatchObject({data:{rate:null,issue:expect.stringMatching(/several billing contracts/i)}})
+  await db.exec(`UPDATE scheduled_visits SET contract_id='${contractId}' WHERE id='${VISIT}'`)
+  expect(await readTimeBillingApprovalDetails({scheduledVisitId:VISIT,kind:'client'})).toMatchObject({data:{rate:40,contractId,issue:null}})
   expect(await decideTimeBillingVisit(approvalInput)).toEqual({ ok: true })
+  await db.exec(`UPDATE caregiver_pay_rates SET pay_rate=99; UPDATE patient_service_contracts SET bill_rate=99`)
+  expect(await readTimeBillingApprovalDetails({scheduledVisitId:VISIT,kind:'caregiver'})).toMatchObject({data:{status:'approved',rate:20,amount:80}})
+  expect(await readTimeBillingApprovalDetails({scheduledVisitId:VISIT,kind:'client'})).toMatchObject({data:{status:'approved',rate:40,amount:160}})
   const approvedPage = await fetchTimeBillingRows({ month: 10, year: 2026, status: 'approved' })
   expect(approvedPage.data).toMatchObject({ counts: { pending: 0, approved: 1, voided: 0 }, approvedHours: 4,
     rows: [expect.objectContaining({ scheduledVisitId: VISIT, actualHours: 4, billableHours: 4 })] })
@@ -312,6 +340,7 @@ test('Time & Billing preserves immutable rate and amount snapshots for approval 
   const voidedPage = await fetchTimeBillingRows({ month: 10, year: 2026, status: 'voided' })
   expect(voidedPage.data).toMatchObject({ counts: { pending: 0, approved: 0, voided: 1 }, approvedHours: 0,
     rows: [expect.objectContaining({ scheduledVisitId: VISIT, status: 'voided' })] })
+  expect(await readTimeBillingApprovalDetails({scheduledVisitId:VISIT,kind:'caregiver'})).toMatchObject({data:{status:'voided',rate:20,amount:80}})
 })
 
 test('Hours Approval pages monthly results with exact filtered totals and keeps incomplete data out', async () => {

@@ -1,7 +1,7 @@
 'use server'
 
 import { revalidatePath } from 'next/cache'
-import { decideTimeBillingVisit } from '@/lib/repositories/visit-financial-writes'
+import { decideTimeBillingVisit, readTimeBillingApprovalDetails } from '@/lib/repositories/visit-financial-writes'
 import { saveVisitMileage } from '@/lib/repositories/financial-maintenance'
 import { fetchTimeBillingFilterOptions, fetchTimeBillingRows } from '@/lib/time-billing-dashboard'
 
@@ -15,6 +15,10 @@ export async function readTimeBillingPageAction(input: unknown) {
 
 export async function readTimeBillingFilterOptionsAction(input: unknown) {
   return fetchTimeBillingFilterOptions(input)
+}
+
+export async function readTimeBillingApprovalDetailsAction(input: unknown) {
+  return readTimeBillingApprovalDetails(input)
 }
 
 type PendingPayload = {

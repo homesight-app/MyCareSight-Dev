@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import AddNewClientModal from '@/components/AddNewClientModal'
 import AddLeadModal from '@/components/AddLeadModal'
+import BranchSelectField from '@/components/BranchSelectField'
 import { createCareRecipientAction } from '@/app/actions/patients'
 import { convertPatientLeadToClientAction, createLead, updateLead, fetchLeadEditDetailsAction, getLeadCollaboratorOptionsAction } from '@/app/actions/leads'
 import { getAgencyLeadStagesAction } from '@/app/actions/agency-lead-stages'
@@ -105,6 +106,21 @@ test('new agency lead lazily loads branch choices and submits selected branch pl
   await waitFor(() => expect(createLead).toHaveBeenCalledWith(expect.objectContaining({ branchId: west, leadType: 'patient' })))
   expect(jest.mocked(createLead).mock.calls.at(-1)![0]).not.toHaveProperty('price')
   expect(screen.queryByText('Retainer ($)')).not.toBeInTheDocument()
+})
+
+test('branch choices remain disabled until the controlled lead form accepts its default', async () => {
+  const onChange = jest.fn()
+  const props = { id:'delayed-branch', allowDefault:true, onChange }
+  const view = render(<BranchSelectField {...props} />)
+  await waitFor(() => expect(onChange).toHaveBeenCalledWith(main, 'Main'))
+  const selector = screen.getByLabelText('Branch')
+  expect(selector).toBeDisabled()
+  view.rerender(<BranchSelectField {...props} value={main} />)
+  expect(selector).toBeEnabled()
+  expect(selector).toHaveValue(main)
+  view.rerender(<BranchSelectField {...props} value={west} />)
+  expect(selector).toHaveValue(west)
+  expect(onChange).toHaveBeenCalledTimes(1)
 })
 
 test('default branch can be restored while Price stays omitted', async () => {

@@ -13,13 +13,14 @@ export default function BranchSelectField({ id, value, currentName, onChange, di
   const rows = result?.success ? sortBranchOptions(result.data) : []
   const defaultBranch = rows.find(row => row.is_default && row.status === 'active')
   const defaultId = defaultBranch?.id, defaultName = defaultBranch?.name
+  const initializingDefault = allowDefault && !value && Boolean(defaultId)
   useEffect(() => {
     if (allowDefault && !value && !disabled && !loading && defaultId)
       onChange(defaultId, defaultName)
   }, [allowDefault, value, disabled, loading, defaultId, defaultName, onChange])
   return <div>
     <label htmlFor={id} className="block text-sm text-gray-600 mb-1">Branch {!allowDefault && <span className="text-danger">*</span>}</label>
-    <select id={id} value={value ?? ''} onChange={event => onChange(event.target.value, rows.find(row => row.id === event.target.value)?.name)} disabled={disabled || loading || !result?.success}
+    <select id={id} value={value ?? ''} onChange={event => onChange(event.target.value, rows.find(row => row.id === event.target.value)?.name)} disabled={disabled || loading || initializingDefault || !result?.success}
       aria-invalid={!!error} aria-describedby={error ? id + '-error' : undefined}
       className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm">
       {!value && <option value="" disabled>Choose a branch</option>}

@@ -65,7 +65,7 @@ beforeEach(async () => {
     CREATE TABLE capability_catalog(key text PRIMARY KEY,is_active boolean);
     CREATE TABLE plan_capabilities(plan_id uuid,capability_key text);
 
-    CREATE TABLE patient_service_contracts(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,service_type text,contract_type text,status text,effective_date date,end_date date,billing_code_id uuid,bill_rate numeric,bill_unit_type text,created_at timestamptz DEFAULT now(),updated_at timestamptz DEFAULT now());
+    CREATE TABLE patient_service_contracts(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,service_type text,contract_type text,status text,effective_date date,end_date date,billing_code_id uuid,bill_rate numeric,bill_unit_type text,contract_name text,created_at timestamptz DEFAULT now(),updated_at timestamptz DEFAULT now());
     CREATE TABLE scheduled_visits(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,caregiver_member_id uuid,visit_date date,status text,contract_id uuid,scheduled_start_time time,service_type text DEFAULT 'skilled');
     CREATE TABLE caregiver_pay_rates(caregiver_member_id uuid,agency_id uuid,pay_rate numeric,unit_type text,service_type text,effective_start date,effective_end date);
     CREATE TABLE visit_time_entries(id uuid PRIMARY KEY,scheduled_visit_id uuid,actual_hours numeric,billable_hours numeric,entry_status text,adjustment_comment text,updated_at timestamptz);

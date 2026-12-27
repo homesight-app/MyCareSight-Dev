@@ -3,9 +3,9 @@ import 'server-only'
 import { z } from 'zod'
 import sql, { withActorContext } from '@/db'
 import { getSession } from '@/lib/auth'
-import { resolvePayRateForVisit, type CaregiverPayRateRow } from '@/lib/caregiver-pay-rates'
-import { calcAmount, round2 } from '@/lib/payroll-calculations'
-import { timeBillingDecisionSchema, type TimeBillingDecisionInput } from '@/lib/schemas/time-billing'
+import { pickCaregiverPayRateForVisit, type CaregiverPayRateRow } from '@/lib/caregiver-pay-rates'
+import { calcAmount, resolvePayrollBillingState, round2 } from '@/lib/payroll-calculations'
+import { timeBillingDecisionSchema, timeBillingApprovalDetailsSchema, type TimeBillingDecisionInput } from '@/lib/schemas/time-billing'
 import { assertAgencyCapability } from '@/lib/feature-access'
 
 type Manager = { id:string; role:'company_owner'|'care_coordinator'; agencyId:string }
@@ -17,7 +17,25 @@ type Financial = {
   pay_rate:number; pay_unit_type:string; pay_amount:number; bill_rate:number; bill_unit_type:string; bill_amount:number
   approved_actual_hours:number|null; approved_billable_hours:number|null; service_type:string|null
 }
-type Contract = { id:string; billing_code_id:string|null; bill_rate:number|null; bill_unit_type:string }
+type Contract = { id:string; billing_code_id:string|null; bill_rate:number|null; bill_unit_type:string; contract_name:string|null; effective_date:string; end_date:string|null }
+
+export type TimeBillingApprovalDetails = {
+  kind: 'caregiver' | 'client'
+  subjectId: string
+  visitDate: string
+  effectiveOn: string
+  serviceType: string
+  status: 'pending' | 'approved' | 'voided'
+  rate: number | null
+  unit: string | null
+  amount: number | null
+  effectiveStart: string | null
+  effectiveEnd: string | null
+  rateServiceType: string | null
+  contractId: string | null
+  contractName: string | null
+  issue: string | null
+}
 
 export type TimeBillingDecisionResult = { ok?:true; error?:string }
 class AccessError extends Error {}
@@ -41,13 +59,18 @@ async function currentManager<T>(run:(actor:Manager)=>Promise<T>):Promise<T>{
   })
 }
 
-async function lockedVisit(actor:Manager,id:string):Promise<Visit>{
+async function loadVisit(actor:Manager,id:string,lock:boolean):Promise<Visit>{
   const timeZone=Intl.DateTimeFormat().resolvedOptions().timeZone
   const [visit]=await sql<Visit[]>`SELECT id,agency_id,patient_id,caregiver_member_id,visit_date::text,
     (((visit_date+coalesce(scheduled_start_time,'00:00'::time)) AT TIME ZONE 'UTC' AT TIME ZONE ${timeZone})::date)::text AS contract_date,status,contract_id,service_type
-    FROM public.scheduled_visits WHERE id=${id}::uuid AND agency_id=${actor.agencyId}::uuid FOR UPDATE`
+    FROM public.scheduled_visits WHERE id=${id}::uuid AND agency_id=${actor.agencyId}::uuid ${lock ? sql`FOR UPDATE` : sql``}`
   if(!visit) throw new AccessError('Visit not found.')
   if(visit.status!=='completed') throw new AccessError('Complete the visit before reviewing its time and billing.')
+  return visit
+}
+
+async function lockedVisit(actor:Manager,id:string):Promise<Visit>{
+  const visit=await loadVisit(actor,id,true)
   if(!visit.caregiver_member_id) throw new AccessError('Assign a caregiver before changing billing status.')
   return visit
 }
@@ -64,23 +87,112 @@ async function payRate(visit:Visit,serviceType:string){
     effective_start::text,effective_end::text FROM public.caregiver_pay_rates
     WHERE agency_id=${visit.agency_id}::uuid AND caregiver_member_id=${visit.caregiver_member_id}::uuid
       AND effective_start<=${visit.visit_date}::date AND (effective_end IS NULL OR effective_end>${visit.visit_date}::date)`
-  return resolvePayRateForVisit(visit.caregiver_member_id!,serviceType,visit.visit_date,rows)
+  const selected=pickCaregiverPayRateForVisit(visit.caregiver_member_id!,serviceType,visit.visit_date,rows)
+  return selected ? {...selected,rate:Number(selected.pay_rate ?? 0)} : null
 }
 
-async function billContract(visit:Visit,serviceType:string,previousContractId:string|null):Promise<Contract|null>{
+async function billContract(visit:Visit,serviceType:string,previousContractId:string|null,lock=true):Promise<Contract|null>{
   const selectedId=visit.contract_id??previousContractId
   if(visit.contract_id&&previousContractId&&visit.contract_id!==previousContractId){
     throw new AccessError('The visit and financial contract links disagree. Review the visit before approval.')
   }
-  const rows=await sql<Contract[]>`SELECT id,billing_code_id,bill_rate,bill_unit_type
+  const rows=await sql<Contract[]>`SELECT id,billing_code_id,bill_rate,bill_unit_type,contract_name,effective_date::text,end_date::text
     FROM public.patient_service_contracts
     WHERE agency_id=${visit.agency_id}::uuid AND patient_id=${visit.patient_id}::uuid
       AND service_type=${serviceType} AND contract_type<>'weekly_hours' AND status<>'inactive'
       AND (${selectedId}::uuid IS NULL OR id=${selectedId}::uuid)
       AND effective_date<=${visit.contract_date}::date AND (end_date IS NULL OR end_date>=${visit.contract_date}::date)
-    ORDER BY id LIMIT 2 FOR SHARE`
+    ORDER BY id LIMIT 2 ${lock ? sql`FOR SHARE` : sql``}`
   if(!selectedId&&rows.length>1)throw new AccessError('Several billing contracts cover this legacy visit. Its contract association must be reviewed before approval.')
   return rows[0]??null
+}
+
+function validRate(value: number | null | undefined): value is number {
+  return value != null && Number.isFinite(Number(value)) && Number(value) >= 0
+}
+
+/** One authorized visit, using the same effective-date and matching rules as approval. */
+export async function readTimeBillingApprovalDetails(input: unknown): Promise<{data:TimeBillingApprovalDetails|null;error:string|null}> {
+  const parsed=timeBillingApprovalDetailsSchema.safeParse(input)
+  if(!parsed.success) return {data:null,error:'Invalid approval details request.'}
+  try {
+    const data=await currentManager(async actor=>{
+      const visit=await loadVisit(actor,parsed.data.scheduledVisitId,false)
+      const kind=parsed.data.kind
+      const subjectId=kind==='caregiver'?visit.caregiver_member_id:visit.patient_id
+      if(!subjectId) throw new AccessError('This visit does not have an assigned caregiver.')
+      const [saved]=await sql<(Pick<Financial,'id'|'status'|'service_type'|'contract_id'|'pay_rate'|'pay_unit_type'|'pay_amount'|'bill_rate'|'bill_unit_type'|'bill_amount'> & {
+        approval_status: string | null
+        legacy_pay_rate: number | null
+        legacy_bill_rate: number | null
+        has_financial: boolean
+        has_time_entry: boolean
+      })[]>`
+        SELECT financial.id,financial.status,financial.service_type,financial.contract_id,
+          financial.pay_rate,financial.pay_unit_type,financial.pay_amount,financial.bill_rate,financial.bill_unit_type,financial.bill_amount,
+          financial.id IS NOT NULL AS has_financial,entry.id IS NOT NULL AS has_time_entry,
+          approval.approval_status,approval.pay_rate AS legacy_pay_rate,approval.bill_rate AS legacy_bill_rate
+        FROM public.scheduled_visits visit
+        LEFT JOIN public.visit_time_entries entry ON entry.scheduled_visit_id=visit.id AND entry.agency_id=visit.agency_id
+        LEFT JOIN public.visit_approvals approval ON approval.visit_time_entry_id=entry.id AND approval.agency_id=visit.agency_id AND approval.scheduled_visit_id=visit.id
+        LEFT JOIN public.visit_financials financial ON financial.scheduled_visit_id=visit.id AND financial.agency_id=visit.agency_id
+        WHERE visit.id=${visit.id}::uuid AND visit.agency_id=${actor.agencyId}::uuid`
+      const status=resolvePayrollBillingState(saved?.status,saved?.approval_status)
+      const serviceType=(status==='pending'?visit.service_type:saved?.service_type??visit.service_type)??'non_skilled'
+      const details:TimeBillingApprovalDetails={kind,subjectId,visitDate:visit.visit_date,
+        effectiveOn:kind==='caregiver'?visit.visit_date:visit.contract_date,serviceType,status,
+        rate:null,unit:null,amount:null,effectiveStart:null,effectiveEnd:null,rateServiceType:null,
+        contractId:null,contractName:null,issue:null}
+      if(status!=='pending') {
+        const hasSnapshot=saved?.status==='approved'||saved?.status==='voided'
+        const rate=kind==='caregiver'?(hasSnapshot?saved.pay_rate:saved?.legacy_pay_rate):(hasSnapshot?saved.bill_rate:saved?.legacy_bill_rate)
+        details.rate=validRate(rate)?Number(rate):null
+        if(hasSnapshot) {
+          details.unit=kind==='caregiver'?saved.pay_unit_type:saved.bill_unit_type
+          const amount=kind==='caregiver'?saved.pay_amount:saved.bill_amount
+          details.amount=amount!=null&&Number.isFinite(Number(amount))?Number(amount):null
+          if(kind==='client') details.contractId=saved.contract_id
+        }
+      } else if(kind==='caregiver') {
+        const pay=await payRate(visit,serviceType)
+        if(pay&&validRate(pay.rate)) {
+          details.rate=pay.rate
+          details.unit=pay.unit_type??'hour'
+          details.effectiveStart=pay.effective_start
+          details.effectiveEnd=pay.effective_end
+          details.rateServiceType=pay.service_type
+        } else details.issue='No valid caregiver pay rate matches the visit date and service type. Set an applicable pay rate before approval.'
+      } else {
+        try {
+          const contract=await billContract(visit,serviceType,saved?.contract_id??null,false)
+          if(contract) {
+            details.contractId=contract.id
+            details.contractName=contract.contract_name
+            details.effectiveStart=contract.effective_date
+            details.effectiveEnd=contract.end_date
+            details.unit=contract.bill_unit_type
+            if(validRate(contract.bill_rate)) details.rate=Number(contract.bill_rate)
+          }
+          if(details.rate===null) details.issue='No valid client billing contract matches the visit date, service type and contract association. Review the service contract before approval.'
+        } catch(error) {
+          if(!(error instanceof AccessError)) throw error
+          details.issue=error.message
+        }
+      }
+      if(status==='pending') {
+        if(!visit.caregiver_member_id) details.issue='Assign a caregiver before approval.'
+        else if(!saved?.has_time_entry) details.issue='No time entry exists for this visit. Correct the visit before billing review.'
+        else if(!saved.has_financial) details.issue='No pending financial record exists for this visit.'
+      }
+      await sql`INSERT INTO public.audit_log(agency_id,table_name,record_id,action,performed_by_user_id,details)
+        VALUES(${actor.agencyId}::uuid,'visit_financials',${saved?.id??null}::uuid,'READ',${actor.id}::uuid,
+          ${JSON.stringify({operation:'read_time_billing_approval_details',kind,scheduled_visit_id:visit.id,resource_id:subjectId})}::jsonb)`
+      return details
+    })
+    return {data,error:null}
+  } catch(error) {
+    return {data:null,error:error instanceof AccessError?error.message:'Unable to load approval details. Please try again.'}
+  }
 }
 
 async function audit(actor:Manager,visit:Visit,entryId:string,approvalId:string,financialId:string,
@@ -125,10 +237,10 @@ export async function decideTimeBillingVisit(input:TimeBillingDecisionInput):Pro
 
       if(data.decision==='approved'){
         const [pay,contract]=await Promise.all([payRate(visit,data.serviceType),billContract(visit,data.serviceType,financial.contract_id)])
-        if(pay?.rate==null||!Number.isFinite(Number(pay.rate))||Number(pay.rate)<0){
+        if(!pay||!validRate(pay.rate)){
           throw new AccessError('Set a valid caregiver pay rate before approval.')
         }
-        if(!contract||contract.bill_rate==null||!Number.isFinite(Number(contract.bill_rate))||Number(contract.bill_rate)<0){
+        if(!contract||!validRate(contract.bill_rate)){
           throw new AccessError('Set a valid client billing contract before approval.')
         }
         const frozenPay=Number(pay.rate)

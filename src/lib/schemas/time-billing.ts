@@ -14,6 +14,11 @@ export const timeBillingDecisionSchema = z.object({
 
 export type TimeBillingDecisionInput = z.input<typeof timeBillingDecisionSchema>
 
+export const timeBillingApprovalDetailsSchema = z.object({
+  scheduledVisitId: z.uuid(),
+  kind: z.enum(['caregiver','client']),
+}).strict()
+
 export const TIME_BILLING_PAGE_SIZE = 50
 export const timeBillingStatusSchema = z.enum(['pending', 'approved', 'voided'])
 export type TimeBillingStatus = z.infer<typeof timeBillingStatusSchema>

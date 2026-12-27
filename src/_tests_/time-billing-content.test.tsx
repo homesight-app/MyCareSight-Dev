@@ -2,12 +2,13 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import TimeBillingContent from '@/components/TimeBillingContent'
 import type { TimeBillingPageData, TimeBillingRow } from '@/lib/time-billing-dashboard'
 import {
-  approveTimeBillingRowAction, readTimeBillingFilterOptionsAction, readTimeBillingPageAction, voidTimeBillingRowAction,
+  approveTimeBillingRowAction, readTimeBillingApprovalDetailsAction, readTimeBillingFilterOptionsAction, readTimeBillingPageAction, voidTimeBillingRowAction,
 } from '@/app/actions/time-billing'
 
 jest.mock('next/navigation', () => ({ useRouter: () => ({ push: jest.fn(), refresh: jest.fn() }) }))
 jest.mock('@/app/actions/time-billing', () => ({
   approveTimeBillingRowAction: jest.fn(),
+  readTimeBillingApprovalDetailsAction: jest.fn(),
   readTimeBillingFilterOptionsAction: jest.fn(),
   readTimeBillingPageAction: jest.fn(),
   voidTimeBillingRowAction: jest.fn(),
@@ -81,4 +82,35 @@ test('sends the existing review actions only for the selected row', async () => 
   expect(approveTimeBillingRowAction).toHaveBeenCalledWith(payload)
   fireEvent.click(screen.getByRole('button', { name: 'Void' }))
   await waitFor(() => expect(voidTimeBillingRowAction).toHaveBeenCalledWith(payload))
+})
+
+test('opens visit-specific pay and billing details on demand, retries locally and preserves draft hours', async () => {
+  const details = { kind:'caregiver' as const, subjectId:row.caregiverId, visitDate:row.date, effectiveOn:row.date,
+    serviceType:'non_skilled', status:'pending' as const, rate:20, unit:'hour', amount:null, effectiveStart:'2026-01-01',
+    effectiveEnd:null, rateServiceType:null, contractId:null, contractName:null, issue:null }
+  jest.mocked(readTimeBillingApprovalDetailsAction)
+    .mockResolvedValueOnce({data:null,error:'Unable to load approval details.'})
+    .mockResolvedValueOnce({data:details,error:null})
+    .mockResolvedValueOnce({data:{...details,kind:'client',subjectId:row.clientId,rate:null,unit:null,effectiveStart:null,
+      issue:'No valid client billing contract matches the visit date.'},error:null})
+  render(<TimeBillingContent initialPage={initialPage} selectedMonth={10} selectedYear={2026} />)
+  expect(readTimeBillingApprovalDetailsAction).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', {name:'Edit actual hours'}))
+  fireEvent.change(screen.getByRole('textbox', {name:'Actual hours'}), {target:{value:'1.5'}})
+  const trigger=screen.getByRole('button', {name:'View pay details for Synthetic Caregiver'})
+  fireEvent.click(trigger)
+  expect(await screen.findByRole('alert')).toHaveTextContent('Unable to load approval details.')
+  expect(readTimeBillingApprovalDetailsAction).toHaveBeenCalledWith({scheduledVisitId:row.id,kind:'caregiver'})
+  fireEvent.click(screen.getByRole('button', {name:'Retry'}))
+  expect(await screen.findByText('$30.00')).toBeInTheDocument()
+  expect(screen.getByText('All services')).toBeInTheDocument()
+  expect(screen.getByRole('link',{name:/Open caregiver management/})).toHaveAttribute('href','/pages/agency/user-management?tab=caregivers')
+  fireEvent.click(screen.getByRole('button',{name:/^Close$/}))
+  expect(trigger).toHaveFocus()
+  expect(screen.getByText('1.50')).toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button',{name:'View billing details for First Client'}))
+  expect(await screen.findByRole('alert')).toHaveTextContent('No valid client billing contract')
+  expect(readTimeBillingApprovalDetailsAction).toHaveBeenLastCalledWith({scheduledVisitId:row.id,kind:'client'})
+  expect(screen.getByRole('link',{name:/Open service contracts/})).toHaveAttribute('href',`/pages/agency/clients/${row.clientId}?tab=contracts`)
+  expect(approveTimeBillingRowAction).not.toHaveBeenCalled()
 })

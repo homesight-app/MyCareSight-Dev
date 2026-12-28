@@ -1,399 +1,189 @@
-import 'server-only'
+﻿import 'server-only'
 
 import sql from '@/db'
-import { requireCaregiverPayRates } from '@/lib/repositories/caregiver-pay-rates'
-import { resolvePayRateForVisit, type CaregiverPayRateRow } from '@/lib/caregiver-pay-rates'
-import type { PatientServiceContractRow } from '@/lib/supabase/query/patient-service-contracts'
-import {
-  patientServiceContractOverlapsDate,
-  sortPatientServiceContractsByRecency,
-  WEEKLY_HOURS_CONTRACT_TYPE,
-} from '@/lib/patient-service-contract-effective'
-import {
-  round2,
-  toHHMM,
-  hoursFromScheduleWithDates,
-  splitHoursByWeek,
-  calcAmount,
-  expandToCompleteWorkWeeks,
-  isPayrollBillingReportable,
-  resolvePayrollBillingState,
-  serviceTypeLabelFn,
-} from '@/lib/payroll-calculations'
-import { patientFullName } from '@/lib/patient-name'
+import { PAYROLL_REPORT_PAGE_SIZE, FINANCIAL_EXPORT_MAX_VISITS, type PayrollBillingDetailRow, type PayrollReportPage, type ReportTotals } from '@/lib/payroll-report-types'
+import type { PayrollReportQuery } from '@/lib/schemas/financial-maintenance'
+export type { PayrollBillingDetailRow } from '@/lib/payroll-report-types'
 
-export type PayrollBillingDetailRow = {
-  id: string
-  clientId: string
-  caregiverId: string
-  clientName: string
-  caregiverName: string
-  serviceTypeLabel: string
-  visitDate: string
-  startTime: string
-  endTime: string
-  actualHours: number
-  billableHours: number
+type Range = { agencyId: string; dateFrom: string; dateTo: string }
 
-  // Pay breakdown (what the agency pays the caregiver)
-  regHours: number
-  otHours: number
-  holidayHours: number
-  weekendHours: number
-  regPay: number
-  otPay: number
-  holidayPay: number
-  weekendPay: number
-  mileageMiles: number
-  mileagePayAmount: number   // caregiver mileage reimbursement
-
-  // Totals (kept for backward compat with existing UI)
-  payRate: number
-  payAmount: number          // = regPay + otPay + holidayPay + weekendPay + mileagePayAmount
-
-  // Client billing
-  billRate: number
-  mileageBillAmount: number  // added to client bill only when contract.bill_mileage = true
-  billAmount: number         // = hours bill + mileageBillAmount
-
-  billingState: 'approved' | 'pending' | 'voided'
+/** The financial record supplies approved quantities, base amounts, and rate units.
+ * Work-week calculations include all approved visits before applying report filters.
+ * The 38-day buffer covers the supported 31-day visit span, week boundaries and UTC date edges.
+ */
+function reportCtes({ agencyId, dateFrom, dateTo }: Range) {
+  return sql`
+    WITH config AS MATERIALIZED (
+      SELECT coalesce(c.work_week_start,0)::integer AS week_start,
+        greatest(0,coalesce(c.overtime_threshold_weekly,40))::numeric AS weekly_limit,
+        c.overtime_threshold_daily::numeric AS daily_limit,
+        greatest(1,coalesce(c.overtime_rate_multiplier,1.5))::numeric AS ot_multiplier,
+        CASE WHEN coalesce(c.allow_weekends,true) THEN c.weekend_rate_multiplier END::numeric AS weekend_multiplier,
+        coalesce(c.holidays,'[]'::jsonb) AS holidays,
+        c.mileage_reimbursement_enabled, c.mileage_reimbursement_start_date,
+        coalesce(c.mileage_rate_per_mile,0)::numeric AS mileage_rate
+      FROM (SELECT 1) seed LEFT JOIN public.agency_configurations c ON c.agency_id=${agencyId}::uuid
+    ), source AS MATERIALIZED (
+      SELECT v.id, v.patient_id, v.caregiver_member_id, v.agency_id, v.visit_type,
+        coalesce(f.calculation_basis->>'service_timezone',v.visit_timezone,'UTC') AS zone,
+        (v.visit_date+coalesce(v.scheduled_start_time,'00:00'::time)) AT TIME ZONE 'UTC' AS scheduled_start,
+        (coalesce(v.scheduled_end_date,v.visit_date)+coalesce(v.scheduled_end_time,'00:00'::time)) AT TIME ZONE 'UTC' AS scheduled_end,
+        coalesce(e.adjusted_start_time,e.clock_in_time) AS recorded_start,
+        coalesce(e.adjusted_end_time,e.clock_out_time) AS recorded_end,
+        f.id AS financial_id, f.contract_id, f.billing_code_id, f.service_type,
+        f.approved_actual_hours AS actual_hours, f.approved_billable_hours AS billable_hours,
+        f.pay_rate, f.pay_unit_type, f.pay_amount AS base_pay, f.bill_rate, f.bill_unit_type, f.bill_amount AS base_bill,
+        f.calculation_basis->'mileage' AS mileage_snapshot, f.calculation_basis->>'service_date' AS frozen_service_date,
+        coalesce(v.mileage_miles,0)::numeric AS current_miles,
+        contract.bill_mileage, contract.mileage_bill_rate_per_mile,
+        coalesce(nullif(btrim(concat_ws(' ',p.first_name,p.last_name)),''),'Client') AS client_name,
+        coalesce(nullif(btrim(concat_ws(' ',cg.first_name,cg.last_name)),''),'Caregiver') AS caregiver_name,
+        cg.employee_id,
+        CASE WHEN f.status='voided' THEN 'voided'
+          WHEN f.status='approved' AND a.approval_status='approved' THEN 'approved'
+          WHEN f.status='approved' OR (f.id IS NULL AND a.approval_status='approved') THEN 'incomplete'
+          ELSE 'pending' END AS state
+      FROM public.scheduled_visits v
+      LEFT JOIN public.visit_time_entries e ON e.scheduled_visit_id=v.id AND e.agency_id=v.agency_id
+      LEFT JOIN public.visit_financials f ON f.scheduled_visit_id=v.id AND f.agency_id=v.agency_id
+      LEFT JOIN public.visit_approvals a ON a.visit_time_entry_id=e.id AND a.scheduled_visit_id=v.id AND a.agency_id=v.agency_id
+      LEFT JOIN public.patient_service_contracts contract ON contract.id=f.contract_id AND contract.agency_id=v.agency_id AND contract.patient_id=v.patient_id
+      LEFT JOIN public.patients p ON p.id=v.patient_id AND p.agency_id=v.agency_id
+      LEFT JOIN public.caregiver_members cg ON cg.id=v.caregiver_member_id AND cg.agency_id=v.agency_id
+      WHERE v.agency_id=${agencyId}::uuid AND v.status='completed'
+        AND v.visit_date BETWEEN ${dateFrom}::date-38 AND ${dateTo}::date+38
+    ), timed AS MATERIALIZED (
+      SELECT source.*, coalesce(frozen_service_date::date,(scheduled_start AT TIME ZONE zone)::date) AS service_date,
+        CASE WHEN recorded_end>recorded_start THEN recorded_start ELSE scheduled_start END AS starts,
+        CASE WHEN recorded_end>recorded_start THEN recorded_end ELSE scheduled_end END AS ends,
+        NOT coalesce(recorded_end>recorded_start,false) AS estimated_timing
+      FROM source
+    ), classified AS MATERIALIZED (
+      SELECT timed.*, CASE WHEN state='approved' AND (
+        actual_hours IS NULL OR billable_hours IS NULL OR caregiver_member_id IS NULL OR patient_id IS NULL
+        OR actual_hours NOT BETWEEN 0 AND 744 OR billable_hours NOT BETWEEN 0 AND 744
+        OR base_pay IS NULL OR base_bill IS NULL OR base_pay NOT BETWEEN 0 AND 99999999.99 OR base_bill NOT BETWEEN 0 AND 99999999.99
+        OR pay_rate NOT BETWEEN 0 AND 99999999.99 OR bill_rate NOT BETWEEN 0 AND 99999999.99
+        OR (mileage_snapshot IS NULL AND current_miles NOT BETWEEN 0 AND 100000)
+        OR (actual_hours>0 AND (ends<=starts OR ends-starts>interval '32 days'))
+      ) THEN 'incomplete' ELSE state END AS report_state
+      FROM timed
+    ), period_days AS (
+      SELECT least(${dateFrom}::date,coalesce(min((starts AT TIME ZONE zone)::date),${dateFrom}::date)) AS first_day,
+        greatest(${dateTo}::date,coalesce(max((ends AT TIME ZONE zone)::date),${dateTo}::date)) AS last_day
+      FROM classified WHERE report_state='approved' AND service_date BETWEEN ${dateFrom}::date AND ${dateTo}::date
+    ), period_weeks AS (
+      SELECT first_day-((extract(dow FROM first_day)::integer-week_start+7)%7) AS first_day,
+        last_day+(6-((extract(dow FROM last_day)::integer-week_start+7)%7)) AS last_day
+      FROM period_days CROSS JOIN config
+    ), day_spans AS (
+      SELECT v.id, v.caregiver_member_id, v.zone, v.starts, v.ends, v.actual_hours, v.base_pay,
+        d.day::date AS work_day,
+        greatest(v.starts,d.day AT TIME ZONE v.zone) AS segment_start,
+        CASE WHEN v.ends>v.starts THEN extract(epoch FROM greatest(interval '0',least(v.ends,(d.day+interval '1 day') AT TIME ZONE v.zone)-greatest(v.starts,d.day AT TIME ZONE v.zone)))
+          ELSE 0 END AS seconds,
+        greatest(0,extract(epoch FROM v.ends-v.starts)) AS total_seconds
+      FROM classified v
+      CROSS JOIN LATERAL generate_series(date_trunc('day',v.starts AT TIME ZONE v.zone),
+        date_trunc('day',CASE WHEN v.actual_hours=0 THEN v.starts AT TIME ZONE v.zone ELSE v.ends AT TIME ZONE v.zone END),interval '1 day') d(day)
+      WHERE v.report_state='approved'
+    ), cumulative_segments AS (
+      SELECT *, sum(seconds) OVER (PARTITION BY id ORDER BY work_day ROWS UNBOUNDED PRECEDING) AS elapsed
+      FROM day_spans
+    ), segments AS (
+      SELECT s.*, CASE WHEN total_seconds>0 THEN round(actual_hours*elapsed/total_seconds,2)-round(actual_hours*(elapsed-seconds)/total_seconds,2) ELSE 0 END AS hours,
+        work_day-((extract(dow FROM work_day)::integer-config.week_start+7)%7) AS work_week,
+        config.weekly_limit,config.daily_limit,config.ot_multiplier,
+        (SELECT max((h->>'rate_multiplier')::numeric) FROM jsonb_array_elements(config.holidays) h WHERE h->>'date'=work_day::text) AS holiday_multiplier,
+        CASE WHEN extract(dow FROM work_day) IN (0,6) THEN config.weekend_multiplier END AS weekend_multiplier
+      FROM cumulative_segments s CROSS JOIN config
+    ), prior_hours AS (
+      SELECT *, coalesce(sum(hours) OVER (PARTITION BY caregiver_member_id,work_week ORDER BY segment_start,id,work_day ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0) AS prior_week,
+        coalesce(sum(hours) OVER (PARTITION BY caregiver_member_id,work_day ORDER BY segment_start,id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0) AS prior_day
+      FROM segments
+    ), premium_hours AS (
+      SELECT *, greatest(0, hours-greatest(0,weekly_limit-prior_week),
+          CASE WHEN daily_limit IS NOT NULL THEN hours-greatest(0,daily_limit-prior_day) ELSE 0 END) AS overtime
+      FROM prior_hours
+    ), breakdown AS (
+      SELECT id,
+        sum(CASE WHEN holiday_multiplier IS NULL AND weekend_multiplier IS NULL THEN hours-overtime ELSE 0 END) AS reg_hours,
+        sum(overtime) AS ot_hours,
+        sum(CASE WHEN holiday_multiplier IS NOT NULL THEN hours-overtime ELSE 0 END) AS holiday_hours,
+        sum(CASE WHEN holiday_multiplier IS NULL AND weekend_multiplier IS NOT NULL THEN hours-overtime ELSE 0 END) AS weekend_hours,
+        sum(overtime*(greatest(ot_multiplier,coalesce(holiday_multiplier,1),coalesce(weekend_multiplier,1))-1)) AS ot_premium,
+        sum(CASE WHEN holiday_multiplier IS NOT NULL THEN (hours-overtime)*(greatest(1,holiday_multiplier)-1) ELSE 0 END) AS holiday_premium,
+        sum(CASE WHEN holiday_multiplier IS NULL AND weekend_multiplier IS NOT NULL THEN (hours-overtime)*(greatest(1,weekend_multiplier)-1) ELSE 0 END) AS weekend_premium
+      FROM premium_hours GROUP BY id
+    ), amounts AS (
+      SELECT v.*, coalesce(b.reg_hours,0) AS reg_hours, coalesce(b.ot_hours,0) AS ot_hours,
+        coalesce(b.holiday_hours,0) AS holiday_hours,coalesce(b.weekend_hours,0) AS weekend_hours,
+        CASE WHEN v.actual_hours>0 THEN round(v.base_pay*b.reg_hours/v.actual_hours,2) ELSE v.base_pay END AS reg_pay,
+        CASE WHEN v.actual_hours>0 THEN round(v.base_pay*(b.reg_hours+b.ot_hours)/v.actual_hours,2)-round(v.base_pay*b.reg_hours/v.actual_hours,2)+round(v.base_pay*b.ot_premium/v.actual_hours,2) ELSE 0 END AS ot_pay,
+        CASE WHEN v.actual_hours>0 THEN round(v.base_pay*(b.reg_hours+b.ot_hours+b.holiday_hours)/v.actual_hours,2)-round(v.base_pay*(b.reg_hours+b.ot_hours)/v.actual_hours,2)+round(v.base_pay*b.holiday_premium/v.actual_hours,2) ELSE 0 END AS holiday_pay,
+        CASE WHEN v.actual_hours>0 THEN v.base_pay-round(v.base_pay*(b.reg_hours+b.ot_hours+b.holiday_hours)/v.actual_hours,2)+round(v.base_pay*b.weekend_premium/v.actual_hours,2) ELSE 0 END AS weekend_pay,
+        coalesce((v.mileage_snapshot->>'miles')::numeric,v.current_miles) AS miles,
+        coalesce((v.mileage_snapshot->>'payAmount')::numeric,CASE WHEN config.mileage_reimbursement_enabled AND (config.mileage_reimbursement_start_date IS NULL OR v.service_date>=config.mileage_reimbursement_start_date) THEN round(v.current_miles*config.mileage_rate,2) ELSE 0 END) AS mileage_pay,
+        coalesce((v.mileage_snapshot->>'billAmount')::numeric,CASE WHEN v.bill_mileage THEN round(v.current_miles*coalesce(v.mileage_bill_rate_per_mile,config.mileage_rate),2) ELSE 0 END) AS mileage_bill
+      FROM classified v LEFT JOIN breakdown b ON b.id=v.id CROSS JOIN config
+      WHERE v.report_state='approved' AND v.service_date BETWEEN ${dateFrom}::date AND ${dateTo}::date
+    ), detail AS MATERIALIZED (
+      SELECT id::text, patient_id::text AS "clientId",caregiver_member_id::text AS "caregiverId",client_name AS "clientName",caregiver_name AS "caregiverName",
+        employee_id AS "employeeId",contract_id::text AS "contractId",billing_code_id::text AS "billingCodeId",
+        coalesce(nullif(btrim(visit_type),''),CASE WHEN service_type='skilled' THEN 'Skilled' ELSE 'Non-skilled' END) AS "serviceTypeLabel",
+        CASE WHEN service_type='skilled' THEN 'skilled' ELSE 'non_skilled' END AS "serviceType",
+        service_date::text AS "visitDate",to_char(scheduled_start AT TIME ZONE zone,'HH24:MI') AS "startTime",to_char(scheduled_end AT TIME ZONE zone,'HH24:MI') AS "endTime",
+        actual_hours AS "actualHours",billable_hours AS "billableHours",reg_hours AS "regHours",ot_hours AS "otHours",holiday_hours AS "holidayHours",weekend_hours AS "weekendHours",
+        reg_pay AS "regPay",ot_pay AS "otPay",holiday_pay AS "holidayPay",weekend_pay AS "weekendPay",miles AS "mileageMiles",mileage_pay AS "mileagePayAmount",
+        pay_rate AS "payRate",pay_unit_type AS "payUnit",reg_pay+ot_pay+holiday_pay+weekend_pay+mileage_pay AS "payAmount",
+        bill_rate AS "billRate",bill_unit_type AS "billUnit",mileage_bill AS "mileageBillAmount",base_bill+mileage_bill AS "billAmount",
+        mileage_snapshot IS NULL AND current_miles>0 AS "legacyMileage",estimated_timing AS "estimatedTiming"
+      FROM amounts
+    )`
 }
 
-type HolidayEntry = { name?: string; date?: string; rate_multiplier?: number }
+const totalsFields = sql`coalesce(sum("actualHours"),0) AS "actualHours",coalesce(sum("billableHours"),0) AS "billableHours",
+  coalesce(sum("regHours"),0) AS "regHours",coalesce(sum("otHours"),0) AS "otHours",coalesce(sum("holidayHours"),0) AS "holidayHours",coalesce(sum("weekendHours"),0) AS "weekendHours",
+  coalesce(sum("regPay"),0) AS "regPay",coalesce(sum("otPay"),0) AS "otPay",coalesce(sum("holidayPay"),0) AS "holidayPay",coalesce(sum("weekendPay"),0) AS "weekendPay",
+  coalesce(sum("mileageMiles"),0) AS "mileageMiles",coalesce(sum("mileagePayAmount"),0) AS "mileagePayAmount",coalesce(sum("payAmount"),0) AS "payAmount",
+  coalesce(sum("mileageBillAmount"),0) AS "mileageBillAmount",coalesce(sum("billAmount"),0) AS "billAmount"`
 
-type AgencyConfig = {
-  work_week_start?: number | null
-  allow_weekends?: boolean | null
-  weekend_rate_multiplier?: number | null
-  overtime_threshold_weekly?: number | null
-  overtime_rate_multiplier?: number | null
-  holidays?: HolidayEntry[] | null
-  mileage_reimbursement_enabled?: boolean | null
-  mileage_reimbursement_start_date?: string | null
-  mileage_rate_per_mile?: number | null
+function reportTotals(range: Range) {
+  return sql`SELECT ${totalsFields},count(*)::integer AS "visitCount",count(DISTINCT "caregiverId")::integer AS "caregiverCount",count(DISTINCT "clientId")::integer AS "clientCount",
+    count(*) FILTER (WHERE "legacyMileage")::integer AS "legacyMileageCount",count(*) FILTER (WHERE "estimatedTiming")::integer AS "estimatedTimingCount",
+    (SELECT count(*)::integer FROM classified WHERE report_state='pending' AND service_date BETWEEN ${range.dateFrom}::date AND ${range.dateTo}::date) AS "pendingCount",
+    (SELECT count(*)::integer FROM classified CROSS JOIN period_weeks WHERE report_state='pending'
+      AND least(service_date,(starts AT TIME ZONE zone)::date)<=last_day AND greatest(service_date,(ends AT TIME ZONE zone)::date)>=first_day) AS "pendingWeekCount",
+    (SELECT count(*)::integer FROM classified WHERE report_state='incomplete' AND service_date BETWEEN ${range.dateFrom}::date AND ${range.dateTo}::date) AS "incompleteCount",
+    (SELECT count(*)::integer FROM classified CROSS JOIN period_weeks WHERE report_state='incomplete'
+      AND least(service_date,(starts AT TIME ZONE zone)::date)<=last_day AND greatest(service_date,(ends AT TIME ZONE zone)::date)>=first_day) AS "incompleteWeekCount"
+    FROM matching`
 }
 
-type VisitRow = {
-  id: string
-  agency_id: string | null
-  patient_id: string | null
-  caregiver_member_id: string | null
-  visit_date: string | null
-  scheduled_start_time: string | null
-  scheduled_end_time: string | null
-  scheduled_end_date: string | null
-  service_type: string | null
-  visit_type: string | null
-  mileage_miles: number | null
+export async function fetchPayrollReportPage(agencyId: string, query: PayrollReportQuery): Promise<PayrollReportPage> {
+  const range = { agencyId, dateFrom: query.dateFrom, dateTo: query.dateTo }
+  const subject = query.subjectId ? query.subjectType==='client' ? sql`AND "clientId"=${query.subjectId}` : sql`AND "caregiverId"=${query.subjectId}` : sql``
+  const groupId = query.view==='billing' ? sql`"clientId"` : sql`"caregiverId"`
+  const groupName = query.view==='billing' ? sql`"clientName"` : sql`"caregiverName"`
+  const grouped = query.view==='detail' ? sql`SELECT * FROM matching` : sql`SELECT ${groupId} AS id,${groupName} AS name,count(*)::integer AS "visitCount",${totalsFields} FROM matching GROUP BY ${groupId},${groupName}`
+  const key = query.sort==='pay' ? sql`"payAmount"` : query.sort==='bill' ? sql`"billAmount"` : query.sort==='hours' ? sql`"actualHours"` : query.sort==='billable' ? sql`"billableHours"` : query.view==='detail' ? query.sort==='name' ? sql`lower("caregiverName")` : sql`"visitDate"` : sql`lower(name)`
+  const direction = query.direction==='desc' ? sql`DESC` : sql`ASC`
+  const [data] = await sql<PayrollReportPage[]>`${reportCtes(range)}, matching AS MATERIALIZED (
+      SELECT * FROM detail WHERE strpos(lower(concat_ws(' ',"clientName","caregiverName","serviceTypeLabel", "employeeId")),lower(${query.search}))>0 ${subject}
+    ), display_rows AS MATERIALIZED (${grouped}), totals AS (${reportTotals(range)}),
+    paging AS (SELECT count(*)::integer AS total,least(${query.page}::integer,greatest(0,(count(*)::integer-1)/${PAYROLL_REPORT_PAGE_SIZE})) AS page FROM display_rows),
+    selected AS (SELECT * FROM display_rows ORDER BY ${key} ${direction},id LIMIT ${PAYROLL_REPORT_PAGE_SIZE} OFFSET (SELECT page*${PAYROLL_REPORT_PAGE_SIZE} FROM paging))
+    SELECT page,total AS "totalCount",(SELECT to_jsonb(totals) FROM totals) AS totals,
+      (SELECT coalesce(jsonb_agg(to_jsonb(selected) ORDER BY ${key} ${direction},id),'[]'::jsonb) FROM selected) AS rows FROM paging`
+  if (!data) throw new Error('Report unavailable')
+  return data
 }
 
-type FinancialRow = {
-  scheduled_visit_id: string
-  service_type: string | null
-  status: string | null
-  pay_rate: number | null
-  pay_amount: number | null
-  bill_rate: number | null
-  bill_amount: number | null
-  approved_billable_hours: number | null
-  approved_actual_hours: number | null
-  pay_unit_type: string | null
-  bill_unit_type: string | null
-}
-
-type ApprovalRow = {
-  scheduled_visit_id: string
-  approval_status: string | null
-  approved_billable_hours: number | null
-  approved_actual_hours: number | null
-  pay_rate: number | null
-  bill_rate: number | null
-}
-
-// ── Main export ───────────────────────────────────────────────────────────────
-
-export async function fetchPayrollBillingReportRows(
-  params: { agencyId: string; dateFrom: string; dateTo: string }
-): Promise<{ rows: PayrollBillingDetailRow[]; error?: string }> {
-  const { agencyId, dateFrom, dateTo } = params
-
-  let config: AgencyConfig = {}
-  try {
-    const [row] = await sql<AgencyConfig[]>`
-      SELECT * FROM agency_configurations WHERE agency_id = ${agencyId}::uuid LIMIT 1
-    `
-    config = row ?? {}
-  } catch {
-    // agency config is optional — proceed with defaults
-  }
-
-  const weekStart = config.work_week_start ?? 0
-  const expandedRange = expandToCompleteWorkWeeks(dateFrom, dateTo, weekStart)
-
-  let visitList: VisitRow[]
-  try {
-    visitList = await sql<VisitRow[]>`
-      SELECT id, agency_id, patient_id, caregiver_member_id, visit_date, scheduled_start_time,
-             scheduled_end_time, scheduled_end_date, service_type, visit_type, mileage_miles
-      FROM scheduled_visits
-      WHERE status = 'completed'
-        AND visit_date >= ${expandedRange.dateFrom}
-        AND visit_date <= ${expandedRange.dateTo}
-        AND agency_id = ${agencyId}::uuid
-      ORDER BY visit_date ASC, scheduled_start_time ASC
-    `
-  } catch (err) {
-    return { rows: [], error: err instanceof Error ? err.message : 'Failed to load visits.' }
-  }
-
-  if (visitList.length === 0) return { rows: [] }
-
-  const patientIds = Array.from(new Set(visitList.map((v) => v.patient_id).filter(Boolean))) as string[]
-  const caregiverIds = Array.from(
-    new Set(visitList.map((v) => v.caregiver_member_id).filter(Boolean))
-  ) as string[]
-  const visitIds = visitList.map((v) => v.id)
-
-  let patRows: { id: string; first_name: string; last_name: string }[] = []
-  let cgRows: { id: string; first_name: string; last_name: string }[] = []
-  let contractRows: PatientServiceContractRow[] = []
-  let caregiverPayRows: CaregiverPayRateRow[] = []
-  let financialRows: FinancialRow[] = []
-  let approvalRows: ApprovalRow[] = []
-  let taskRows: { scheduled_visit_id: string; task_id: string | null; sort_order: number }[] = []
-
-  try {
-    ;[patRows, cgRows, contractRows, caregiverPayRows, financialRows, approvalRows, taskRows] = await Promise.all([
-      sql<{ id: string; first_name: string; last_name: string }[]>`
-        SELECT id, first_name, last_name FROM patients
-        WHERE agency_id=${agencyId}::uuid AND id = ANY(${patientIds}::uuid[])
-      `,
-      caregiverIds.length > 0
-        ? sql<{ id: string; first_name: string; last_name: string }[]>`
-            SELECT id, first_name, last_name FROM caregiver_members
-            WHERE agency_id=${agencyId}::uuid AND id = ANY(${caregiverIds}::uuid[])
-          `
-        : Promise.resolve([]),
-      sql<PatientServiceContractRow[]>`
-        SELECT id, patient_id, contract_type, service_type, bill_rate, bill_unit_type, effective_date,
-               end_date, status, created_at, updated_at, bill_mileage, mileage_bill_rate_per_mile
-        FROM patient_service_contracts
-        WHERE agency_id=${agencyId}::uuid AND patient_id = ANY(${patientIds}::uuid[])
-      `,
-      caregiverIds.length > 0
-        ? requireCaregiverPayRates({ caregiverIds, agencyId })
-        : Promise.resolve([]),
-      visitIds.length > 0
-        ? sql<FinancialRow[]>`
-            SELECT scheduled_visit_id, service_type, status, pay_rate, pay_amount, bill_rate, bill_amount,
-                   approved_billable_hours, approved_actual_hours, pay_unit_type, bill_unit_type
-            FROM visit_financials
-            WHERE agency_id=${agencyId}::uuid AND scheduled_visit_id = ANY(${visitIds}::uuid[])
-          `
-        : Promise.resolve([]),
-      visitIds.length > 0
-        ? sql<ApprovalRow[]>`
-            SELECT scheduled_visit_id, approval_status, approved_billable_hours, approved_actual_hours, pay_rate, bill_rate
-            FROM visit_approvals
-            WHERE agency_id=${agencyId}::uuid AND scheduled_visit_id = ANY(${visitIds}::uuid[])
-          `
-        : Promise.resolve([]),
-      visitIds.length > 0
-        ? sql<{ scheduled_visit_id: string; task_id: string | null; sort_order: number }[]>`
-            SELECT scheduled_visit_id, task_id, sort_order
-            FROM scheduled_visit_tasks
-            WHERE agency_id=${agencyId}::uuid AND scheduled_visit_id = ANY(${visitIds}::uuid[])
-              AND task_id IS NOT NULL
-            ORDER BY sort_order ASC
-          `
-        : Promise.resolve([]),
-    ])
-  } catch (err) {
-    return { rows: [], error: err instanceof Error ? err.message : 'Failed to load report data.' }
-  }
-
-  const patientNameById = new Map(
-    patRows.map((r) => [r.id, patientFullName(r as { first_name: string; last_name: string })])
-  )
-  const caregiverNameById = new Map(
-    cgRows.map((r) => [r.id, [r.first_name, r.last_name].filter(Boolean).join(' ') || 'Caregiver'])
-  )
-  const contracts = contractRows
-
-  const financialByVisitId = new Map(financialRows.map((r) => [r.scheduled_visit_id, r]))
-
-  const approvalByVisitId = new Map(approvalRows.map((r) => [r.scheduled_visit_id, r]))
-
-  const firstTaskByVisitId = new Map<string, string>()
-  for (const tr of taskRows) {
-    const vid = String(tr.scheduled_visit_id)
-    if (tr.task_id && !firstTaskByVisitId.has(vid)) firstTaskByVisitId.set(vid, tr.task_id)
-  }
-
-  const pickContract = (patientId: string, serviceType: string, date: string) => {
-    const rows = contracts.filter(
-      (c) =>
-        c.patient_id === patientId &&
-        c.service_type === serviceType &&
-        c.contract_type !== WEEKLY_HOURS_CONTRACT_TYPE &&
-        patientServiceContractOverlapsDate(c, date)
-    )
-    if (rows.length === 0) return undefined
-    return [...rows].sort(sortPatientServiceContractsByRecency)[0]
-  }
-
-  // Build holiday lookup: date string → rate multiplier
-  const holidayRateByDate = new Map<string, number>()
-  for (const h of (config.holidays ?? []) as HolidayEntry[]) {
-    if (h.date && h.rate_multiplier) holidayRateByDate.set(h.date, h.rate_multiplier)
-  }
-
-  const otThreshold = config.overtime_threshold_weekly ?? 40
-  const otMultiplier = config.overtime_rate_multiplier ?? 1.5
-  const weekendMultiplier = config.weekend_rate_multiplier ?? null
-
-  // Accumulates actual hours per (caregiver, work-week) for OT calculation
-  const weeklyHoursAccum = new Map<string, number>()
-
-  const rows: PayrollBillingDetailRow[] = visitList
-    .filter((sv) => financialByVisitId.has(String(sv.id)) || approvalByVisitId.has(String(sv.id)))
-    .flatMap((sv): PayrollBillingDetailRow[] => {
-      const visitDate = sv.visit_date ?? ''
-      const financial = financialByVisitId.get(sv.id)
-      const approval = approvalByVisitId.get(sv.id)
-      const billingState = resolvePayrollBillingState(financial?.status, approval?.approval_status)
-      if (billingState === 'voided') return []
-      const serviceType = ((financial?.service_type ?? sv.service_type) === 'skilled' ? 'skilled' : 'non_skilled') as 'non_skilled' | 'skilled'
-      const caregiverId = sv.caregiver_member_id ?? ''
-      const scheduleHours = hoursFromScheduleWithDates(
-        sv.visit_date,
-        sv.scheduled_start_time,
-        sv.scheduled_end_date,
-        sv.scheduled_end_time
-      )
-
-      const bh = financial?.approved_billable_hours != null ? Number(financial.approved_billable_hours) : NaN
-      const abh = approval?.approved_billable_hours != null ? Number(approval.approved_billable_hours) : NaN
-      const fallbackBillable = Number.isFinite(bh) ? round2(bh) : Number.isFinite(abh) ? round2(abh) : scheduleHours
-      const aah = financial?.approved_actual_hours != null ? Number(financial.approved_actual_hours) : NaN
-      const aa2 = approval?.approved_actual_hours != null ? Number(approval.approved_actual_hours) : NaN
-      const fallbackActual = Number.isFinite(aah) ? round2(aah) : Number.isFinite(aa2) ? round2(aa2) : scheduleHours > 0 ? round2(scheduleHours) : fallbackBillable
-
-      const pay = caregiverId && visitDate ? resolvePayRateForVisit(caregiverId, serviceType, visitDate, caregiverPayRows) : null
-      const contract = sv.patient_id && visitDate ? pickContract(sv.patient_id, serviceType, visitDate) : null
-      const useFrozenSnapshot = financial != null && Number.isFinite(Number(financial.bill_rate ?? NaN))
-      const useApprovalSnapshot = approval != null && Number.isFinite(Number(approval.bill_rate ?? NaN))
-
-      let billableHours = fallbackBillable
-      let actualHours = fallbackActual
-      let payRate = Number(pay?.rate ?? 0)
-      let billRate = Number(contract?.bill_rate ?? 0)
-      let hoursBillAmount = round2(calcAmount(billableHours, billRate, contract?.bill_unit_type))
-
-      if (useFrozenSnapshot && financial) {
-        const fbh = financial.approved_billable_hours != null ? Number(financial.approved_billable_hours) : NaN
-        const fah = financial.approved_actual_hours != null ? Number(financial.approved_actual_hours) : NaN
-        if (Number.isFinite(fbh)) billableHours = round2(fbh)
-        if (Number.isFinite(fah)) actualHours = round2(fah)
-        else if (scheduleHours > 0) actualHours = round2(scheduleHours)
-        payRate = Number(financial.pay_rate ?? 0)
-        billRate = Number(financial.bill_rate ?? 0)
-        hoursBillAmount = round2(Number(financial.bill_amount ?? 0))
-      } else if (useApprovalSnapshot && approval) {
-        payRate = Number(approval.pay_rate ?? 0)
-        billRate = Number(approval.bill_rate ?? 0)
-        hoursBillAmount = round2(calcAmount(billableHours, billRate, contract?.bill_unit_type))
-      }
-
-      // ── Pay type classification ──────────────────────────────────────────
-      const holidayRate = holidayRateByDate.get(visitDate)
-      const isHoliday = holidayRate != null
-      const dow = new Date(visitDate + 'T12:00:00').getDay() // 0=Sun 6=Sat
-      const isWeekend = (dow === 0 || dow === 6) && weekendMultiplier != null
-
-      let regHours = 0, otHours = 0, holidayHours = 0, weekendHours = 0
-      let regPay = 0, otPay = 0, holidayPay = 0, weekendPay = 0
-
-      if (isHoliday) {
-        holidayHours = actualHours
-        holidayPay = round2(actualHours * payRate * (holidayRate ?? 1))
-      } else if (isWeekend) {
-        weekendHours = actualHours
-        weekendPay = round2(actualHours * payRate * (weekendMultiplier ?? 1))
-      } else {
-        // Regular day — split into REG and OT using weekly accumulator.
-        // For multi-day visits, split hours at work-week boundaries first.
-        const effectiveEndDate = sv.scheduled_end_date ?? visitDate
-        const segments = splitHoursByWeek(
-          visitDate, sv.scheduled_start_time ?? '00:00',
-          effectiveEndDate, sv.scheduled_end_time ?? '00:00',
-          caregiverId || 'unknown', weekStart
-        )
-        // Scale segments proportionally to actualHours (actual may differ from scheduled)
-        const totalSegHours = segments.reduce((s, seg) => s + seg.hours, 0)
-        for (const seg of segments) {
-          const segActual = totalSegHours > 0 ? round2(actualHours * (seg.hours / totalSegHours)) : 0
-          const accumulated = weeklyHoursAccum.get(seg.weekKey) ?? 0
-          const regPortion = Math.max(0, Math.min(segActual, otThreshold - accumulated))
-          const otPortion = Math.max(0, segActual - regPortion)
-          regHours += regPortion
-          otHours += otPortion
-          weeklyHoursAccum.set(seg.weekKey, accumulated + segActual)
-        }
-        regPay = round2(regHours * payRate)
-        otPay = round2(otHours * payRate * otMultiplier)
-      }
-
-      // ── Mileage ──────────────────────────────────────────────────────────
-      const miles = Number(sv.mileage_miles ?? 0)
-
-      const mileageEnabled =
-        config.mileage_reimbursement_enabled === true &&
-        config.mileage_rate_per_mile != null &&
-        (!config.mileage_reimbursement_start_date || visitDate >= config.mileage_reimbursement_start_date)
-      const mileagePayAmount = mileageEnabled ? round2(miles * config.mileage_rate_per_mile!) : 0
-
-      const contractBillsMileage = (contract as PatientServiceContractRow & { bill_mileage?: boolean })?.bill_mileage === true
-      const mileageBillRate = (contract as PatientServiceContractRow & { mileage_bill_rate_per_mile?: number | null })?.mileage_bill_rate_per_mile ?? config.mileage_rate_per_mile ?? 0
-      const mileageBillAmount = contractBillsMileage && miles > 0 ? round2(miles * Number(mileageBillRate)) : 0
-
-      const payAmount = round2(regPay + otPay + holidayPay + weekendPay + mileagePayAmount)
-      const billAmount = round2(hoursBillAmount + mileageBillAmount)
-
-      // Complete-week rows participate in OT allocation, but only approved rows
-      // inside the user's requested dates are payable/billable report output.
-      if (!isPayrollBillingReportable(billingState) || visitDate < dateFrom || visitDate > dateTo) return []
-
-      return [{
-        id: sv.id,
-        clientId: sv.patient_id ?? '',
-        caregiverId,
-        clientName: patientNameById.get(sv.patient_id ?? '') ?? 'Client',
-        caregiverName: caregiverId ? (caregiverNameById.get(caregiverId) ?? 'Caregiver') : '—',
-        serviceTypeLabel: serviceTypeLabelFn(serviceType, sv.visit_type ?? null),
-        visitDate,
-        startTime: toHHMM(sv.scheduled_start_time),
-        endTime: toHHMM(sv.scheduled_end_time),
-        actualHours,
-        billableHours,
-        regHours,
-        otHours,
-        holidayHours,
-        weekendHours,
-        regPay,
-        otPay,
-        holidayPay,
-        weekendPay,
-        mileageMiles: miles,
-        mileagePayAmount,
-        payRate,
-        payAmount,
-        billRate,
-        mileageBillAmount,
-        billAmount,
-        billingState,
-      }]
-    })
-
-  return { rows }
+/** Used only for an explicitly requested export, never for the initial screen. */
+export async function fetchFinancialExportData(range: Range): Promise<{ rows: PayrollBillingDetailRow[]; totals: ReportTotals }> {
+  const [result] = await sql<{ rows: PayrollBillingDetailRow[]; totals: ReportTotals }[]>`${reportCtes(range)}, matching AS (SELECT * FROM detail),
+    totals AS (${reportTotals(range)}) SELECT to_jsonb(totals) AS totals,
+    CASE WHEN "visitCount"<=${FINANCIAL_EXPORT_MAX_VISITS} THEN (SELECT coalesce(jsonb_agg(to_jsonb(detail) ORDER BY "visitDate",id),'[]'::jsonb) FROM detail) ELSE '[]'::jsonb END AS rows FROM totals`
+  if (!result) throw new Error('Report unavailable')
+  return result
 }

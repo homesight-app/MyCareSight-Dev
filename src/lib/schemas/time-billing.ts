@@ -7,6 +7,7 @@ export const timeBillingDecisionSchema = z.object({
   scheduledVisitId: z.uuid(),
   actualHours: hours,
   billableHours: hours,
+  mileageMiles: z.number().finite().min(0).max(100000).refine(value => Math.abs(value * 100 - Math.round(value * 100)) < 0.000001, 'Use at most two decimal places').nullable().optional(),
   note: z.string().trim().max(9000, 'Note is too long'),
   serviceType: z.enum(['non_skilled','skilled']),
   decision: z.enum(['approved','voided']),

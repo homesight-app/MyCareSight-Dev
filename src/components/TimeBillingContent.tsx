@@ -175,6 +175,7 @@ export default function TimeBillingContent({ initialPage, loadError, selectedMon
       scheduledVisitId: row.scheduledVisitId,
       actualHours: Number(edit.actualHours),
       billableHours: Number(edit.billableHours),
+      ...(edit.mileageMiles !== undefined ? { mileageMiles: edit.mileageMiles.trim() === '' ? null : Number(edit.mileageMiles) } : {}),
       note: edit.note,
       serviceType: edit.serviceType,
     }
@@ -196,7 +197,7 @@ export default function TimeBillingContent({ initialPage, loadError, selectedMon
         <div>
           <h1 className="text-3xl font-semibold text-gray-900">Hours Approval</h1>
           <p className="text-sm text-gray-600 mt-1">
-            Review completed visits, confirm hours and service type, then approve for payroll.
+            Review completed visits and approve hours, service type and mileage for payroll.
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
@@ -565,14 +566,6 @@ export default function TimeBillingContent({ initialPage, loadError, selectedMon
                                 [row.id]: { ...edit, mileageMiles: e.target.value },
                               }))
                             }
-                            onBlur={async () => {
-                              const miles = parseFloat(editedMiles)
-                              const newMiles = Number.isFinite(miles) && miles >= 0 ? miles : null
-                              if (newMiles !== row.mileageMiles) {
-                                const { updateVisitMileageAction } = await import('@/app/actions/time-billing')
-                                await updateVisitMileageAction(row.scheduledVisitId, newMiles)
-                              }
-                            }}
                             className="w-20 rounded border border-gray-200 px-2 py-1 text-sm"
                             inputMode="decimal"
                             placeholder="0"

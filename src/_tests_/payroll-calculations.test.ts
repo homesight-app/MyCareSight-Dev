@@ -167,6 +167,7 @@ describe('payroll report boundaries and financial state', () => {
     expect(resolvePayrollBillingState('approved', null)).toBe('approved')
     expect(resolvePayrollBillingState(null, 'approved')).toBe('approved')
     expect(resolvePayrollBillingState('pending', null)).toBe('pending')
+    expect(resolvePayrollBillingState('pending', 'approved')).toBe('pending')
     expect(isPayrollBillingReportable('approved')).toBe(true)
     expect(isPayrollBillingReportable('pending')).toBe(false)
   })

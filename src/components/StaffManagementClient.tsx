@@ -21,6 +21,7 @@ import ManageLicensesModal from './ManageLicensesModal'
 import ManageCaregiverDocumentsModal from './ManageCaregiverDocumentsModal'
 import PersonnelDetailsModal from './PersonnelDetailsModal'
 import type { PatientDocument } from '@/lib/supabase/query/patients'
+import type { CaregiverEditInput } from '@/lib/schemas/caregiver-edit'
 
 interface StaffMember {
   id: string
@@ -69,6 +70,7 @@ interface StaffManagementClientProps {
   staffWithExpiringLicenses: (StaffMember & { expiringLicensesCount?: number })[]
   staffRoleNames: string[]
   canManageNotes?: boolean
+  canEditInformation?: boolean
   agencyId?: string
   totalCount: number
   page: number
@@ -90,6 +92,7 @@ export default function StaffManagementClient({
   staffWithExpiringLicenses,
   staffRoleNames,
   canManageNotes,
+  canEditInformation = false,
   agencyId,
   totalCount,
   page,
@@ -269,8 +272,28 @@ export default function StaffManagementClient({
   }
 
   const handleEditInformation = (staff: StaffMember) => {
+    if (!canEditInformation) return
     setSelectedStaff(staff)
     setIsEditInformationOpen(true)
+  }
+
+  const profileStaff = selectedStaff && (localStaffList.find(staff => staff.id === selectedStaff.id) ?? selectedStaff)
+
+  const handleInformationSaved = (saved: CaregiverEditInput) => {
+    setIsEditInformationOpen(false)
+    if (!selectedStaff || !isViewProfileOpen) {
+      setSelectedStaff(null)
+      return
+    }
+    const updated = {
+      first_name: saved.first_name, last_name: saved.last_name, email: saved.email,
+      phone: saved.phone || null, role: saved.role, job_title: saved.job_title || null,
+      status: saved.status, employee_id: saved.employee_id || null, start_date: saved.start_date || null,
+    }
+    // Preserve the committed profile even when its name, role or status moves it
+    // off the filtered directory page. The editor already refreshes the route.
+    setSelectedStaff(previous => previous ? { ...previous, ...updated } : previous)
+    setLocalStaffList(previous => previous.map(staff => staff.id === selectedStaff.id ? { ...staff, ...updated } : staff))
   }
 
   const handleEditSkills = (staff: StaffMember) => {
@@ -534,6 +557,7 @@ export default function StaffManagementClient({
             {
               label: 'Edit Information',
               onClick: () => handleEditInformation(staff),
+              hidden: !canEditInformation,
             },
             {
               label: 'Personal & Employment Details',
@@ -594,37 +618,26 @@ export default function StaffManagementClient({
 
       {selectedStaff && (
         <>
-          <ViewStaffDetailsModal
-            isOpen={isViewProfileOpen}
+          {isViewProfileOpen && !isEditInformationOpen && <ViewStaffDetailsModal
+            isOpen
             onClose={() => {
               setIsViewProfileOpen(false)
               setSelectedStaff(null)
             }}
-            staff={
-              (localStaffList.find(
-                (s) => s.id === selectedStaff.id
-              ) as StaffMember) ?? selectedStaff
-            }
+            staff={profileStaff ?? selectedStaff}
             licenses={licensesByStaff[selectedStaff.id] || []}
             canManageNotes={canManageNotes}
             agencyId={agencyId}
-          />
+            onEditInformation={canEditInformation ? currentPayRate => handleEditInformation({ ...(profileStaff ?? selectedStaff), currentPayRate }) : undefined}
+          />}
 
-          <EditStaffModal
-            isOpen={isEditInformationOpen}
+          {canEditInformation && isEditInformationOpen && <EditStaffModal
+            isOpen
             onClose={() => setIsEditInformationOpen(false)}
-            staff={
-              (localStaffList.find(
-                (s) => s.id === selectedStaff.id
-              ) as StaffMember) ?? selectedStaff
-            }
+            staff={selectedStaff}
             staffRoleNames={staffRoleNames}
-            onSuccess={() => {
-              setIsEditInformationOpen(false)
-              setSelectedStaff(null)
-              router.refresh()
-            }}
-          />
+            onSuccess={handleInformationSaved}
+          />}
 
           {agencyId && (
             <PersonnelDetailsModal

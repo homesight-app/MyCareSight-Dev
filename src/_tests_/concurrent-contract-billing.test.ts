@@ -65,8 +65,9 @@ beforeEach(async () => {
     CREATE TABLE capability_catalog(key text PRIMARY KEY,is_active boolean);
     CREATE TABLE plan_capabilities(plan_id uuid,capability_key text);
 
-    CREATE TABLE patient_service_contracts(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,service_type text,contract_type text,status text,effective_date date,end_date date,billing_code_id uuid,bill_rate numeric,bill_unit_type text,contract_name text,created_at timestamptz DEFAULT now(),updated_at timestamptz DEFAULT now());
-    CREATE TABLE scheduled_visits(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,caregiver_member_id uuid,visit_date date,status text,contract_id uuid,scheduled_start_time time,service_type text DEFAULT 'skilled');
+    CREATE TABLE patient_service_contracts(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,service_type text,contract_type text,status text,effective_date date,end_date date,billing_code_id uuid,bill_rate numeric,bill_unit_type text,contract_name text,created_at timestamptz DEFAULT now(),updated_at timestamptz DEFAULT now(),bill_mileage boolean,mileage_bill_rate_per_mile numeric);
+    CREATE TABLE scheduled_visits(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,caregiver_member_id uuid,visit_date date,status text,contract_id uuid,scheduled_start_time time,service_type text DEFAULT 'skilled',visit_timezone text,mileage_miles numeric,updated_at timestamptz DEFAULT now());
+    CREATE TABLE agency_configurations(agency_id uuid,mileage_reimbursement_enabled boolean,mileage_reimbursement_start_date date,mileage_rate_per_mile numeric);
     CREATE TABLE caregiver_pay_rates(caregiver_member_id uuid,agency_id uuid,pay_rate numeric,unit_type text,service_type text,effective_start date,effective_end date);
     CREATE TABLE visit_time_entries(id uuid PRIMARY KEY,scheduled_visit_id uuid,actual_hours numeric,billable_hours numeric,entry_status text,adjustment_comment text,updated_at timestamptz);
     CREATE TABLE visit_approvals(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),agency_id uuid,scheduled_visit_id uuid,visit_time_entry_id uuid UNIQUE,patient_id uuid,caregiver_member_id uuid,approved_by_user_id uuid,approval_status text,approved_actual_hours numeric,approved_billable_hours numeric,approval_comment text,pay_rate numeric,bill_rate numeric,approved_at timestamptz,updated_at timestamptz);
@@ -156,5 +157,14 @@ test('contract eligibility follows the existing schedule calendar date across a 
     expect(await decideTimeBillingVisit(decision())).toEqual({ok:true})
     expect((await db.query<{contract_id:string}>('SELECT contract_id FROM visit_financials')).rows[0].contract_id).toBe(CONTRACT_ONE)
   }finally{zone.mockRestore()}
+})
+
+test('approval saves edited mileage and its reimbursement and contract charges in the same transaction',async()=>{
+  await db.exec(`INSERT INTO agency_configurations VALUES('${AGENCY}',true,'2026-01-01',0.5);
+    UPDATE patient_service_contracts SET bill_mileage=true,mileage_bill_rate_per_mile=1.25 WHERE id='${CONTRACT_ONE}';`)
+  expect(await decideTimeBillingVisit({...decision(),mileageMiles:12})).toEqual({ok:true})
+  const [financial]=(await db.query<{calculation_basis:{mileage:unknown}}>('SELECT calculation_basis FROM visit_financials')).rows
+  expect(financial.calculation_basis.mileage).toMatchObject({miles:12,payAmount:6,billAmount:15})
+  expect(Number((await db.query<{mileage_miles:number}>('SELECT mileage_miles FROM scheduled_visits')).rows[0].mileage_miles)).toBe(12)
 })
 

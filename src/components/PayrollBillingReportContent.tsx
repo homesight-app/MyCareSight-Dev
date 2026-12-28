@@ -1,699 +1,204 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useState, useTransition } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useTransition } from 'react'
 import Link from 'next/link'
-import { useRouter } from 'next/navigation'
-import {
-  ArrowLeft,
-  Building2,
-  Clock,
-  Download,
-  Pencil,
-  RotateCcw,
-  Save,
-  Users,
-} from 'lucide-react'
+import { ArrowLeft, Building2, Download, Pencil, RotateCcw, Save, Users } from 'lucide-react'
 import Button from '@/components/ui/PrimaryButton'
 import Tabs from '@/components/ui/Tabs'
 import SearchInput from '@/components/ui/SearchInput'
-import type { PayrollBillingDetailRow } from '@/lib/payroll-billing-report'
-import {
-  getPayrollBillingReportRowsAction,
-  getRateManagerDataAction,
-  savePatientServiceContractBillRatesAction,
-  type RateManagerBillRow,
-  type RateManagerPayRow,
-} from '@/app/actions/payroll-billing-report'
+import DataTable, { type DataTableColumn } from '@/components/ui/DataTable'
 import Modal from '@/components/Modal'
 import { useForm, type FieldPath } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { payRateBatchSchema, type PayRateBatchInput, type PayRateBatch, type PayRateMutationInput } from '@/lib/schemas/caregiver-pay-rates'
 import { saveCaregiverPayRatesAction } from '@/app/actions/caregiver-pay-rates'
 import { toast } from 'sonner'
-import { billRateBatchSchema } from '@/lib/schemas/financial-maintenance'
+import { billRateBatchSchema, type PayrollReportQuery } from '@/lib/schemas/financial-maintenance'
+import { getPayrollBillingReportRowsAction, createFinancialExportAction, readFinancialExportHistoryAction, getRateManagerDataAction, savePatientServiceContractBillRatesAction, type RateManagerBillRow, type RateManagerPayRow } from '@/app/actions/payroll-billing-report'
+import { PAYROLL_REPORT_PAGE_SIZE, type ExportKind, type FinancialExportBatch, type PayrollBillingDetailRow, type PayrollReportPage, type ReportSummaryRow, type ReportView } from '@/lib/payroll-report-types'
 import { formatVisitTimeRange } from '@/lib/visit-time-display'
 
-type TabKey = 'detail' | 'payroll' | 'billing'
+type Props = {initialData:PayrollReportPage|null; initialDateFrom:string; initialDateTo:string; loadError?:string}
+type ReportRow = PayrollBillingDetailRow | ReportSummaryRow
+const isDetail = (row:ReportRow):row is PayrollBillingDetailRow => 'visitDate' in row
+const money = (n:number) => new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(n)
+const hours = (n:number) => n.toFixed(2)
+const unit = (value:string) => value==='visit'?'visit':value==='15_min_unit'?'15 min':'hour'
+const rangeLabel = (from:string,to:string) => `${from} – ${to}`
+const countLabel = (count:number, noun:string) => `${count} ${noun}${count===1?'':'s'}`
 
-function money(n: number): string {
-  return `$${(Number.isFinite(n) ? n : 0).toFixed(2)}`
+async function downloadFile(url:string) {
+  const response=await fetch(url,{cache:'no-store'})
+  if(!response.ok)throw new Error('Unable to download the file. Check the period and try again.')
+  const filename=response.headers.get('Content-Disposition')?.match(/filename="([^"]+)"/)?.[1]??'financial-export.csv'
+  const objectUrl=URL.createObjectURL(await response.blob())
+  const link=document.createElement('a')
+  link.href=objectUrl;link.download=filename;link.click()
+  setTimeout(()=>URL.revokeObjectURL(objectUrl),1000)
 }
 
-function initials(name: string): string {
-  const parts = name.trim().split(/\s+/).filter(Boolean)
-  if (parts.length === 0) return '?'
-  if (parts.length === 1) return parts[0]!.slice(0, 2).toUpperCase()
-  return `${parts[0]![0] ?? ''}${parts[parts.length - 1]![0] ?? ''}`.toUpperCase()
+function periodPreset(days:number|'month') {
+  const end=new Date(),start=new Date(end)
+  if(days==='month')start.setDate(1)
+  else start.setDate(end.getDate()-days+1)
+  const ymd=(value:Date)=>`${value.getFullYear()}-${String(value.getMonth()+1).padStart(2,'0')}-${String(value.getDate()).padStart(2,'0')}`
+  return {dateFrom:ymd(start),dateTo:ymd(end)}
 }
 
-function formatRangeLabel(from: string, to: string): string {
-  const a = new Date(`${from}T12:00:00`)
-  const b = new Date(`${to}T12:00:00`)
-  const opts: Intl.DateTimeFormatOptions = { month: 'short', day: 'numeric', year: 'numeric' }
-  return `${a.toLocaleDateString('en-US', opts)} – ${b.toLocaleDateString('en-US', opts)}`
-}
-
-function serviceBadgeClass(label: string): string {
-  const l = label.toLowerCase()
-  if (l.includes('skilled')) return 'bg-blue-100 text-blue-800 border-blue-200'
-  if (l.includes('homemaker') || l.includes('companion')) return 'bg-amber-50 text-amber-900 border-amber-200'
-  return 'bg-sky-50 text-sky-900 border-sky-200'
-}
-
-function pct(part: number, total: number): number {
-  if (!Number.isFinite(part) || !Number.isFinite(total) || total <= 0) return 0
-  return Math.round((part / total) * 100)
-}
-
-function downloadCsv(filename: string, headers: string[], rows: (string | number)[][]) {
-  const esc = (c: string | number) => {
-    const s = String(c)
-    return `"${s.replace(/"/g, '""')}"`
+export default function PayrollBillingReportContent({initialData,initialDateFrom,initialDateTo,loadError}:Props) {
+  const [query,setQuery]=useState<PayrollReportQuery>({dateFrom:initialDateFrom,dateTo:initialDateTo,view:'detail',page:0,search:'',sort:'date',direction:'asc'})
+  const [draft,setDraft]=useState({dateFrom:initialDateFrom,dateTo:initialDateTo,search:''})
+  const [data,setData]=useState(initialData)
+  const [error,setError]=useState<string|null>(loadError??null)
+  const [loading,setLoading]=useState(false)
+  const [historyOpen,setHistoryOpen]=useState(false)
+  const [selected,setSelected]=useState<PayrollBillingDetailRow|null>(null)
+  const [subjectName,setSubjectName]=useState<string|null>(null)
+  const [exportKind,setExportKind]=useState<ExportKind|null>(null)
+  const [downloading,setDownloading]=useState(false)
+  const requestSequence=useRef(0)
+  const lastRequested=useRef(query)
+  const sortReset=useRef(false)
+  const load=useCallback(async (next:PayrollReportQuery)=>{
+    lastRequested.current=next
+    const sequence=++requestSequence.current
+    setLoading(true);setError(null)
+    try {
+      const result=await getPayrollBillingReportRowsAction(next)
+      if(sequence!==requestSequence.current)return
+      if(!result.data){setError(result.error??'Unable to load the report.');return}
+      setData(result.data);setQuery({...next,page:result.data.page})
+    }catch{if(sequence===requestSequence.current)setError('Unable to load the report.')}
+    finally{if(sequence===requestSequence.current)setLoading(false)}
+  },[])
+  const unapplied=draft.dateFrom!==query.dateFrom||draft.dateTo!==query.dateTo||draft.search!==query.search
+  const apply=()=>{setSubjectName(null);void load({...query,...draft,subjectId:undefined,subjectType:undefined,page:0})}
+  const changeTab=(key:string)=>{
+    if(key==='history'){setHistoryOpen(true);return}
+    setHistoryOpen(false);setSubjectName(null)
+    void load({...query,view:key as ReportView,page:0,sort:key==='detail'?'date':'name',direction:'asc',subjectId:undefined,subjectType:undefined})
   }
-  const lines = [headers.map(esc).join(','), ...rows.map((r) => r.map(esc).join(','))]
-  const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  a.click()
-  URL.revokeObjectURL(url)
-}
-
-type Props = {
-  initialRows: PayrollBillingDetailRow[]
-  initialDateFrom: string
-  initialDateTo: string
-  loadError?: string
-}
-
-export default function PayrollBillingReportContent({
-  initialRows,
-  initialDateFrom,
-  initialDateTo,
-  loadError,
-}: Props) {
-  const [dateFrom, setDateFrom] = useState(initialDateFrom)
-  const [dateTo, setDateTo] = useState(initialDateTo)
-  const [rows, setRows] = useState<PayrollBillingDetailRow[]>(initialRows)
-  const [error, setError] = useState<string | null>(loadError ?? null)
-  const [searchQuery, setSearchQuery] = useState('')
-  const [tab, setTab] = useState<TabKey>('detail')
-  const [isPending, startTransition] = useTransition()
-  const [rateModalOpen, setRateModalOpen] = useState(false)
-  const router = useRouter()
-
-  const reload = useCallback(() => {
-    setError(null)
-    startTransition(async () => {
-      const res = await getPayrollBillingReportRowsAction(dateFrom, dateTo)
-      if (res.error) setError(res.error)
-      setRows(res.rows)
-    })
-  }, [dateFrom, dateTo])
-
-  useEffect(() => {
-    setRows(initialRows)
-  }, [initialRows])
-
-  const filtered = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase()
-    if (!q) return rows
-    return rows.filter((r) =>
-      `${r.clientName} ${r.caregiverName} ${r.serviceTypeLabel}`.toLowerCase().includes(q)
-    )
-  }, [rows, searchQuery])
-
-  const summary = useMemo(() => {
-    const totalHours = filtered.reduce((s, r) => s + r.actualHours, 0)
-    const totalPay = filtered.reduce((s, r) => s + r.payAmount, 0)
-    const totalBill = filtered.reduce((s, r) => s + r.billAmount, 0)
-    const caregiverIds = new Set(filtered.map((r) => r.caregiverId).filter(Boolean))
-    const clientIds = new Set(filtered.map((r) => r.clientId))
-    return {
-      totalHours,
-      totalPay,
-      totalBill,
-      visitCount: filtered.length,
-      caregiverCount: caregiverIds.size,
-      clientCount: clientIds.size,
-    }
-  }, [filtered])
-
-  const payrollByCaregiver = useMemo(() => {
-    const map = new Map<string, {
-      name: string; payRate: number
-      hours: number; regHours: number; otHours: number; holidayHours: number; weekendHours: number
-      regPay: number; otPay: number; holidayPay: number; weekendPay: number
-      mileageMiles: number; mileagePayAmount: number; pay: number
-    }>()
-    for (const r of filtered) {
-      if (!r.caregiverId) continue
-      const cur = map.get(r.caregiverId) ?? {
-        name: r.caregiverName, payRate: r.payRate,
-        hours: 0, regHours: 0, otHours: 0, holidayHours: 0, weekendHours: 0,
-        regPay: 0, otPay: 0, holidayPay: 0, weekendPay: 0,
-        mileageMiles: 0, mileagePayAmount: 0, pay: 0,
-      }
-      cur.name = r.caregiverName
-      cur.payRate = r.payRate
-      cur.hours += r.actualHours
-      cur.regHours += r.regHours ?? 0
-      cur.otHours += r.otHours ?? 0
-      cur.holidayHours += r.holidayHours ?? 0
-      cur.weekendHours += r.weekendHours ?? 0
-      cur.regPay += r.regPay ?? 0
-      cur.otPay += r.otPay ?? 0
-      cur.holidayPay += r.holidayPay ?? 0
-      cur.weekendPay += r.weekendPay ?? 0
-      cur.mileageMiles += r.mileageMiles ?? 0
-      cur.mileagePayAmount += r.mileagePayAmount ?? 0
-      cur.pay += r.payAmount
-      map.set(r.caregiverId, cur)
-    }
-    type PayrollRow = { id: string; name: string; payRate: number; hours: number; regHours: number; otHours: number; holidayHours: number; weekendHours: number; regPay: number; otPay: number; holidayPay: number; weekendPay: number; mileageMiles: number; mileagePayAmount: number; pay: number }
-    const list: PayrollRow[] = []
-    map.forEach((v, id) => list.push({ id, ...v }))
-    return list
-  }, [filtered])
-
-  const billingByClient = useMemo(() => {
-    const map = new Map<string, {
-      name: string; billRate: number
-      hours: number; hoursBill: number; mileageMiles: number; mileageBill: number; bill: number
-    }>()
-    for (const r of filtered) {
-      const cur = map.get(r.clientId) ?? {
-        name: r.clientName, billRate: r.billRate,
-        hours: 0, hoursBill: 0, mileageMiles: 0, mileageBill: 0, bill: 0,
-      }
-      cur.name = r.clientName
-      cur.billRate = r.billRate
-      cur.hours += r.billableHours
-      cur.mileageMiles += r.mileageMiles ?? 0
-      cur.mileageBill += r.mileageBillAmount ?? 0
-      cur.bill += r.billAmount
-      cur.hoursBill = cur.bill - cur.mileageBill
-      map.set(r.clientId, cur)
-    }
-    type BillingRow = { id: string; name: string; billRate: number; hours: number; hoursBill: number; mileageMiles: number; mileageBill: number; bill: number }
-    const list: BillingRow[] = []
-    map.forEach((v, id) => list.push({ id, ...v }))
-    return list
-  }, [filtered])
-
-  const exportDetailCsv = () => {
-    downloadCsv(
-      `payroll-billing-detail-${dateFrom}-${dateTo}.csv`,
-      [
-        'Client', 'Caregiver', 'Service Type', 'Service Date', 'Start', 'End',
-        'Actual Hrs', 'Billable Hrs',
-        'REG Hrs', 'OT Hrs', 'Holiday Hrs', 'Weekend Hrs',
-        'Pay Rate', 'REG Pay', 'OT Pay', 'Holiday Pay', 'Weekend Pay',
-        'Miles', 'Mileage Pay $', 'Total Pay',
-        'Bill Rate', 'Hours Bill', 'Mileage Bill $', 'Total Bill',
-        'Status',
-      ],
-      filtered.map((r) => [
-        r.clientName, r.caregiverName, r.serviceTypeLabel, r.visitDate, r.startTime, r.endTime,
-        r.actualHours, r.billableHours,
-        r.regHours ?? 0, r.otHours ?? 0, r.holidayHours ?? 0, r.weekendHours ?? 0,
-        r.payRate, r.regPay ?? 0, r.otPay ?? 0, r.holidayPay ?? 0, r.weekendPay ?? 0,
-        r.mileageMiles ?? 0, r.mileagePayAmount ?? 0, r.payAmount,
-        r.billRate, (r.billAmount - (r.mileageBillAmount ?? 0)).toFixed(2), r.mileageBillAmount ?? 0, r.billAmount,
-        r.billingState === 'pending' ? 'Pending' : r.billingState === 'voided' ? 'Voided' : 'Approved',
-      ])
-    )
+  const openRow=(row:ReportRow)=>{
+    if(isDetail(row)){setSelected(row);return}
+    setSubjectName(row.name)
+    void load({...query,view:'detail',subjectId:row.id,subjectType:query.view==='billing'?'client':'caregiver',sort:'date',page:0})
   }
-
-  const exportPayrollCsv = () => {
-    downloadCsv(
-      `payroll-summary-${dateFrom}-${dateTo}.csv`,
-      ['Caregiver', 'Total Hrs', 'REG Hrs', 'OT Hrs', 'Holiday Hrs', 'Weekend Hrs',
-       'REG Pay', 'OT Pay', 'Holiday Pay', 'Weekend Pay', 'Miles', 'Mileage Pay $', 'Total Pay'],
-      payrollByCaregiver.map((r) => [
-        r.name, r.hours.toFixed(2),
-        r.regHours.toFixed(2), r.otHours.toFixed(2), r.holidayHours.toFixed(2), r.weekendHours.toFixed(2),
-        r.regPay.toFixed(2), r.otPay.toFixed(2), r.holidayPay.toFixed(2), r.weekendPay.toFixed(2),
-        r.mileageMiles.toFixed(1), r.mileagePayAmount.toFixed(2), r.pay.toFixed(2),
-      ])
-    )
+  const columns=useMemo<DataTableColumn<ReportRow>[]>(()=>{
+    const amountColumn=(key:'pay'|'bill',label:string,field:'payAmount'|'billAmount'):DataTableColumn<ReportRow>=>({key,label,sortable:true,className:'text-right whitespace-nowrap',render:r=>money(r[field])})
+    const hoursColumn=(label:string,field:'actualHours'|'billableHours'):DataTableColumn<ReportRow>=>({key:field==='actualHours'?'hours':'billable',label,sortable:true,className:'text-right whitespace-nowrap',render:r=>hours(r[field])})
+    const primary:DataTableColumn<ReportRow>={key:'name',label:query.view==='billing'?'Client':'Caregiver',sortable:true,render:r=>isDetail(r)?r.caregiverName:r.name}
+    if(query.view==='detail')return [
+      {key:'date',label:'Visit date',sortable:true,className:'whitespace-nowrap',render:r=>isDetail(r)?r.visitDate:''},
+      {key:'client',label:'Client',render:r=>isDetail(r)?r.clientName:''},primary,
+      {key:'service',label:'Service',render:r=>isDetail(r)?r.serviceTypeLabel:''},
+      hoursColumn('Actual hrs','actualHours'),hoursColumn('Billable hrs','billableHours'),
+      amountColumn('pay','Payroll','payAmount'),amountColumn('bill','Client bill','billAmount'),
+      {key:'review',label:'Review',render:r=>isDetail(r)&&(r.legacyMileage||r.estimatedTiming)?<span className="text-amber-700 text-xs">Estimate</span>:<span className="text-emerald-700 text-xs">Approved</span>},
+    ]
+    if(query.view==='payroll')return [primary,hoursColumn('Total hrs','actualHours'),
+      ...(['regHours','otHours','holidayHours','weekendHours'] as const).map((field,index)=>({key:field,label:['Regular hrs','OT hrs','Holiday hrs','Weekend hrs'][index],className:'text-right',render:(r:ReportRow)=>hours(r[field])})),
+      ...(['regPay','otPay','holidayPay','weekendPay'] as const).map((field,index)=>({key:field,label:['Regular pay','OT pay','Holiday pay','Weekend pay'][index],className:'text-right whitespace-nowrap',render:(r:ReportRow)=>money(r[field])})),
+      {key:'mileagePay',label:'Mileage pay',className:'text-right',render:r=>money(r.mileagePayAmount)},amountColumn('pay','Total pay','payAmount')]
+    return [primary,hoursColumn('Billable hrs','billableHours'),{key:'serviceCharges',label:'Service charges',className:'text-right',render:r=>money(r.billAmount-r.mileageBillAmount)},
+      {key:'miles',label:'Miles',className:'text-right',render:r=>hours(r.mileageMiles)},
+      {key:'mileageBill',label:'Mileage bill',className:'text-right',render:r=>money(r.mileageBillAmount)},amountColumn('bill','Total bill','billAmount')]
+  },[query.view])
+  const totals=data?.totals
+  const downloadDetail=async()=>{
+    setDownloading(true)
+    try{await downloadFile(`/api/financial-exports?${new URLSearchParams({from:query.dateFrom,to:query.dateTo})}`)}
+    catch{toast.error('Unable to download the detail report. Try a shorter period.')}
+    finally{setDownloading(false)}
   }
-
-  const exportBillingCsv = () => {
-    downloadCsv(
-      `client-billing-${dateFrom}-${dateTo}.csv`,
-      ['Client', 'Billable Hrs', 'Hours Bill $', 'Mileage Mi', 'Mileage Bill $', 'Total Bill $'],
-      billingByClient.map((r) => [
-        r.name, r.hours.toFixed(2), r.hoursBill.toFixed(2),
-        r.mileageMiles.toFixed(1), r.mileageBill.toFixed(2), r.bill.toFixed(2),
-      ])
-    )
-  }
-
-  return (
-    <div className="space-y-6">
-      <Link
-        href="/pages/agency/reports"
-        className="inline-flex items-center gap-2 text-sm text-gray-600 hover:text-gray-900"
-      >
-        <ArrowLeft className="h-4 w-4" />
-        Back to Reports
-      </Link>
-
-      <div>
-        <h1 className="text-3xl font-bold text-gray-900">Payroll &amp; Billing Report</h1>
-        <p className="text-gray-600 mt-1">
-          Approved caregiver payroll and client billing, using the rates effective on each visit date.
-        </p>
-      </div>
-
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        <div className="rounded-xl border border-blue-100 bg-white p-5 shadow-sm">
-          <div className="flex items-center gap-3">
-            <div className="rounded-lg bg-blue-50 p-2 text-blue-600">
-              <Clock className="h-6 w-6" />
-            </div>
-            <div>
-              <div className="text-2xl font-bold text-gray-900">{summary.totalHours.toFixed(2)}</div>
-              <div className="text-xs font-medium text-gray-500 uppercase tracking-wide">Total Hours</div>
-              <div className="text-sm text-gray-600 mt-0.5">
-                {summary.visitCount} approved visits
-              </div>
-            </div>
-          </div>
-        </div>
-        <div className="rounded-xl border border-emerald-100 bg-white p-5 shadow-sm">
-          <div className="flex items-center gap-3">
-            <div className="rounded-lg bg-emerald-50 p-2 text-emerald-600">
-              <Users className="h-6 w-6" />
-            </div>
-            <div>
-              <div className="text-2xl font-bold text-gray-900">{money(summary.totalPay)}</div>
-              <div className="text-xs font-medium text-gray-500 uppercase tracking-wide">Total Payroll</div>
-              <div className="text-sm text-gray-600 mt-0.5">{summary.caregiverCount} caregivers</div>
-            </div>
-          </div>
-        </div>
-        <div className="rounded-xl border border-violet-100 bg-white p-5 shadow-sm">
-          <div className="flex items-center gap-3">
-            <div className="rounded-lg bg-violet-50 p-2 text-violet-600">
-              <Building2 className="h-6 w-6" />
-            </div>
-            <div>
-              <div className="text-2xl font-bold text-gray-900">{money(summary.totalBill)}</div>
-              <div className="text-xs font-medium text-gray-500 uppercase tracking-wide">Total Billing</div>
-              <div className="text-sm text-gray-600 mt-0.5">{summary.clientCount} clients</div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div className="flex flex-col gap-4 rounded-xl border border-gray-200 bg-white p-4 shadow-sm sm:flex-row sm:items-end sm:justify-between">
-        <div>
-          <div className="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-2">Date range filter</div>
-          <div className="flex flex-wrap items-center gap-3">
-            <div>
-              <label className="block text-xs text-gray-500 mb-1">From</label>
-              <input
-                type="date"
-                value={dateFrom}
-                onChange={(e) => setDateFrom(e.target.value)}
-                className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900"
-              />
-            </div>
-            <div>
-              <label className="block text-xs text-gray-500 mb-1">To</label>
-              <input
-                type="date"
-                value={dateTo}
-                onChange={(e) => setDateTo(e.target.value)}
-                className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900"
-              />
-            </div>
-            <Button
-              variant="primary"
-              type="button"
-              onClick={() => reload()}
-              disabled={isPending}
-              loading={isPending}
-              className="mt-5"
-            >
-              Apply
-            </Button>
-          </div>
-        </div>
-        <div className="w-full sm:w-80">
-          <label className="block text-xs text-gray-500 mb-1">Search report</label>
-          <SearchInput
-            value={searchQuery}
-            onChange={setSearchQuery}
-            placeholder="Client, caregiver, service type"
-          />
-        </div>
-        {/* <button
-          type="button"
-          onClick={() => setRateModalOpen(true)}
-          className="inline-flex items-center justify-center gap-2 rounded-lg border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-800 hover:bg-gray-50"
-        >
-          <Pencil className="h-4 w-4" />
-          Manage Rates
-        </button> */}
-      </div>
-
-      <Tabs
-        variant="pill"
-        active={tab}
-        onChange={(k) => setTab(k as TabKey)}
-        items={[
-          { key: 'detail', label: 'Detail Report' },
-          { key: 'payroll', label: 'Payroll Summary' },
-          { key: 'billing', label: 'Client Billing' },
-        ]}
-      />
-
-      {error ? (
-        <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">{error}</div>
-      ) : null}
-
-      {tab === 'detail' && (
-        <div className="rounded-xl border border-gray-200 bg-white shadow-sm overflow-hidden">
-          <div className="flex flex-col gap-2 border-b border-gray-100 px-4 py-4 sm:flex-row sm:items-center sm:justify-between">
-            <div>
-              <h2 className="text-lg font-semibold text-gray-900">Payroll &amp; Billing Detail</h2>
-              <p className="text-sm text-gray-500">
-                Approved visits — {formatRangeLabel(dateFrom, dateTo)}
-              </p>
-            </div>
-            <Button
-              variant="primary"
-              type="button"
-              onClick={exportDetailCsv}
-              icon={Download}
-            >
-              Export CSV
-            </Button>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="min-w-[1600px] w-full text-sm">
-              <thead className="bg-gray-50 text-gray-600">
-                <tr>
-                  <th className="text-left px-3 py-2 font-semibold">Client</th>
-                  <th className="text-left px-3 py-2 font-semibold">Caregiver</th>
-                  <th className="text-left px-3 py-2 font-semibold">Service</th>
-                  <th className="text-left px-3 py-2 font-semibold">Date</th>
-                  <th className="text-left px-3 py-2 font-semibold">Time</th>
-                  <th className="text-right px-3 py-2 font-semibold">REG Hrs</th>
-                  <th className="text-right px-3 py-2 font-semibold">OT Hrs</th>
-                  <th className="text-right px-3 py-2 font-semibold">Hol Hrs</th>
-                  <th className="text-right px-3 py-2 font-semibold">Wknd Hrs</th>
-                  <th className="text-right px-3 py-2 font-semibold">REG Pay</th>
-                  <th className="text-right px-3 py-2 font-semibold">OT Pay</th>
-                  <th className="text-right px-3 py-2 font-semibold">Hol Pay</th>
-                  <th className="text-right px-3 py-2 font-semibold">Wknd Pay</th>
-                  <th className="text-right px-3 py-2 font-semibold">Miles</th>
-                  <th className="text-right px-3 py-2 font-semibold">Pay Mile $</th>
-                  <th className="text-right px-3 py-2 font-semibold text-emerald-700">Total Pay</th>
-                  <th className="text-right px-3 py-2 font-semibold">Bill Rate</th>
-                  <th className="text-right px-3 py-2 font-semibold">Bill Mile $</th>
-                  <th className="text-right px-3 py-2 font-semibold text-violet-700">Total Bill</th>
-                  <th className="text-left px-3 py-2 font-semibold">Status</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filtered.map((r) => (
-                  <tr key={r.id} className="border-t border-gray-100">
-                    <td className="px-3 py-3 text-gray-900">{r.clientName}</td>
-                    <td className="px-3 py-3 text-gray-900">{r.caregiverName}</td>
-                    <td className="px-3 py-3">
-                      <span className={`inline-flex rounded-full border px-2 py-0.5 text-xs font-medium ${serviceBadgeClass(r.serviceTypeLabel)}`}>
-                        {r.serviceTypeLabel}
-                      </span>
-                    </td>
-                    <td className="px-3 py-3 text-gray-700">{r.visitDate}</td>
-                    <td className="px-3 py-3 text-gray-700">{formatVisitTimeRange(r.startTime, r.endTime)}</td>
-                    <td className="px-3 py-2 text-right tabular-nums text-gray-700">{(r.regHours ?? 0).toFixed(2)}</td>
-                    <td className="px-3 py-2 text-right tabular-nums text-orange-600">{(r.otHours ?? 0) > 0 ? (r.otHours ?? 0).toFixed(2) : '—'}</td>
-                    <td className="px-3 py-2 text-right tabular-nums text-blue-600">{(r.holidayHours ?? 0) > 0 ? (r.holidayHours ?? 0).toFixed(2) : '—'}</td>
-                    <td className="px-3 py-2 text-right tabular-nums text-blue-600">{(r.weekendHours ?? 0) > 0 ? (r.weekendHours ?? 0).toFixed(2) : '—'}</td>
-                    <td className="px-3 py-2 text-right tabular-nums">{money(r.regPay ?? 0)}</td>
-                    <td className="px-3 py-2 text-right tabular-nums text-orange-600">{(r.otPay ?? 0) > 0 ? money(r.otPay ?? 0) : '—'}</td>
-                    <td className="px-3 py-2 text-right tabular-nums text-blue-600">{(r.holidayPay ?? 0) > 0 ? money(r.holidayPay ?? 0) : '—'}</td>
-                    <td className="px-3 py-2 text-right tabular-nums text-blue-600">{(r.weekendPay ?? 0) > 0 ? money(r.weekendPay ?? 0) : '—'}</td>
-                    <td className="px-3 py-2 text-right tabular-nums text-gray-500">{(r.mileageMiles ?? 0) > 0 ? `${(r.mileageMiles ?? 0).toFixed(1)} mi` : '—'}</td>
-                    <td className="px-3 py-2 text-right tabular-nums">{(r.mileagePayAmount ?? 0) > 0 ? money(r.mileagePayAmount ?? 0) : '—'}</td>
-                    <td className="px-3 py-3 text-right font-semibold text-emerald-700 tabular-nums">{money(r.payAmount)}</td>
-                    <td className="px-3 py-3 text-right tabular-nums">{money(r.billRate)}</td>
-                    <td className="px-3 py-2 text-right tabular-nums">{(r.mileageBillAmount ?? 0) > 0 ? money(r.mileageBillAmount ?? 0) : '—'}</td>
-                    <td className="px-3 py-3 text-right font-semibold text-violet-700 tabular-nums">{money(r.billAmount)}</td>
-                    <td className="px-3 py-3">
-                      {r.billingState === 'pending' ? (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-900 border border-amber-200">
-                          Pending
-                        </span>
-                      ) : r.billingState === 'voided' ? (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-gray-100 px-2 py-0.5 text-xs font-medium text-gray-700 border border-gray-200">
-                          Voided
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-xs font-medium text-emerald-800 border border-emerald-200">
-                          ✓ Approved
-                        </span>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-                {filtered.length === 0 ? (
-                  <tr>
-                    <td colSpan={20} className="px-3 py-10 text-center text-gray-500">
-                      No approved visits in this date range.
-                    </td>
-                  </tr>
-                ) : null}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-
-      {tab === 'payroll' && (
-        <div className="rounded-xl border border-gray-200 bg-white shadow-sm overflow-hidden">
-          <div className="flex flex-col gap-2 border-b border-gray-100 px-4 py-4 sm:flex-row sm:items-center sm:justify-between">
-            <div>
-              <h2 className="text-lg font-semibold text-gray-900">Payroll Summary by Caregiver</h2>
-              <p className="text-sm text-gray-500">{formatRangeLabel(dateFrom, dateTo)}</p>
-            </div>
-            <Button
-              variant="primary"
-              type="button"
-              onClick={exportPayrollCsv}
-              icon={Download}
-            >
-              Export CSV
-            </Button>
-          </div>
-          <div className="overflow-x-auto">
-          <table className="min-w-[900px] w-full text-sm">
-            <thead className="bg-gray-50 text-gray-600">
-              <tr>
-                <th className="text-left px-4 py-3 font-semibold">Caregiver</th>
-                <th className="text-right px-4 py-3 font-semibold">REG Hrs</th>
-                <th className="text-right px-4 py-3 font-semibold">OT Hrs</th>
-                <th className="text-right px-4 py-3 font-semibold">Hol Hrs</th>
-                <th className="text-right px-4 py-3 font-semibold">Wknd Hrs</th>
-                <th className="text-right px-4 py-3 font-semibold">REG Pay</th>
-                <th className="text-right px-4 py-3 font-semibold">OT Pay</th>
-                <th className="text-right px-4 py-3 font-semibold">Hol Pay</th>
-                <th className="text-right px-4 py-3 font-semibold">Wknd Pay</th>
-                <th className="text-right px-4 py-3 font-semibold">Miles</th>
-                <th className="text-right px-4 py-3 font-semibold">Mile Pay $</th>
-                <th className="text-right px-4 py-3 font-semibold text-emerald-700">Total Pay</th>
-              </tr>
-            </thead>
-            <tbody>
-              {payrollByCaregiver.map((r) => (
-                <tr key={r.id} className="border-t border-gray-100">
-                  <td className="px-4 py-3">
-                    <div className="flex items-center gap-3">
-                      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-slate-100 text-xs font-semibold text-slate-700">
-                        {initials(r.name)}
-                      </div>
-                      <span className="font-semibold text-gray-900">{r.name}</span>
-                    </div>
-                  </td>
-                  <td className="px-4 py-3 text-right tabular-nums">{r.regHours.toFixed(2)}</td>
-                  <td className="px-4 py-3 text-right tabular-nums text-orange-600">{r.otHours > 0 ? r.otHours.toFixed(2) : '—'}</td>
-                  <td className="px-4 py-3 text-right tabular-nums text-blue-600">{r.holidayHours > 0 ? r.holidayHours.toFixed(2) : '—'}</td>
-                  <td className="px-4 py-3 text-right tabular-nums text-blue-600">{r.weekendHours > 0 ? r.weekendHours.toFixed(2) : '—'}</td>
-                  <td className="px-4 py-3 text-right tabular-nums">{money(r.regPay)}</td>
-                  <td className="px-4 py-3 text-right tabular-nums text-orange-600">{r.otPay > 0 ? money(r.otPay) : '—'}</td>
-                  <td className="px-4 py-3 text-right tabular-nums text-blue-600">{r.holidayPay > 0 ? money(r.holidayPay) : '—'}</td>
-                  <td className="px-4 py-3 text-right tabular-nums text-blue-600">{r.weekendPay > 0 ? money(r.weekendPay) : '—'}</td>
-                  <td className="px-4 py-3 text-right tabular-nums text-gray-500">{r.mileageMiles > 0 ? `${r.mileageMiles.toFixed(1)} mi` : '—'}</td>
-                  <td className="px-4 py-3 text-right tabular-nums">{r.mileagePayAmount > 0 ? money(r.mileagePayAmount) : '—'}</td>
-                  <td className="px-4 py-3 text-right font-bold text-emerald-700 tabular-nums">{money(r.pay)}</td>
-                </tr>
-              ))}
-              {payrollByCaregiver.length === 0 ? (
-                <tr>
-                  <td colSpan={12} className="px-4 py-10 text-center text-gray-500">
-                    No data for this range.
-                  </td>
-                </tr>
-              ) : (
-                <tr className="border-t border-emerald-100 bg-emerald-50/60">
-                  <td className="px-4 py-3 font-semibold text-gray-900">TOTALS · {summary.caregiverCount} caregivers</td>
-                  <td className="px-4 py-3 text-right font-semibold tabular-nums">{payrollByCaregiver.reduce((s,r)=>s+r.regHours,0).toFixed(2)}</td>
-                  <td className="px-4 py-3 text-right font-semibold tabular-nums text-orange-600">{payrollByCaregiver.reduce((s,r)=>s+r.otHours,0).toFixed(2)}</td>
-                  <td className="px-4 py-3 text-right font-semibold tabular-nums text-blue-600">{payrollByCaregiver.reduce((s,r)=>s+r.holidayHours,0).toFixed(2)}</td>
-                  <td className="px-4 py-3 text-right font-semibold tabular-nums text-blue-600">{payrollByCaregiver.reduce((s,r)=>s+r.weekendHours,0).toFixed(2)}</td>
-                  <td className="px-4 py-3 text-right font-semibold tabular-nums">{money(payrollByCaregiver.reduce((s,r)=>s+r.regPay,0))}</td>
-                  <td className="px-4 py-3 text-right font-semibold tabular-nums text-orange-600">{money(payrollByCaregiver.reduce((s,r)=>s+r.otPay,0))}</td>
-                  <td className="px-4 py-3 text-right font-semibold tabular-nums text-blue-600">{money(payrollByCaregiver.reduce((s,r)=>s+r.holidayPay,0))}</td>
-                  <td className="px-4 py-3 text-right font-semibold tabular-nums text-blue-600">{money(payrollByCaregiver.reduce((s,r)=>s+r.weekendPay,0))}</td>
-                  <td className="px-4 py-3 text-right font-semibold tabular-nums text-gray-500">{payrollByCaregiver.reduce((s,r)=>s+r.mileageMiles,0).toFixed(1)} mi</td>
-                  <td className="px-4 py-3 text-right font-semibold tabular-nums">{money(payrollByCaregiver.reduce((s,r)=>s+r.mileagePayAmount,0))}</td>
-                  <td className="px-4 py-3 text-right font-bold text-emerald-700 tabular-nums">{money(summary.totalPay)}</td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-          </div>
-          {payrollByCaregiver.length > 0 ? (
-            <div className="border-t border-gray-100 px-4 py-4">
-              <h3 className="text-xs font-semibold uppercase tracking-wide text-gray-500 mb-3">Hours Distribution</h3>
-              <div className="space-y-2">
-                {payrollByCaregiver.map((r) => (
-                  <div key={`pay-dist-${r.id}`} className="grid grid-cols-[minmax(110px,180px)_1fr_90px_36px] items-center gap-3 text-xs">
-                    <div className="truncate text-gray-600">{r.name}</div>
-                    <div className="h-2 rounded-full bg-gray-100 overflow-hidden">
-                      <div
-                        className="h-full rounded-full bg-emerald-500"
-                        style={{ width: `${Math.max(2, pct(r.hours, summary.totalHours))}%` }}
-                      />
-                    </div>
-                    <div className="text-right tabular-nums text-gray-500">{r.hours.toFixed(2)} hrs</div>
-                    <div className="text-right tabular-nums text-gray-400">{pct(r.hours, summary.totalHours)}%</div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          ) : null}
-          <div className="border-t border-gray-100 p-4">
-            <div className="rounded-lg border border-blue-100 bg-blue-50/60 px-3 py-2 text-xs text-blue-800">
-              <span className="font-semibold">System Rules:</span> Only Approved visits appear in payroll and billing reports. Visits are never deleted — use status Voided to exclude a visit. Pay and bill
-               rates are snapshotted on each visit record so historical records remain accurate when rates change.
-            </div>
-          </div>
-        </div>
-      )}
-
-      {tab === 'billing' && (
-        <div className="rounded-xl border border-gray-200 bg-white shadow-sm overflow-hidden">
-          <div className="flex flex-col gap-2 border-b border-gray-100 px-4 py-4 sm:flex-row sm:items-center sm:justify-between">
-            <div>
-              <h2 className="text-lg font-semibold text-gray-900">Client Billing Summary</h2>
-              <p className="text-sm text-gray-500">{formatRangeLabel(dateFrom, dateTo)}</p>
-            </div>
-            <Button
-              variant="primary"
-              type="button"
-              onClick={exportBillingCsv}
-              icon={Download}
-            >
-              Export CSV
-            </Button>
-          </div>
-          <table className="w-full text-sm">
-            <thead className="bg-gray-50 text-gray-600">
-              <tr>
-                <th className="text-left px-4 py-3 font-semibold">Client</th>
-                <th className="text-right px-4 py-3 font-semibold">Billable Hrs</th>
-                <th className="text-right px-4 py-3 font-semibold">Hours Bill</th>
-                <th className="text-right px-4 py-3 font-semibold">Mileage Mi</th>
-                <th className="text-right px-4 py-3 font-semibold">Mileage Bill $</th>
-                <th className="text-right px-4 py-3 font-semibold text-violet-700">Total Bill</th>
-              </tr>
-            </thead>
-            <tbody>
-              {billingByClient.map((r) => (
-                <tr key={r.id} className="border-t border-gray-100">
-                  <td className="px-4 py-4">
-                    <div className="flex items-center gap-3">
-                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-violet-100 text-sm font-semibold text-violet-800">
-                        {initials(r.name)}
-                      </div>
-                      <div>
-                        <div className="font-semibold text-gray-900">{r.name}</div>
-                        <div className="text-xs text-gray-500">Bill rate: {money(r.billRate)}/hr</div>
-                      </div>
-                    </div>
-                  </td>
-                  <td className="px-4 py-4 text-right text-gray-700 tabular-nums">{r.hours.toFixed(2)} hrs</td>
-                  <td className="px-4 py-4 text-right tabular-nums">{money(r.hoursBill)}</td>
-                  <td className="px-4 py-4 text-right tabular-nums text-gray-500">{r.mileageMiles > 0 ? `${r.mileageMiles.toFixed(1)} mi` : '—'}</td>
-                  <td className="px-4 py-4 text-right tabular-nums">{r.mileageBill > 0 ? money(r.mileageBill) : '—'}</td>
-                  <td className="px-4 py-4 text-right font-bold text-violet-700 tabular-nums">{money(r.bill)}</td>
-                </tr>
-              ))}
-              {billingByClient.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="px-4 py-10 text-center text-gray-500">
-                    No data for this range.
-                  </td>
-                </tr>
-              ) : (
-                <tr className="border-t border-violet-100 bg-violet-50/50">
-                  <td className="px-4 py-3 font-semibold text-gray-900">TOTALS · {summary.clientCount} clients</td>
-                  <td className="px-4 py-3 text-right font-semibold text-gray-900 tabular-nums">
-                    {billingByClient.reduce((acc, row) => acc + row.hours, 0).toFixed(2)} hrs
-                  </td>
-                  <td className="px-4 py-3 text-right font-semibold tabular-nums">{money(billingByClient.reduce((s,r)=>s+r.hoursBill,0))}</td>
-                  <td className="px-4 py-3 text-right font-semibold tabular-nums text-gray-500">{billingByClient.reduce((s,r)=>s+r.mileageMiles,0).toFixed(1)} mi</td>
-                  <td className="px-4 py-3 text-right font-semibold tabular-nums">{money(billingByClient.reduce((s,r)=>s+r.mileageBill,0))}</td>
-                  <td className="px-4 py-3 text-right font-bold text-violet-700 tabular-nums">{money(summary.totalBill)}</td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-          {billingByClient.length > 0 ? (
-            <div className="border-t border-gray-100 px-4 py-4">
-              <h3 className="text-xs font-semibold uppercase tracking-wide text-gray-500 mb-3">Billing Distribution</h3>
-              <div className="space-y-2">
-                {billingByClient.map((r) => (
-                  <div key={`bill-dist-${r.id}`} className="grid grid-cols-[minmax(110px,180px)_1fr_80px_36px] items-center gap-3 text-xs">
-                    <div className="truncate text-gray-600">{r.name}</div>
-                    <div className="h-2 rounded-full bg-gray-100 overflow-hidden">
-                      <div
-                        className="h-full rounded-full bg-violet-500"
-                        style={{ width: `${Math.max(2, pct(r.bill, summary.totalBill))}%` }}
-                      />
-                    </div>
-                    <div className="text-right tabular-nums text-gray-500">{money(r.bill)}</div>
-                    <div className="text-right tabular-nums text-gray-400">{pct(r.bill, summary.totalBill)}%</div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          ) : null}
-          <div className="border-t border-gray-100 p-4">
-            <div className="rounded-lg border border-blue-100 bg-blue-50/60 px-3 py-2 text-xs text-blue-800">
-              <span className="font-semibold">System Rules:</span> Billing totals use the service contract rate
-              effective on each visit date. Only approved visits are included; pending and voided visits are excluded.
-            </div>
-          </div>
-        </div>
-      )}
-
-      <RateManagerModal
-        isOpen={rateModalOpen}
-        onClose={() => setRateModalOpen(false)}
-        onSaved={() => router.refresh()}
-      />
+  return <div className="space-y-5">
+    <Link href="/pages/agency/reports" className="inline-flex items-center gap-2 text-sm text-gray-600 hover:text-gray-900"><ArrowLeft className="h-4 w-4"/>Back to Reports</Link>
+    <div><h1 className="text-3xl font-semibold text-gray-900">Payroll &amp; Billing Report</h1><p className="mt-1 text-gray-600">Review approved visits, prepare payroll and client billing, and download financial exports.</p></div>
+    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+      <div className="rounded-xl border bg-white p-4"><div className="text-2xl font-bold">{totals?hours(totals.actualHours):'—'}</div><div className="text-sm text-gray-600">Actual hours · {countLabel(totals?.visitCount??0,'approved visit')}</div></div>
+      <div className="rounded-xl border bg-white p-4"><div className="text-2xl font-bold">{totals?money(totals.payAmount):'—'}</div><div className="text-sm text-gray-600">Payroll · {countLabel(totals?.caregiverCount??0,'caregiver')}</div></div>
+      <div className="rounded-xl border bg-white p-4"><div className="text-2xl font-bold">{totals?money(totals.billAmount):'—'}</div><div className="text-sm text-gray-600">Billing · {countLabel(totals?.clientCount??0,'client')}</div></div>
     </div>
-  )
+    <form noValidate onSubmit={event=>{event.preventDefault();apply()}} className="flex flex-wrap gap-3 items-end rounded-xl border bg-white p-4">
+      <label className="text-sm font-medium">Period<select className="block rounded-lg border px-3 py-2 mt-1" defaultValue="" onChange={event=>{if(event.target.value)setDraft(previous=>({...previous,...periodPreset(event.target.value==='month'?'month':Number(event.target.value))}))}}><option value="">Custom</option><option value="7">Last 7 days</option><option value="14">Last 14 days</option><option value="month">This month</option><option value="30">Last 30 days</option></select></label>
+      <label className="text-sm font-medium">From<input type="date" value={draft.dateFrom} onChange={event=>setDraft(previous=>({...previous,dateFrom:event.target.value}))} className="block rounded-lg border px-3 py-2 mt-1"/></label>
+      <label className="text-sm font-medium">To<input type="date" value={draft.dateTo} onChange={event=>setDraft(previous=>({...previous,dateTo:event.target.value}))} className="block rounded-lg border px-3 py-2 mt-1"/></label>
+      <label className="flex-1 min-w-48"><span className="text-sm font-medium">Search report</span><SearchInput value={draft.search} onChange={value=>setDraft(previous=>({...previous,search:value}))} placeholder="Client, caregiver or service"/></label>
+      <Button type="submit" loading={loading} disabled={historyOpen}>Apply</Button>
+    </form>
+    <Tabs variant="pill" className="flex-wrap" active={historyOpen?'history':query.view} onChange={changeTab} items={[{key:'detail',label:'Visit Detail'},{key:'payroll',label:'Payroll Summary'},{key:'billing',label:'Client Billing'},{key:'history',label:'Export History'}]}/>
+    {historyOpen?<ExportHistory/>:<>
+      <div><h2 className="text-lg font-semibold">{query.view==='detail'?'Approved visits':query.view==='payroll'?'Payroll by caregiver':'Billing by client'}</h2><p className="text-sm text-gray-600">{rangeLabel(query.dateFrom,query.dateTo)}{query.search?` · Search: ${query.search}`:''}</p></div>
+      {unapplied&&<p role="status" className="text-sm text-amber-800">Apply the changed filters before downloading or exporting.</p>}
+      {subjectName&&query.subjectId&&<div className="flex items-center gap-2"><span className="text-sm">Visits for {subjectName}</span><Button variant="secondary" size="sm" onClick={()=>{setSubjectName(null);void load({...query,subjectId:undefined,subjectType:undefined,page:0})}}>Clear</Button></div>}
+      {!!(totals?.pendingWeekCount||totals?.incompleteWeekCount||totals?.legacyMileageCount||totals?.estimatedTimingCount)&&<div role="status" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 space-y-1">
+        {!!totals?.pendingWeekCount&&<p>{totals.pendingWeekCount} completed visits still need approval in the affected work weeks. <Link className="underline" href="/pages/agency/time-billing">Review hours</Link>.</p>}
+        {!!totals?.incompleteWeekCount&&<p>{totals.incompleteWeekCount} approved visits in the affected work weeks have incomplete financial records. Review them before exporting payroll.</p>}
+        {!!totals?.legacyMileageCount&&<p>{totals.legacyMileageCount} older visits use estimated mileage amounts. Verify them before exporting.</p>}
+        {!!totals?.estimatedTimingCount&&<p>{totals.estimatedTimingCount} visits use scheduled timing to allocate approved hours.</p>}
+      </div>}
+      <DataTable label="Payroll and billing results" entityLabel={query.view==='detail'?'visits':query.view==='payroll'?'caregivers':'clients'} rows={data?.rows??[]} columns={columns} getRowKey={r=>r.id} getRowLabel={r=>isDetail(r)?`${r.clientName} ${r.visitDate}`:r.name}
+        toolbarActions={<div className="ml-auto">{query.view==='detail'?<Button type="button" variant="secondary" icon={Download} loading={downloading} disabled={loading||unapplied||!!error||!totals?.visitCount} onClick={()=>void downloadDetail()}>Download detail CSV</Button>:<Button type="button" icon={Download} disabled={loading||unapplied||!!error||!totals} onClick={()=>setExportKind(query.view as ExportKind)}>Prepare {query.view==='payroll'?'payroll':'billing'} export</Button>}</div>}
+        rowNavigation={{columnKey:query.view==='detail'?'date':'name',onOpen:openRow}}
+        pagination={{page:data?.page??0,pageSize:PAYROLL_REPORT_PAGE_SIZE,totalCount:data?.totalCount??0,onPageChange:page=>{if(sortReset.current){sortReset.current=false;return}void load({...query,page})}}}
+        sort={{value:{key:query.sort,dir:query.direction},onChange:key=>{sortReset.current=true;void load({...query,sort:key as PayrollReportQuery['sort'],direction:query.sort===key&&query.direction==='asc'?'desc':'asc',page:0})}}}
+        onRefresh={()=>void load(query)} onRetry={()=>void load(lastRequested.current)} loading={loading} error={error} emptyMessage="No approved visits match this period and filters."/>
+      <p className="text-xs text-gray-500">Totals cover the applied filters. Downloads and financial exports cover the entire applied date period. Payroll premiums are calculated from approved hours across full work weeks, using the configured daily and weekly thresholds and the higher applicable premium. Export History retains the amounts prepared for transfer.</p>
+    </>}
+    {selected&&<VisitFinancialDetails row={selected} onClose={()=>setSelected(null)}/>}
+    {exportKind&&<ExportDialog kind={exportKind} dateFrom={query.dateFrom} dateTo={query.dateTo} onClose={()=>setExportKind(null)} onCreated={()=>{setExportKind(null);setHistoryOpen(true)}}/>}
+  </div>
 }
 
+function VisitFinancialDetails({row,onClose}:{row:PayrollBillingDetailRow;onClose:()=>void}){
+  const fields:[string,string][]=[['Client',row.clientName],['Caregiver',row.caregiverName],['Scheduled time',formatVisitTimeRange(row.startTime,row.endTime)],['Actual hours',hours(row.actualHours)],['Billable hours',hours(row.billableHours)],['Pay rate',`${money(row.payRate)}/${unit(row.payUnit)}`],['Regular pay',`${hours(row.regHours)} hrs · ${money(row.regPay)}`],['Overtime pay',`${hours(row.otHours)} hrs · ${money(row.otPay)}`],['Holiday pay',`${hours(row.holidayHours)} hrs · ${money(row.holidayPay)}`],['Weekend pay',`${hours(row.weekendHours)} hrs · ${money(row.weekendPay)}`],['Mileage pay',money(row.mileagePayAmount)],['Total payroll',money(row.payAmount)],['Billing rate',`${money(row.billRate)}/${unit(row.billUnit)}`],['Service charges',money(row.billAmount-row.mileageBillAmount)],['Mileage bill',money(row.mileageBillAmount)],['Total billing',money(row.billAmount)]]
+  return <Modal isOpen onClose={onClose} title="Visit financial details" subtitle={`${row.visitDate} · ${row.serviceTypeLabel}`} size="lg"><dl className="grid gap-3 sm:grid-cols-2">{fields.map(([label,value])=><div key={label}><dt className="text-gray-500 text-sm">{label}</dt><dd className="font-medium">{value}</dd></div>)}</dl>{(row.legacyMileage||row.estimatedTiming)&&<p className="mt-4 text-sm text-amber-700">This record contains estimated values. Review before exporting.</p>}<div className="mt-5 border-t pt-4 flex justify-end"><Button variant="secondary" onClick={onClose}>Close</Button></div></Modal>
+}
+
+function ExportDialog({kind,dateFrom,dateTo,onClose,onCreated}:{kind:ExportKind;dateFrom:string;dateTo:string;onClose:()=>void;onCreated:()=>void}) {
+  const [requestId]=useState(()=>crypto.randomUUID())
+  const [ack,setAck]=useState({acknowledgeLegacy:false,acknowledgePending:false,acknowledgeAdjustments:false})
+  const [confirmation,setConfirmation]=useState<{kind:'legacy'|'pending'|'adjustments';count:number}|null>(null)
+  const [error,setError]=useState<string|null>(null),[busy,setBusy]=useState(false)
+  const [batch,setBatch]=useState<FinancialExportBatch|null>(null)
+  const [preview,setPreview]=useState<{token:string;itemCount:number;adjustmentCount:number;amount:number}|null>(null)
+  const prepare=async()=>{
+    setBusy(true);setError(null)
+    try{
+      const flags={...ack,...(confirmation?{[confirmation.kind==='legacy'?'acknowledgeLegacy':confirmation.kind==='pending'?'acknowledgePending':'acknowledgeAdjustments']:true}:{})}
+      setAck(flags)
+      const result=await createFinancialExportAction({kind,dateFrom,dateTo,requestId,...flags,previewToken:preview?.token})
+      if(result.confirmation){setPreview(null);setConfirmation({kind:result.confirmation,count:result.count??0});return}
+      setConfirmation(null)
+      if(result.preview){setPreview(result.preview);return}
+      if(!result.batch){setError(result.error??'Unable to prepare the export.');return}
+      setBatch(result.batch)
+    }catch{setError('Unable to confirm the export. Retry using this dialog.')}
+    finally{setBusy(false)}
+  }
+  const download=async()=>{
+    if(!batch)return
+    setBusy(true)
+    try{await downloadFile(`/api/financial-exports?batch=${batch.id}`);onCreated()}
+    catch{setError('The export was recorded, but download failed. Retry here or from Export History.')}
+    finally{setBusy(false)}
+  }
+  return <Modal isOpen onClose={()=>{if(!busy)onClose()}} title={`Prepare ${kind} export`} size="md">
+    <div className="space-y-4"><p className="font-medium">{rangeLabel(dateFrom,dateTo)}</p>
+      {batch?<><p>Export prepared for {batch.itemCount} visit changes, net total {money(batch.amount)}.</p><p className="text-sm text-gray-600">This file is recorded in Export History and can be downloaded again.</p></>:<><p>Prepare all eligible new visits and financial adjustments in this date period. The file is saved to Export History and can be sent to your payroll provider or accountant.</p><p className="text-sm text-gray-600">Previously exported unchanged visits are skipped. Search and page filters apply to the report view only.</p></>}
+      {confirmation&&<div role="alert" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">{confirmation.kind==='pending'?`${confirmation.count} visits still need approval. Continuing exports approved visits only; late approvals can change payroll premiums.`:confirmation.kind==='legacy'?`${confirmation.count} mileage or timing estimates need review. Confirm that you have reviewed the amounts before continuing.`:`${confirmation.count} previously exported visits have changed. This export contains reversal and replacement lines. Confirm your provider can apply these adjustments.`}</div>}
+      {preview&&!batch&&<div role="status" className="rounded-lg border p-3 space-y-1"><p className="font-medium">Review export totals</p><p>{countLabel(preview.itemCount,'visit change')} · {countLabel(preview.adjustmentCount,'adjustment')}</p><p className="text-lg font-semibold">Net {money(preview.amount)}</p></div>}
+      {error&&<p role="alert" className="text-danger text-sm">{error}</p>}
+      <div className="flex justify-end gap-2 border-t pt-4"><Button variant="secondary" disabled={busy} onClick={onClose}>{batch?'Close':'Cancel'}</Button><Button type="button" loading={busy} icon={batch?Download:undefined} onClick={()=>void(batch?download():prepare())}>{batch?'Download CSV':confirmation?'Confirm and continue':preview?'Create export':'Review export'}</Button></div>
+    </div>
+  </Modal>
+}
+
+function ExportHistory(){
+  const [page,setPage]=useState(0),[data,setData]=useState<{rows:FinancialExportBatch[];totalCount:number}|null>(null),[loading,setLoading]=useState(true),[error,setError]=useState<string|null>(null),[retry,setRetry]=useState(0)
+  useEffect(()=>{let cancelled=false;setLoading(true);setError(null);void readFinancialExportHistoryAction(page).then(result=>{if(cancelled)return;if(result.data)setData(result.data);else setError(result.error??'Unable to load history.');setLoading(false)}).catch(()=>{if(!cancelled){setError('Unable to load history.');setLoading(false)}});return()=>{cancelled=true}},[page,retry])
+  const columns:DataTableColumn<FinancialExportBatch>[]=[{key:'kind',label:'Export',render:r=>r.kind==='payroll'?'Payroll':'Client billing'},{key:'period',label:'Period',render:r=>rangeLabel(r.dateFrom,r.dateTo)},{key:'created',label:'Prepared',render:r=>new Date(r.createdAt).toLocaleString()},{key:'visits',label:'Visit changes',render:r=>r.itemCount},{key:'adjustments',label:'Adjustments',render:r=>r.adjustmentCount},{key:'amount',label:'Net amount',render:r=>money(r.amount)},{key:'download',label:'Download',render:r=><Button size="sm" variant="secondary" icon={Download} iconOnly aria-label={`Download ${r.kind} export ${r.dateFrom} to ${r.dateTo}`} onClick={()=>void downloadFile(`/api/financial-exports?batch=${r.id}`).catch(()=>toast.error('Unable to download. Try again.'))}/>}]
+  return <div className="space-y-3"><p className="text-sm text-gray-600">Re-download a batch to recover its original file. Confirm receipt with your payroll provider or accountant using the batch identifier before importing the same file again.</p><DataTable label="Export history" entityLabel="exports" rows={data?.rows??[]} columns={columns} getRowKey={row=>row.id} getRowLabel={row=>row.kind} pagination={{page,pageSize:25,totalCount:data?.totalCount??0,onPageChange:setPage}} loading={loading} error={error} onRefresh={()=>setRetry(previous=>previous+1)} emptyMessage="No financial exports have been prepared yet."/></div>
+}
 export function RateManagerModal({
   isOpen,
   onClose,

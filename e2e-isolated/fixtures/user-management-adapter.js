@@ -210,6 +210,7 @@ export function staffPage() {
     activeStaff: 119,
     expiringLicenses: 0,
     staffRoleNames: ['Caregiver', 'Nurse'],
+    canEditInformation: true,
     agencyId,
     totalCount: result.totalCount,
     page: result.page,
@@ -220,6 +221,25 @@ export function staffPage() {
     initialSortKey: input.sortKey,
     initialSortDir: input.sortDir,
   }
+}
+export async function getCaregiverSkillCatalogFromTaskRequirements() {
+  return { data: [], error: null }
+}
+export async function getCaregiverPayRateHistoryAction(id) {
+  return { data: state().caregivers.find(row => row.id === id)?.payRateHistory ?? [], error: null }
+}
+export async function getCaregiverSchedulesAction() {
+  return { data: [], error: null }
+}
+export async function getPatientNamesByIdsAction() { return [] }
+export async function saveCaregiverProfileAction(id, data) {
+  const caregiver = state().caregivers.find(row => row.id === id)
+  if (!caregiver) return { success: false, error: 'Synthetic caregiver unavailable' }
+  Object.assign(caregiver, data)
+  if (data.pay_rate_hourly) {
+    caregiver.payRateHistory = [{ id: uuid(9900), pay_rate: Number(data.pay_rate_hourly), unit_type: 'hour', service_type: null, effective_start: data.pay_rate_effective_date, effective_end: null }]
+  }
+  return { success: true }
 }
 async function change(kind, id, status) {
   state().mutations.push({ kind, id, status })
@@ -285,3 +305,17 @@ export async function setUserPassword() {
   return { error: null }
 }
 export async function signOut() {}
+
+const reportAmounts={actualHours:2,billableHours:2,regHours:2,otHours:0,holidayHours:0,weekendHours:0,regPay:40,otPay:0,holidayPay:0,weekendPay:0,mileageMiles:0,mileagePayAmount:0,payAmount:40,mileageBillAmount:0,billAmount:80}
+const reportVisit={...reportAmounts,id:uuid(9901),clientId:uuid(9902),caregiverId:uuid(9903),clientName:'Synthetic Client',caregiverName:'Synthetic Caregiver',employeeId:'EMP001',contractId:null,billingCodeId:null,serviceTypeLabel:'Companion Care',serviceType:'non_skilled',visitDate:'2026-12-21',startTime:'09:00',endTime:'11:00',payRate:20,payUnit:'hour',billRate:40,billUnit:'hour',legacyMileage:false,estimatedTiming:false}
+export const payrollReportPage={rows:[reportVisit],page:0,totalCount:1,totals:{...reportAmounts,visitCount:1,caregiverCount:1,clientCount:1,pendingCount:0,pendingWeekCount:0,incompleteCount:0,incompleteWeekCount:0,legacyMileageCount:0,estimatedTimingCount:0}}
+export async function getPayrollBillingReportRowsAction(query){
+  return {data:{...payrollReportPage,rows:query.view==='detail'?[reportVisit]:[{...reportAmounts,id:query.view==='payroll'?reportVisit.caregiverId:reportVisit.clientId,name:query.view==='payroll'?reportVisit.caregiverName:reportVisit.clientName,visitCount:1}]}}
+}
+export async function createFinancialExportAction(input){
+  return input.previewToken?{batch:{id:uuid(9980),kind:input.kind,dateFrom:input.dateFrom,dateTo:input.dateTo,createdAt:'2026-12-28T00:00:00Z',itemCount:1,adjustmentCount:0,amount:40}}:{preview:{token:'a'.repeat(64),itemCount:1,adjustmentCount:0,amount:40}}
+}
+export async function readFinancialExportHistoryAction(){return {data:{rows:[],totalCount:0}}}
+export async function getRateManagerDataAction(){return {payRows:[],billRows:[]}}
+export async function saveCaregiverPayRatesAction(){return {success:true}}
+export async function savePatientServiceContractBillRatesAction(){return {success:true}}

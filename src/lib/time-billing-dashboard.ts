@@ -80,7 +80,8 @@ async function selectTimeBillingPage(agencyId: string, query: Query) {
         coalesce(nullif(visit.mileage_miles, 'NaN'::numeric), 0) AS miles, approval.id AS approval_id,
         financial.id AS financial_id, entry.id AS entry_id,
         CASE WHEN financial.status = 'voided' THEN 'voided'
-          WHEN approval.approval_status = 'approved' THEN 'approved' ELSE 'pending' END AS status,
+          WHEN financial.status = 'pending' THEN 'pending'
+          WHEN financial.status = 'approved' OR approval.approval_status = 'approved' THEN 'approved' ELSE 'pending' END AS status,
         coalesce(nullif(financial.approved_actual_hours, 'NaN'::numeric), nullif(approval.approved_actual_hours, 'NaN'::numeric),
           nullif(entry.actual_hours, 'NaN'::numeric), ${scheduledHours}) AS actual_hours,
         coalesce(nullif(financial.approved_billable_hours, 'NaN'::numeric), nullif(approval.approved_billable_hours, 'NaN'::numeric),

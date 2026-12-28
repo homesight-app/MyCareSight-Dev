@@ -44,6 +44,7 @@ interface ViewStaffDetailsModalProps {
   licenses: StaffLicense[]
   canManageNotes?: boolean
   agencyId?: string
+  onEditInformation?: (currentPayRate: number | null) => void
 }
 
 export default function ViewStaffDetailsModal({
@@ -53,6 +54,7 @@ export default function ViewStaffDetailsModal({
   licenses,
   canManageNotes,
   agencyId,
+  onEditInformation,
 }: ViewStaffDetailsModalProps) {
   const [documentsBusy, setDocumentsBusy] = useState(false)
 
@@ -76,6 +78,8 @@ export default function ViewStaffDetailsModal({
         onDocumentsBusyChange={setDocumentsBusy}
         canManageNotes={canManageNotes}
         agencyId={agencyId}
+        onEditInformation={onEditInformation}
+        editInformationDisabled={documentsBusy}
       />
     </ModalWrapper>
   )

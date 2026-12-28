@@ -36,13 +36,11 @@ test.beforeAll(async () => {
   )
   fs.writeFileSync(
     entry,
-    `import React,{useEffect,useState} from 'react';import {createRoot} from 'react-dom/client';import {Toaster} from 'sonner';import AgencyKeyStaffSection from '@/components/AgencyKeyStaffSection';import AgencyPeopleTab from '@/components/AgencyPeopleTab';import AgencyCaregiversTab from '@/components/AgencyCaregiversTab';import StaffManagementClient from '@/components/StaffManagementClient';import {agencyId,staffPage,organizationPerson} from ${JSON.stringify(adapter.replaceAll('\\', '/'))};
-    function App(){const[,update]=useState(0);useEffect(()=>{const run=()=>update(value=>value+1);window.addEventListener('table-route',run);window.addEventListener('popstate',run);return()=>{window.removeEventListener('table-route',run);window.removeEventListener('popstate',run)}},[]);const view=new URLSearchParams(location.search).get('view');return <main className="p-4 sm:p-6 min-w-0"><Toaster/><h1 className="text-xl font-semibold mb-4">Synthetic User Management</h1>{view==='organization'?<AgencyKeyStaffSection agencyId={agencyId} keyStaff={[organizationPerson]}/>:view==='staff'?<StaffManagementClient {...staffPage()}/>:view==='admin'?<AgencyCaregiversTab agencyId={agencyId}/>:<AgencyPeopleTab agencyId={agencyId}/>}</main>};createRoot(document.getElementById('root')).render(<App/>);`
+    `import React,{useEffect,useState} from 'react';import {createRoot} from 'react-dom/client';import {Toaster} from 'sonner';import AgencyKeyStaffSection from '@/components/AgencyKeyStaffSection';import AgencyPeopleTab from '@/components/AgencyPeopleTab';import AgencyCaregiversTab from '@/components/AgencyCaregiversTab';import StaffManagementClient from '@/components/StaffManagementClient';import PayrollBillingReportContent from '@/components/PayrollBillingReportContent';import {agencyId,staffPage,organizationPerson,payrollReportPage} from ${JSON.stringify(adapter.replaceAll('\\', '/'))};
+    function App(){const[,update]=useState(0);useEffect(()=>{const run=()=>update(value=>value+1);window.addEventListener('table-route',run);window.addEventListener('popstate',run);return()=>{window.removeEventListener('table-route',run);window.removeEventListener('popstate',run)}},[]);const view=new URLSearchParams(location.search).get('view');return <main className="p-4 sm:p-6 min-w-0"><Toaster/>{view==='payroll'?<PayrollBillingReportContent initialData={payrollReportPage} initialDateFrom="2026-12-20" initialDateTo="2026-12-26"/>:<><h1 className="text-xl font-semibold mb-4">Synthetic User Management</h1>{view==='organization'?<AgencyKeyStaffSection agencyId={agencyId} keyStaff={[organizationPerson]}/>:view==='staff'?<StaffManagementClient {...staffPage()}/>:view==='admin'?<AgencyCaregiversTab agencyId={agencyId}/>:<AgencyPeopleTab agencyId={agencyId}/>}</>}</main>};createRoot(document.getElementById('root')).render(<App/>);`
   )
   const labels: Record<string, string> = {
     AddStaffMemberModal: 'Add caregiver',
-    ViewStaffDetailsModal: 'Caregiver profile',
-    EditStaffModal: 'Edit information',
     EditCaregiverSkillsModal: 'Edit skills',
     ManageLicensesModal: 'Manage certifications',
     ManageCaregiverDocumentsModal: 'Manage documents',
@@ -56,6 +54,8 @@ test.beforeAll(async () => {
       `import React from 'react';import Modal from '@/components/Modal';export default function Dialog(props){return <Modal isOpen={props.isOpen} onClose={props.onClose} title=${JSON.stringify(label)}><p>Synthetic dialog fixture</p></Modal>}`
     )
   }
+  const profilePanels = path.join(directory, 'profile-panels.tsx')
+  fs.writeFileSync(profilePanels, 'export function CaregiverDocumentsPanel(){return null} export default function InternalNotesPanel(){return null}')
   await new Promise<void>((resolve, reject) => {
     const compiler = webpack({
       mode: 'development',
@@ -74,6 +74,11 @@ test.beforeAll(async () => {
           '@/app/actions/user-email-change$': adapter,
           '@/app/actions/users$': adapter,
           '@/app/actions/auth$': adapter,
+          '@/app/actions/query-bridge$': adapter,
+          '@/app/actions/caregiver-profile$': adapter,
+          '@/app/actions/caregiver-pay-rates$': adapter,
+          '@/app/actions/patients$': adapter,
+          '@/app/actions/payroll-billing-report$': adapter,
           'next/navigation$': adapter,
           'next/link$': adapter,
           'next-auth/react$': adapter,
@@ -98,10 +103,10 @@ test.beforeAll(async () => {
           }),
         }),
         new webpack.NormalModuleReplacementPlugin(
-          /(?:\.\/|@\/components\/)(AddStaffMemberModal|ViewStaffDetailsModal|EditStaffModal|EditCaregiverSkillsModal|ManageLicensesModal|ManageCaregiverDocumentsModal)$/,
+          /(?:\.\/|@\/components\/)(AddStaffMemberModal|EditCaregiverSkillsModal|ManageLicensesModal|ManageCaregiverDocumentsModal|CaregiverDocumentsPanel|InternalNotesPanel)$/,
           (request) => {
             const name = request.request.split('/').at(-1)!
-            request.request = stubs[name]
+            request.request = stubs[name] ?? profilePanels
           }
         ),
       ],
@@ -146,7 +151,7 @@ async function open(page: Page, view = 'people') {
   await page.addScriptTag({ content: bundle })
   await expect(
     page.getByText(
-      view === 'organization' ? 'Synthetic Licensed Person' : ['people','contact'].includes(view) ? 'Synthetic Person 000' : 'Synthetic Caregiver 000',
+      view === 'payroll' ? 'Payroll & Billing Report' : view === 'organization' ? 'Synthetic Licensed Person' : ['people','contact'].includes(view) ? 'Synthetic Person 000' : 'Synthetic Caregiver 000',
       { exact: true }
     )
   ).toBeVisible()
@@ -170,6 +175,24 @@ test('Organization role save confirms shared person preservation and retains the
   await expect.poll(()=>page.evaluate(()=>(window as any).tableReview.saves.length)).toBe(2)
   expect(await page.evaluate(()=>(window as any).tableReview.saves[1].existingPersonId))
     .toBe('65000000-0000-4000-8000-000000009000')
+})
+
+test('payroll report preview and financial details work on desktop and narrow viewport',async({page})=>{
+  await open(page,'payroll')
+  await page.getByRole('button',{name:/Open Synthetic Client/}).focus()
+  await page.keyboard.press('Enter')
+  await expect(page.getByRole('heading',{name:'Visit financial details'})).toBeVisible()
+  await page.keyboard.press('Escape')
+  await page.getByRole('tab',{name:'Payroll Summary'}).click()
+  await expect(page.getByRole('button',{name:'Prepare payroll export'})).toBeVisible()
+  await page.screenshot({path:path.resolve('node_modules/.cache/payroll-report-desktop.png')})
+  await page.setViewportSize({width:390,height:844})
+  await page.getByRole('button',{name:'Prepare payroll export'}).click()
+  await page.getByRole('button',{name:'Review export'}).click()
+  await expect(page.getByText('Review export totals')).toBeVisible()
+  await page.screenshot({path:path.resolve('node_modules/.cache/payroll-report-preview-narrow.png')})
+  await page.getByRole('button',{name:'Create export'}).click()
+  await expect(page.getByRole('button',{name:'Download CSV'})).toBeVisible()
 })
 test('visual review of all three table toolbars and narrow layouts', async ({
   page,
@@ -330,7 +353,7 @@ test('agency caregiver rows retain profile and document actions with one Add but
     .focus()
   await page.keyboard.press('Enter')
   await expect(
-    page.getByRole('heading', { name: 'Caregiver profile', exact: true })
+    page.getByRole('heading', { name: /Caregiver Profile.*Synthetic Caregiver 000/ })
   ).toBeVisible()
   await page.keyboard.press('Escape')
   await page
@@ -343,8 +366,31 @@ test('agency caregiver rows retain profile and document actions with one Add but
     page.getByRole('heading', { name: 'Manage documents', exact: true })
   ).toBeVisible()
   await expect(
-    page.getByRole('heading', { name: 'Caregiver profile', exact: true })
+    page.getByRole('heading', { name: /Caregiver Profile.*Synthetic Caregiver 000/ })
   ).toHaveCount(0)
+})
+
+test('caregiver profile edit returns to the same record and works at narrow widths', async ({ page }) => {
+  await open(page, 'staff')
+  await page.getByRole('button', { name: 'View Synthetic Caregiver 000' }).click()
+  const editAction = page.getByRole('button', { name: 'Edit Information', exact: true })
+  await expect(editAction).toBeVisible()
+  await page.screenshot({ path: path.resolve('node_modules/.cache/caregiver-profile-edit.png') })
+  await editAction.focus()
+  await page.keyboard.press('Enter')
+  await expect(page.getByRole('heading', { name: 'Edit Caregiver', exact: true })).toBeVisible()
+  await expect(page.getByLabel('First Name')).toHaveValue('Synthetic')
+  await page.keyboard.press('Escape')
+  await expect(editAction).toBeVisible()
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect(editAction).toBeVisible()
+  await editAction.click()
+  await page.getByLabel('First Name').fill('Updated')
+  await page.getByLabel('Hourly pay').fill('25.50')
+  await page.getByRole('button', { name: 'Update Caregiver' }).click()
+  await expect(page.getByRole('heading', { name: /Caregiver Profile.*Updated Caregiver 000/ })).toBeVisible()
+  await expect(page.getByText('$25.50/hr', { exact: true })).toBeVisible()
+  await page.screenshot({ path: path.resolve('node_modules/.cache/caregiver-profile-edit-narrow.png') })
 })
 
 test('archived contact without a login remains visible in Inactive with the correct badge and no provisioning action',async({page})=>{

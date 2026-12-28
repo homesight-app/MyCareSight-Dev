@@ -52,7 +52,7 @@ interface EditStaffModalProps {
   staff: StaffMember
   /** When set (e.g. from agency page), role dropdown uses these names from `caregiver_roles`. */
   staffRoleNames?: string[]
-  onSuccess?: () => void
+  onSuccess?: (saved: CaregiverEditInput) => void
 }
 
 function defaultPayRateEffectiveDate(): string {
@@ -60,8 +60,8 @@ function defaultPayRateEffectiveDate(): string {
 }
 
 function initialPayRateField(staff: StaffMember): string {
-  if (staff.currentPayRate !== undefined && staff.currentPayRate !== null && Number.isFinite(staff.currentPayRate)) {
-    return String(staff.currentPayRate)
+  if (staff.currentPayRate !== undefined) {
+    return staff.currentPayRate !== null && Number.isFinite(staff.currentPayRate) ? String(staff.currentPayRate) : ''
   }
   if (staff.pay_rate !== null && staff.pay_rate !== undefined && staff.pay_rate !== '') {
     return typeof staff.pay_rate === 'number' ? staff.pay_rate.toFixed(2) : String(staff.pay_rate)
@@ -91,7 +91,7 @@ export default function EditStaffModal({
   const {
     register,
     handleSubmit,
-    formState: { errors },
+    formState: { errors, dirtyFields },
     reset,
     setError,
   } = useForm<CaregiverEditInput>({
@@ -133,7 +133,12 @@ export default function EditStaffModal({
   const onSubmit = async (data: CaregiverEditInput) => {
     setIsLoading(true)
     try {
-      const result = await saveCaregiverProfileAction(staff.id, data)
+      // General profile edits must not accidentally create a new hourly rate.
+      const rateEdited = dirtyFields.pay_rate_hourly || dirtyFields.pay_rate_effective_date
+      const result = await saveCaregiverProfileAction(staff.id, {
+        ...data,
+        pay_rate_hourly: rateEdited ? data.pay_rate_hourly : undefined,
+      })
       if (!result.success) {
         for (const [field, messages] of Object.entries(result.fieldErrors ?? {})) {
           setError(field as keyof CaregiverEditInput, { message: messages[0] })
@@ -145,7 +150,7 @@ export default function EditStaffModal({
       reset()
       onClose()
       router.refresh()
-      onSuccess?.()
+      onSuccess?.(data)
     } catch {
       toast.error('Unable to update caregiver')
     } finally {

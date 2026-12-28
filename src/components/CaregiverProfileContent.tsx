@@ -1,6 +1,6 @@
 'use client'
 
-import { CalendarDays, Key, MapPin } from 'lucide-react'
+import { CalendarDays, Key, MapPin, Pencil } from 'lucide-react'
 import { ArrowLeft } from 'lucide-react'
 import Link from 'next/link'
 import { useEffect, useMemo, useState } from 'react'
@@ -18,6 +18,7 @@ import InternalNotesPanel from './InternalNotesPanel'
 import { patientFullName } from '@/lib/patient-name'
 import Tabs from '@/components/ui/Tabs'
 import Badge, { type BadgeColor } from '@/components/ui/Badge'
+import Button from '@/components/ui/PrimaryButton'
 import { formatVisitTime } from '@/lib/visit-time-display'
 
 interface StaffMember {
@@ -59,6 +60,8 @@ export default function CaregiverProfileContent({
   onDocumentsBusyChange,
   canManageNotes = false,
   agencyId,
+  onEditInformation,
+  editInformationDisabled = false,
 }: {
   staff: StaffMember
   licenses: StaffLicense[]
@@ -71,6 +74,8 @@ export default function CaregiverProfileContent({
   onDocumentsBusyChange?: (busy: boolean) => void
   canManageNotes?: boolean
   agencyId?: string
+  onEditInformation?: (currentPayRate: number | null) => void
+  editInformationDisabled?: boolean
 }) {
   const todayYmd = new Date().toISOString().slice(0, 10)
   const [activeTab, setActiveTab] = useState<TabId>('overview')
@@ -86,7 +91,20 @@ export default function CaregiverProfileContent({
   const homeAddressLine = [staff.address, stateZip].filter(Boolean).join(', ')
 
   const skills = staff.skills ?? []
+  const [payRateHistory, setPayRateHistory] = useState<CaregiverPayRateHistoryRow[]>([])
+  const [payRateHistoryLoadedFor, setPayRateHistoryLoadedFor] = useState<string | null>(null)
+  const [isPayRateHistoryLoading, setIsPayRateHistoryLoading] = useState(false)
+  // The profile may return after editing a rate even if the caregiver no longer
+  // appears on the current directory page. Use its authorized history response.
+  const effectiveRates = payRateHistoryLoadedFor === staff.id
+    ? payRateHistory.filter(rate => rate.effective_start <= todayYmd && (!rate.effective_end || rate.effective_end > todayYmd))
+    : []
+  const currentRate = effectiveRates.find(rate => rate.service_type == null) ?? effectiveRates[0]
+  const editableHourlyRate = effectiveRates.find(rate => rate.service_type == null && (rate.unit_type === 'hour' || rate.unit_type == null))
   const displayPayRate: number | null = (() => {
+    if (payRateHistoryLoadedFor === staff.id) {
+      return currentRate?.pay_rate != null && Number.isFinite(Number(currentRate.pay_rate)) ? Number(currentRate.pay_rate) : null
+    }
     if (currentPayRateProp !== undefined) {
       return currentPayRateProp !== null && Number.isFinite(currentPayRateProp) ? currentPayRateProp : null
     }
@@ -96,10 +114,11 @@ export default function CaregiverProfileContent({
     }
     return null
   })()
+  const editPayRate = payRateHistoryLoadedFor === staff.id
+    ? editableHourlyRate?.pay_rate != null && Number.isFinite(Number(editableHourlyRate.pay_rate)) ? Number(editableHourlyRate.pay_rate) : null
+    : displayPayRate
 
   const [skillCatalog, setSkillCatalog] = useState<{ type: string; name: string }[]>([])
-  const [payRateHistory, setPayRateHistory] = useState<CaregiverPayRateHistoryRow[]>([])
-  const [isPayRateHistoryLoading, setIsPayRateHistoryLoading] = useState(false)
   const [caregiverSchedules, setCaregiverSchedules] = useState<CaregiverScheduleRow[]>([])
   const [patientNameById, setPatientNameById] = useState<Record<string, string>>({})
   const [isSchedulesLoading, setIsSchedulesLoading] = useState(false)
@@ -134,10 +153,19 @@ export default function CaregiverProfileContent({
     let cancelled = false
     const run = async () => {
       setIsPayRateHistoryLoading(true)
-      const { data } = await getCaregiverPayRateHistoryAction(staff.id)
-      if (cancelled) return
-      setPayRateHistory(data ?? [])
-      setIsPayRateHistoryLoading(false)
+      try {
+        const { data, error } = await getCaregiverPayRateHistoryAction(staff.id)
+        if (cancelled) return
+        setPayRateHistory(data ?? [])
+        setPayRateHistoryLoadedFor(error ? null : staff.id)
+      } catch {
+        if (!cancelled) {
+          setPayRateHistory([])
+          setPayRateHistoryLoadedFor(null)
+        }
+      } finally {
+        if (!cancelled) setIsPayRateHistoryLoading(false)
+      }
     }
     run()
     return () => { cancelled = true }
@@ -230,18 +258,22 @@ export default function CaregiverProfileContent({
       ) : null}
 
       {/* Caregiver name header */}
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-xl font-bold text-gray-900">{`${staff.first_name} ${staff.last_name}`}</h2>
           <p className="text-sm text-gray-500 mt-0.5">{staff.role}</p>
         </div>
-        <span
-          className={`inline-flex rounded-full px-3 py-1 text-xs font-semibold ${
-            staff.status === 'active' ? 'bg-emerald-100 text-emerald-700' : 'bg-gray-100 text-gray-600'
-          }`}
-        >
-          {staff.status}
-        </span>
+        <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
+          {onEditInformation && <Button type="button" variant="secondary" size="sm" icon={Pencil}
+            disabled={editInformationDisabled} onClick={() => onEditInformation(editPayRate)}>Edit Information</Button>}
+          <span
+            className={`inline-flex rounded-full px-3 py-1 text-xs font-semibold ${
+              staff.status === 'active' ? 'bg-emerald-100 text-emerald-700' : 'bg-gray-100 text-gray-600'
+            }`}
+          >
+            {staff.status}
+          </span>
+        </div>
       </div>
 
       {/* Tab navigation */}
@@ -267,7 +299,7 @@ export default function CaregiverProfileContent({
             <div>
               <div className="text-sm font-semibold text-gray-700 mb-1">Pay Rate</div>
               <div className="bg-gray-50 rounded-lg px-4 py-2 text-sm font-medium text-gray-900">
-                {displayPayRate !== null && Number.isFinite(displayPayRate) ? `$${displayPayRate.toFixed(2)}/hr` : '$--'}
+                {displayPayRate !== null && Number.isFinite(displayPayRate) ? `$${displayPayRate.toFixed(2)}${formatUnitTypeLabel(currentRate?.unit_type)}` : '$--'}
               </div>
             </div>
             <div>

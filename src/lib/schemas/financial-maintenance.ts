@@ -28,7 +28,7 @@ export const visitMileageSchema = z.object({
   mileageMiles: twoDecimalNonnegative('Mileage', 100_000).nullable(),
 }).strict()
 
-const dateOnly = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD')
+const dateOnly = z.iso.date()
 export const financialReportRangeSchema = z.object({
   dateFrom: dateOnly,
   dateTo: dateOnly,
@@ -44,3 +44,24 @@ export const financialReportRangeSchema = z.object({
 
 export type BillRateBatchInput = z.input<typeof billRateBatchSchema>
 export type VisitMileageInput = z.input<typeof visitMileageSchema>
+
+export const payrollReportQuerySchema = financialReportRangeSchema.safeExtend({
+  view: z.enum(['detail', 'payroll', 'billing']).default('detail'),
+  search: z.string().trim().max(200).default(''),
+  page: z.number().int().min(0).max(100000).default(0),
+  sort: z.enum(['date', 'name', 'hours', 'billable', 'pay', 'bill']).default('date'),
+  direction: z.enum(['asc', 'desc']).default('asc'),
+  subjectId: z.uuid().optional(),
+  subjectType: z.enum(['client','caregiver']).optional(),
+})
+
+export const financialExportSchema = financialReportRangeSchema.safeExtend({
+  kind: z.enum(['payroll', 'billing']),
+  acknowledgeLegacy: z.boolean().default(false),
+  acknowledgeAdjustments: z.boolean().default(false),
+  acknowledgePending: z.boolean().default(false),
+  requestId: z.uuid(),
+  previewToken: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+})
+
+export type PayrollReportQuery = z.output<typeof payrollReportQuerySchema>

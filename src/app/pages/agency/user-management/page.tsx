@@ -144,6 +144,7 @@ export default async function UserManagementPage({
           staffWithExpiringLicenses={staffWithExpiringLicenses}
           staffRoleNames={staffRoleNames}
           canManageNotes={canManageNotes}
+          canEditInformation={canManageNotes}
           agencyId={agencyId}
           totalCount={staffResult.count}
           page={page}

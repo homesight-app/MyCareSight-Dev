@@ -73,6 +73,9 @@ export async function saveVisitMileage(input: VisitMileageInput): Promise<Financ
         SELECT id,mileage_miles FROM public.scheduled_visits
         WHERE id=${parsed.data.scheduledVisitId}::uuid AND agency_id=${actor.agencyId}::uuid FOR UPDATE`
       if (!visit) throw new MaintenanceError('Visit not found in your agency.')
+      const [locked] = await sql`SELECT 1 FROM public.visit_financials WHERE scheduled_visit_id=${visit.id}::uuid
+        AND agency_id=${actor.agencyId}::uuid AND status IN ('approved','voided') LIMIT 1`
+      if (locked) throw new MaintenanceError('Review or correct the financial decision before changing mileage.')
       const previous = visit.mileage_miles == null ? null : Number(visit.mileage_miles)
       if (previous === parsed.data.mileageMiles) return
       await sql`UPDATE public.scheduled_visits SET mileage_miles=${parsed.data.mileageMiles},updated_at=now()

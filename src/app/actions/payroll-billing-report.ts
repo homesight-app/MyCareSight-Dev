@@ -6,35 +6,36 @@ import { requireCaregiverPayRates } from '@/lib/repositories/caregiver-pay-rates
 import { withCareOperationsManager } from '@/lib/repositories/visit-financial-reads'
 import { savePatientServiceContractBillRates } from '@/lib/repositories/financial-maintenance'
 import { appendCaregiverPayRateAction } from '@/app/actions/caregiver-pay-rates'
-import { fetchPayrollBillingReportRows, type PayrollBillingDetailRow } from '@/lib/payroll-billing-report'
+import { fetchPayrollReportPage } from '@/lib/payroll-billing-report'
+import { createFinancialExport, readFinancialExportHistory, withPayrollReportManager } from '@/lib/repositories/financial-exports'
+import type { PayrollReportPage } from '@/lib/payroll-report-types'
 import type { PatientServiceContractRow } from '@/lib/supabase/query/patient-service-contracts'
 import {
   patientServiceContractOverlapsDate,
   WEEKLY_HOURS_CONTRACT_TYPE,
 } from '@/lib/patient-service-contract-effective'
 import { patientFullName } from '@/lib/patient-name'
-import { billRateBatchSchema, financialReportRangeSchema, type BillRateBatchInput } from '@/lib/schemas/financial-maintenance'
+import { billRateBatchSchema, payrollReportQuerySchema, type BillRateBatchInput } from '@/lib/schemas/financial-maintenance'
 
 const REPORT_PATH = '/pages/agency/reports/payroll-billing'
 
-export async function getPayrollBillingReportRowsAction(
-  dateFrom: string,
-  dateTo: string
-): Promise<{ rows: PayrollBillingDetailRow[]; error?: string }> {
-  const parsed = financialReportRangeSchema.safeParse({ dateFrom, dateTo })
-  if (!parsed.success) return { rows: [], error: parsed.error.issues[0]?.message ?? 'Invalid date range.' }
+export async function getPayrollBillingReportRowsAction(input: unknown): Promise<{ data: PayrollReportPage | null; error?: string }> {
+  const parsed = payrollReportQuerySchema.safeParse(input)
+  if (!parsed.success) return { data: null, error: parsed.error.issues[0]?.message ?? 'Invalid report filters.' }
   try {
-    return await withCareOperationsManager(async actor => {
-      const result = await fetchPayrollBillingReportRows({ agencyId: actor.agencyId, ...parsed.data })
-      if (result.error) return result
+    return await withPayrollReportManager(async actor => {
+      const result = await fetchPayrollReportPage(actor.agencyId, parsed.data)
       await sql`INSERT INTO public.audit_log(agency_id,table_name,record_id,action,performed_by_user_id,details)
         VALUES(${actor.agencyId}::uuid,'scheduled_visits',NULL,'READ',${actor.id}::uuid,
           ${JSON.stringify({ operation: 'payroll_billing_report', date_from: parsed.data.dateFrom,
-            date_to: parsed.data.dateTo, result_count: result.rows.length })}::jsonb)`
-      return result
+            date_to: parsed.data.dateTo, view:parsed.data.view, result_count: result.rows.length })}::jsonb)`
+      return {data:result}
     })
-  } catch { return { rows: [], error: 'Unable to load the report.' } }
+  } catch { return { data: null, error: 'Unable to load the report.' } }
 }
+
+export async function createFinancialExportAction(input: unknown) { return createFinancialExport(input) }
+export async function readFinancialExportHistoryAction(page: unknown) { return readFinancialExportHistory(page) }
 
 export type RateManagerPayRow = {
   id: string

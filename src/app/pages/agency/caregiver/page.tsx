@@ -150,6 +150,7 @@ export default async function StaffPage({
         staffWithExpiringLicenses={staffWithExpiringLicenses}
         staffRoleNames={staffRoleNames}
         canManageNotes={canManageNotes}
+        canEditInformation={canManageNotes}
         agencyId={agencyId ?? undefined}
         totalCount={staffResult.count}
         page={page}

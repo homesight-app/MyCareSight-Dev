@@ -48,6 +48,19 @@ test('profile and pay fields are sent through one combined server action',async 
   expect(saveCaregiverProfileAction).toHaveBeenCalledTimes(1)
 })
 
+test('editing general information does not submit an unchanged rate',async()=>{
+  jest.mocked(saveCaregiverProfileAction).mockResolvedValue({success:true})
+  render(<EditStaffModal isOpen onClose={jest.fn()} staff={staff}/>)
+  fireEvent.change(screen.getByLabelText(/First Name/),{target:{value:'Updated'}})
+  fireEvent.click(screen.getByRole('button',{name:'Update Caregiver'}))
+  await waitFor(()=>expect(saveCaregiverProfileAction).toHaveBeenCalledWith(staff.id,expect.objectContaining({first_name:'Updated',pay_rate_hourly:undefined})))
+})
+
+test('an explicitly missing effective hourly rate does not fall back to a legacy value',()=>{
+  render(<EditStaffModal isOpen onClose={jest.fn()} staff={{...staff,currentPayRate:null,pay_rate:99}}/>)
+  expect(screen.getByLabelText('Hourly pay')).toHaveValue(null)
+})
+
 
 test('rate manager submits only changed rows, preserves units, and maps batch errors to the correct field',async ()=>{
   jest.mocked(getRateManagerDataAction).mockResolvedValue({payRows:[

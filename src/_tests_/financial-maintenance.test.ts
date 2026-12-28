@@ -66,6 +66,7 @@ beforeEach(async () => {
     CREATE TABLE plan_capabilities(plan_id uuid,capability_key text);
     CREATE TABLE patient_service_contracts(id uuid PRIMARY KEY,agency_id uuid,bill_rate numeric,updated_at timestamptz DEFAULT now());
     CREATE TABLE scheduled_visits(id uuid PRIMARY KEY,agency_id uuid,mileage_miles numeric,updated_at timestamptz DEFAULT now());
+    CREATE TABLE visit_financials(scheduled_visit_id uuid,agency_id uuid,status text);
     CREATE TABLE audit_log(id uuid DEFAULT gen_random_uuid(),agency_id uuid,table_name text,record_id uuid,
       action text,performed_by_user_id uuid,details jsonb);
     INSERT INTO feature_plans VALUES('${id(50)}');
@@ -119,4 +120,9 @@ test('inactive membership denies maintenance even when session profile claims an
   await db.exec("UPDATE user_agency_roles SET status='invited'")
   expect((await savePatientServiceContractBillRates({rates:[{contractId:CONTRACT_ONE,billRate:41}]})).success).toBe(false)
   expect((await saveVisitMileage({scheduledVisitId:VISIT,mileageMiles:10})).success).toBe(false)
+})
+
+test('approved mileage cannot be changed outside the financial review workflow', async () => {
+  await db.query('INSERT INTO visit_financials VALUES($1,$2,\'approved\')',[VISIT,AGENCY])
+  expect((await saveVisitMileage({scheduledVisitId:VISIT,mileageMiles:10})).error).toMatch(/financial decision/i)
 })

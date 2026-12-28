@@ -713,6 +713,19 @@
         "production",
         "environment-base"
       ]
+    },
+    {
+      "id": "074",
+      "name": "financial-export-history",
+      "file": "074-financial-export-history.sql",
+      "verifier": "074-verify-financial-export-history.sql",
+      "checksumSha256": "a2e793fd2815215d097bae58a09a3b0008cdfbbdc75bfae99617a492166cc154",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": []
+      },
+      "environments": ["development", "uat", "production-staging", "production", "environment-base"]
     }
   ]
 }

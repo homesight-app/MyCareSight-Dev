@@ -150,6 +150,7 @@ export function resolvePayrollBillingState(
   const financial = String(financialStatus ?? '').toLowerCase().trim()
   const approval = String(approvalStatus ?? '').toLowerCase().trim()
   if (financial === 'voided') return 'voided'
+  if (financial === 'pending') return 'pending'
   if (financial === 'approved' || approval === 'approved') return 'approved'
   return 'pending'
 }

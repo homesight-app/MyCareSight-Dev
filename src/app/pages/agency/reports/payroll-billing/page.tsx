@@ -26,11 +26,11 @@ export default async function PayrollBillingReportPage() {
   }
 
   const { from, to } = defaultDateRange()
-  const { rows, error } = await getPayrollBillingReportRowsAction(from, to)
+  const { data, error } = await getPayrollBillingReportRowsAction({dateFrom:from,dateTo:to,view:'detail'})
 
   return (
     <PayrollBillingReportContent
-      initialRows={rows}
+      initialData={data}
       initialDateFrom={from}
       initialDateTo={to}
       loadError={error}

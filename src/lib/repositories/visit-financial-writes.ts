@@ -9,7 +9,7 @@ import { timeBillingDecisionSchema, timeBillingApprovalDetailsSchema, type TimeB
 import { assertAgencyCapability } from '@/lib/feature-access'
 
 type Manager = { id:string; role:'company_owner'|'care_coordinator'; agencyId:string }
-type Visit = { id:string; agency_id:string; patient_id:string; caregiver_member_id:string|null; visit_date:string; contract_date:string; status:string; contract_id:string|null; service_type:string|null }
+type Visit = { id:string; agency_id:string; patient_id:string; caregiver_member_id:string|null; visit_date:string; contract_date:string; service_timezone:string; pay_date:string; status:string; contract_id:string|null; service_type:string|null; mileage_miles:number|null }
 type TimeEntry = { id:string; actual_hours:number|null; billable_hours:number|null }
 type Approval = { id:string; pay_rate:number|null; bill_rate:number|null }
 type Financial = {
@@ -17,7 +17,7 @@ type Financial = {
   pay_rate:number; pay_unit_type:string; pay_amount:number; bill_rate:number; bill_unit_type:string; bill_amount:number
   approved_actual_hours:number|null; approved_billable_hours:number|null; service_type:string|null
 }
-type Contract = { id:string; billing_code_id:string|null; bill_rate:number|null; bill_unit_type:string; contract_name:string|null; effective_date:string; end_date:string|null }
+type Contract = { id:string; billing_code_id:string|null; bill_rate:number|null; bill_unit_type:string; contract_name:string|null; effective_date:string; end_date:string|null; bill_mileage:boolean|null; mileage_bill_rate_per_mile:number|null }
 
 export type TimeBillingApprovalDetails = {
   kind: 'caregiver' | 'client'
@@ -62,7 +62,9 @@ async function currentManager<T>(run:(actor:Manager)=>Promise<T>):Promise<T>{
 async function loadVisit(actor:Manager,id:string,lock:boolean):Promise<Visit>{
   const timeZone=Intl.DateTimeFormat().resolvedOptions().timeZone
   const [visit]=await sql<Visit[]>`SELECT id,agency_id,patient_id,caregiver_member_id,visit_date::text,
-    (((visit_date+coalesce(scheduled_start_time,'00:00'::time)) AT TIME ZONE 'UTC' AT TIME ZONE ${timeZone})::date)::text AS contract_date,status,contract_id,service_type
+    (((visit_date+coalesce(scheduled_start_time,'00:00'::time)) AT TIME ZONE 'UTC' AT TIME ZONE coalesce(visit_timezone,${timeZone}))::date)::text AS contract_date,
+    coalesce(visit_timezone,${timeZone}) AS service_timezone,
+    coalesce(((visit_date+coalesce(scheduled_start_time,'00:00'::time)) AT TIME ZONE 'UTC' AT TIME ZONE visit_timezone)::date,visit_date)::text AS pay_date,status,contract_id,service_type,mileage_miles
     FROM public.scheduled_visits WHERE id=${id}::uuid AND agency_id=${actor.agencyId}::uuid ${lock ? sql`FOR UPDATE` : sql``}`
   if(!visit) throw new AccessError('Visit not found.')
   if(visit.status!=='completed') throw new AccessError('Complete the visit before reviewing its time and billing.')
@@ -86,8 +88,8 @@ async function payRate(visit:Visit,serviceType:string){
   const rows=await sql<CaregiverPayRateRow[]>`SELECT caregiver_member_id,pay_rate,unit_type,service_type,
     effective_start::text,effective_end::text FROM public.caregiver_pay_rates
     WHERE agency_id=${visit.agency_id}::uuid AND caregiver_member_id=${visit.caregiver_member_id}::uuid
-      AND effective_start<=${visit.visit_date}::date AND (effective_end IS NULL OR effective_end>${visit.visit_date}::date)`
-  const selected=pickCaregiverPayRateForVisit(visit.caregiver_member_id!,serviceType,visit.visit_date,rows)
+      AND effective_start<=${visit.pay_date}::date AND (effective_end IS NULL OR effective_end>${visit.pay_date}::date)`
+  const selected=pickCaregiverPayRateForVisit(visit.caregiver_member_id!,serviceType,visit.pay_date,rows)
   return selected ? {...selected,rate:Number(selected.pay_rate ?? 0)} : null
 }
 
@@ -96,7 +98,7 @@ async function billContract(visit:Visit,serviceType:string,previousContractId:st
   if(visit.contract_id&&previousContractId&&visit.contract_id!==previousContractId){
     throw new AccessError('The visit and financial contract links disagree. Review the visit before approval.')
   }
-  const rows=await sql<Contract[]>`SELECT id,billing_code_id,bill_rate,bill_unit_type,contract_name,effective_date::text,end_date::text
+  const rows=await sql<Contract[]>`SELECT id,billing_code_id,bill_rate,bill_unit_type,contract_name,effective_date::text,end_date::text,bill_mileage,mileage_bill_rate_per_mile
     FROM public.patient_service_contracts
     WHERE agency_id=${visit.agency_id}::uuid AND patient_id=${visit.patient_id}::uuid
       AND service_type=${serviceType} AND contract_type<>'weekly_hours' AND status<>'inactive'
@@ -140,7 +142,7 @@ export async function readTimeBillingApprovalDetails(input: unknown): Promise<{d
       const status=resolvePayrollBillingState(saved?.status,saved?.approval_status)
       const serviceType=(status==='pending'?visit.service_type:saved?.service_type??visit.service_type)??'non_skilled'
       const details:TimeBillingApprovalDetails={kind,subjectId,visitDate:visit.visit_date,
-        effectiveOn:kind==='caregiver'?visit.visit_date:visit.contract_date,serviceType,status,
+        effectiveOn:kind==='caregiver'?visit.pay_date:visit.contract_date,serviceType,status,
         rate:null,unit:null,amount:null,effectiveStart:null,effectiveEnd:null,rateServiceType:null,
         contractId:null,contractName:null,issue:null}
       if(status!=='pending') {
@@ -249,6 +251,20 @@ export async function decideTimeBillingVisit(input:TimeBillingDecisionInput):Pro
         const billUnit=contract.bill_unit_type
         const payAmount=round2(calcAmount(data.actualHours,Number(frozenPay),payUnit))
         const billAmount=round2(calcAmount(data.billableHours,Number(frozenBill),billUnit))
+        const [config]=await sql<{mileage_reimbursement_enabled:boolean;mileage_reimbursement_start_date:string|null;mileage_rate_per_mile:number|null}[]>`
+          SELECT mileage_reimbursement_enabled,mileage_reimbursement_start_date::text,mileage_rate_per_mile
+          FROM public.agency_configurations WHERE agency_id=${visit.agency_id}::uuid`
+        const miles=Number((data.mileageMiles===undefined?visit.mileage_miles:data.mileageMiles)??0)
+        if(!Number.isFinite(miles)||miles<0||miles>100000)throw new AccessError('Enter valid mileage before approval.')
+        const agencyMileageRate=Number(config?.mileage_rate_per_mile??0)
+        const mileagePayRate=config?.mileage_reimbursement_enabled&&(!config.mileage_reimbursement_start_date||visit.contract_date>=config.mileage_reimbursement_start_date)?agencyMileageRate:0
+        const mileageBillRate=contract.bill_mileage?Number(contract.mileage_bill_rate_per_mile??agencyMileageRate):0
+        if(!validRate(mileagePayRate)||!validRate(mileageBillRate))throw new AccessError('Review the agency and contract mileage rates before approval.')
+        const mileage={miles,payRate:mileagePayRate,billRate:mileageBillRate,payAmount:round2(miles*mileagePayRate),billAmount:round2(miles*mileageBillRate)}
+        if(data.mileageMiles!==undefined&&data.mileageMiles!==visit.mileage_miles){
+          await sql`UPDATE public.scheduled_visits SET mileage_miles=${data.mileageMiles},updated_at=now() WHERE id=${visit.id}::uuid AND agency_id=${visit.agency_id}::uuid`
+          await sql`INSERT INTO public.audit_log(agency_id,table_name,record_id,action,performed_by_user_id,details) VALUES(${visit.agency_id}::uuid,'scheduled_visits',${visit.id}::uuid,'UPDATE',${actor.id}::uuid,${JSON.stringify({operation:'approve_visit_mileage'})}::jsonb)`
+        }
         const [history]=await sql<{id:string}[]>`INSERT INTO public.visit_adjustment_history
           (agency_id,visit_time_entry_id,changed_by_user_id,reason,previous_actual_hours,current_actual_hours,
            previous_billable_hours,current_billable_hours,note,
@@ -283,7 +299,7 @@ export async function decideTimeBillingVisit(input:TimeBillingDecisionInput):Pro
             ${visit.patient_id}::uuid,${visit.caregiver_member_id}::uuid,${contract?.id??null}::uuid,
             ${contract?.billing_code_id??null}::uuid,${frozenPay},${payUnit},${payAmount},${frozenBill},${billUnit},
             ${billAmount},${data.actualHours},${data.billableHours},
-            ${JSON.stringify({source:'coordinator_approval',adjustment_history_id:history.id})}::jsonb,
+            ${JSON.stringify({source:'coordinator_approval',adjustment_history_id:history.id,mileage,service_date:visit.contract_date,service_timezone:visit.service_timezone})}::jsonb,
             ${data.serviceType},'approved',${data.note||null})
           ON CONFLICT(scheduled_visit_id) DO UPDATE SET visit_approval_id=EXCLUDED.visit_approval_id,
             contract_id=EXCLUDED.contract_id,billing_code_id=EXCLUDED.billing_code_id,pay_rate=EXCLUDED.pay_rate,

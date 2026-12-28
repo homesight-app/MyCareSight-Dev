@@ -73,13 +73,14 @@ beforeEach(async () => {
     CREATE TABLE public.scheduled_visits(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,
       caregiver_member_id uuid,service_type text,status text,status_reason text,
       visit_date date DEFAULT '2026-10-19',updated_at timestamptz DEFAULT now(),contract_id uuid,scheduled_start_time time,
-      scheduled_end_time time,scheduled_end_date date,mileage_miles numeric);
+      scheduled_end_time time,scheduled_end_date date,mileage_miles numeric,visit_timezone text);
     CREATE TABLE public.caregiver_pay_rates(caregiver_member_id uuid,pay_rate numeric,unit_type text,
       service_type text,agency_id uuid,effective_start date,effective_end date);
     CREATE TABLE public.patient_service_contracts(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,
       billing_code_id uuid,bill_rate numeric,bill_unit_type text,service_type text,
       contract_type text,status text,effective_date date,end_date date,contract_name text,
-      created_at timestamptz DEFAULT now(),updated_at timestamptz DEFAULT now());
+      created_at timestamptz DEFAULT now(),updated_at timestamptz DEFAULT now(),bill_mileage boolean,mileage_bill_rate_per_mile numeric);
+    CREATE TABLE public.agency_configurations(agency_id uuid,mileage_reimbursement_enabled boolean,mileage_reimbursement_start_date date,mileage_rate_per_mile numeric);
     CREATE TABLE public.visit_time_entries(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),agency_id uuid,
       scheduled_visit_id uuid UNIQUE,patient_id uuid,caregiver_member_id uuid,
       clock_in_time timestamptz,clock_out_time timestamptz,adjusted_start_time timestamptz,
@@ -354,7 +355,7 @@ test('Hours Approval pages monthly results with exact filtered totals and keeps 
     INSERT INTO visit_time_entries(agency_id,scheduled_visit_id,clock_in_location_exception)
       SELECT agency_id,id,'timed_out' FROM scheduled_visits WHERE status = 'completed';
     INSERT INTO visit_financials(agency_id,scheduled_visit_id,status,approved_billable_hours)
-      SELECT agency_id,id,CASE WHEN id='${id(153)}' THEN 'voided' ELSE 'pending' END,
+      SELECT agency_id,id,CASE WHEN id='${id(153)}' THEN 'voided' WHEN id='${id(152)}' THEN 'approved' ELSE 'pending' END,
         CASE WHEN id='${id(152)}' THEN 2.75 ELSE NULL END
       FROM scheduled_visits WHERE status = 'completed' AND id <> '${id(155)}';
     INSERT INTO visit_approvals(agency_id,scheduled_visit_id,visit_time_entry_id,approval_status,approved_billable_hours)

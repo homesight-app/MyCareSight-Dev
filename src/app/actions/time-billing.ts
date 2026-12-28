@@ -25,6 +25,7 @@ type PendingPayload = {
   scheduledVisitId: string
   actualHours: number
   billableHours: number
+  mileageMiles?: number | null
   note: string
   serviceType: 'non_skilled' | 'skilled'
 }

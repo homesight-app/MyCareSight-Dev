@@ -166,5 +166,13 @@ test('approval saves edited mileage and its reimbursement and contract charges i
   const [financial]=(await db.query<{calculation_basis:{mileage:unknown}}>('SELECT calculation_basis FROM visit_financials')).rows
   expect(financial.calculation_basis.mileage).toMatchObject({miles:12,payAmount:6,billAmount:15})
   expect(Number((await db.query<{mileage_miles:number}>('SELECT mileage_miles FROM scheduled_visits')).rows[0].mileage_miles)).toBe(12)
+  expect(await decideTimeBillingVisit({...decision(),decision:'voided'})).toEqual({ok:true})
+  expect((await db.query<{calculation_basis:{mileage:unknown}}>('SELECT calculation_basis FROM visit_financials')).rows[0].calculation_basis.mileage).toEqual(financial.calculation_basis.mileage)
+})
+
+test('an enabled mileage payment requires a configured rate when mileage is positive',async()=>{
+  await db.exec(`INSERT INTO agency_configurations VALUES('${AGENCY}',true,'2026-01-01',NULL)`)
+  expect((await decideTimeBillingVisit({...decision(),mileageMiles:12})).error).toMatch(/mileage rate/i)
+  expect((await db.query<{status:string}>('SELECT status FROM visit_financials')).rows[0].status).toBe('pending')
 })
 

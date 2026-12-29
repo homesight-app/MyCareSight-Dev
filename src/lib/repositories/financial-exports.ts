@@ -64,7 +64,7 @@ export function planExportChanges(kind: ExportKind, rows: PayrollBillingDetailRo
 
 const batchColumns=sql`id::text,kind,date_from::text AS "dateFrom",date_to::text AS "dateTo",created_at::text AS "createdAt",item_count AS "itemCount",adjustment_count AS "adjustmentCount",amount::float8 AS amount`
 
-export type FinancialExportPreview={token:string;itemCount:number;adjustmentCount:number;amount:number}
+export type FinancialExportPreview={token:string;itemCount:number;adjustmentCount:number;amount:number;outsidePeriodCount?:number}
 
 export async function createFinancialExport(input:unknown):Promise<{batch?:FinancialExportBatch;error?:string;confirmation?:'legacy'|'pending'|'adjustments';count?:number;preview?:FinancialExportPreview}> {
   const parsed=financialExportSchema.safeParse(input)
@@ -75,24 +75,26 @@ export async function createFinancialExport(input:unknown):Promise<{batch?:Finan
       await sql`SELECT pg_advisory_xact_lock(hashtextextended(${`financial-export/${actor.agencyId}/${data.kind}`},0))`
       const [existing]=await sql<FinancialExportBatch[]>`SELECT ${batchColumns} FROM public.financial_export_batches WHERE agency_id=${actor.agencyId}::uuid AND kind=${data.kind} AND request_id=${data.requestId}::uuid`
       if(existing)return existing.dateFrom===data.dateFrom&&existing.dateTo===data.dateTo?{batch:existing}:{error:'This export request belongs to a different period.'}
-      const {rows,totals}=await fetchFinancialExportData({agencyId:actor.agencyId,dateFrom:data.dateFrom,dateTo:data.dateTo})
+      const {rows,totals,voidedVisitIds}=await fetchFinancialExportData({agencyId:actor.agencyId,dateFrom:data.dateFrom,dateTo:data.dateTo},data.kind==='payroll')
       if(totals.visitCount>FINANCIAL_EXPORT_MAX_VISITS)return {error:'This export exceeds 20,000 visits. Select a shorter period.'}
+      if(voidedVisitIds.length>FINANCIAL_EXPORT_MAX_VISITS)return {error:'This period contains too many voided export revisions. Select a shorter period.'}
       const incomplete=data.kind==='payroll'?totals.incompleteWeekCount:totals.incompleteCount
       if(incomplete)return {error:'Some approved visits lack reliable financial snapshots. Review those visits in Hours Approval before exporting.',count:incomplete}
       const pending=data.kind==='payroll'?totals.pendingWeekCount:totals.pendingCount
       if(pending&&!data.acknowledgePending)return {confirmation:'pending',count:pending}
       const legacy=totals.legacyMileageCount+(data.kind==='payroll'?totals.estimatedTimingCount:0)
       if(legacy&&!data.acknowledgeLegacy)return {confirmation:'legacy',count:legacy}
+      const reconcileIds=[...rows.map(row=>row.id),...voidedVisitIds]
       const prior=await sql<PriorItem[]>`WITH candidates AS (
         SELECT visit_id FROM public.financial_export_items WHERE agency_id=${actor.agencyId}::uuid AND kind=${data.kind} AND service_date BETWEEN ${data.dateFrom}::date AND ${data.dateTo}::date
-        UNION SELECT unnest(${rows.map(row=>row.id)}::uuid[])
+        UNION SELECT unnest(${reconcileIds}::uuid[])
       ), latest AS (
         SELECT DISTINCT ON (i.visit_id) i.visit_id,i.revision,i.service_date,i.payload
         FROM candidates c JOIN public.financial_export_items i ON i.visit_id=c.visit_id AND i.agency_id=${actor.agencyId}::uuid AND i.kind=${data.kind}
         ORDER BY i.visit_id,i.revision DESC
       ) SELECT latest.visit_id::text,latest.revision,latest.service_date::text,latest.payload,f.status
         FROM latest LEFT JOIN public.visit_financials f ON f.scheduled_visit_id=latest.visit_id AND f.agency_id=${actor.agencyId}::uuid
-        WHERE latest.visit_id=ANY(${rows.map(row=>row.id)}::uuid[]) OR latest.service_date BETWEEN ${data.dateFrom}::date AND ${data.dateTo}::date
+        WHERE latest.visit_id=ANY(${reconcileIds}::uuid[]) OR latest.service_date BETWEEN ${data.dateFrom}::date AND ${data.dateTo}::date
         LIMIT ${FINANCIAL_EXPORT_MAX_VISITS+1}`
       if(prior.length>FINANCIAL_EXPORT_MAX_VISITS)return {error:'This period contains too much export history. Select a shorter period.'}
       const {changes,unresolved}=planExportChanges(data.kind,rows,prior)
@@ -101,10 +103,13 @@ export async function createFinancialExport(input:unknown):Promise<{batch?:Finan
       if(changes.length>FINANCIAL_EXPORT_MAX_VISITS)return {error:'This export exceeds 20,000 visit changes. Select a shorter period.'}
       const adjustmentCount=changes.filter(change=>change.revision>1).length
       if(adjustmentCount&&!data.acknowledgeAdjustments)return {confirmation:'adjustments',count:adjustmentCount}
-      const amount=round2(changes.reduce((sum,change)=>sum+(change.payload?.total??0)-(change.previous?.total??0),0))
+      const netCents=changes.reduce((cents,change)=>cents+Math.round((change.payload?.total??0)*100)-Math.round((change.previous?.total??0)*100),0)
+      if(!Number.isSafeInteger(netCents)) return {error:'The export amount exceeds safe monetary precision. Select a shorter period.'}
+      const amount=netCents/100
+      const outsidePeriodCount=changes.filter(change=>[change.payload?.serviceDate,change.previous?.serviceDate].some(date=>date&&(date<data.dateFrom||date>data.dateTo))).length
       const token=createHash('sha256').update(JSON.stringify({agency:actor.agencyId,kind:data.kind,from:data.dateFrom,to:data.dateTo,pending,legacy,
         changes:[...changes].sort((a,b)=>a.visit_id.localeCompare(b.visit_id))})).digest('hex')
-      if(data.previewToken!==token)return {preview:{token,itemCount:changes.length,adjustmentCount,amount}}
+      if(data.previewToken!==token)return {preview:{token,itemCount:changes.length,adjustmentCount,amount,outsidePeriodCount}}
       const [batch]=await sql<FinancialExportBatch[]>`INSERT INTO public.financial_export_batches(agency_id,kind,request_id,date_from,date_to,item_count,adjustment_count,amount)
         VALUES(${actor.agencyId}::uuid,${data.kind},${data.requestId}::uuid,${data.dateFrom}::date,${data.dateTo}::date,${changes.length},${adjustmentCount},${amount}) RETURNING ${batchColumns}`
       await sql`INSERT INTO public.financial_export_items(agency_id,kind,batch_id,visit_id,revision,service_date,payload)

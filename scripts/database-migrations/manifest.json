@@ -726,6 +726,19 @@
         "zeroColumns": []
       },
       "environments": ["development", "uat", "production-staging", "production", "environment-base"]
+    },
+    {
+      "id": "075",
+      "name": "payroll-worked-time-index",
+      "file": "075-payroll-worked-time-index.sql",
+      "verifier": "075-verify-payroll-worked-time-index.sql",
+      "checksumSha256": "24667d9591ed27e8ddd9ca225965169ba982fd9510c1cb7e7b743a43bb658b6b",
+      "transactional": true,
+      "verifierExpectations": {
+        "allBooleansTrue": true,
+        "zeroColumns": []
+      },
+      "environments": ["development", "uat", "production-staging", "production", "environment-base"]
     }
   ]
 }

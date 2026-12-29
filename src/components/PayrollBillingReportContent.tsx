@@ -160,7 +160,7 @@ function ExportDialog({kind,dateFrom,dateTo,onClose,onCreated}:{kind:ExportKind;
   const [confirmation,setConfirmation]=useState<{kind:'legacy'|'pending'|'adjustments';count:number}|null>(null)
   const [error,setError]=useState<string|null>(null),[busy,setBusy]=useState(false)
   const [batch,setBatch]=useState<FinancialExportBatch|null>(null)
-  const [preview,setPreview]=useState<{token:string;itemCount:number;adjustmentCount:number;amount:number}|null>(null)
+  const [preview,setPreview]=useState<{token:string;itemCount:number;adjustmentCount:number;amount:number;outsidePeriodCount?:number}|null>(null)
   const prepare=async()=>{
     setBusy(true);setError(null)
     try{
@@ -184,9 +184,9 @@ function ExportDialog({kind,dateFrom,dateTo,onClose,onCreated}:{kind:ExportKind;
   }
   return <Modal isOpen onClose={()=>{if(!busy)onClose()}} title={`Prepare ${kind} export`} size="md">
     <div className="space-y-4"><p className="font-medium">{rangeLabel(dateFrom,dateTo)}</p>
-      {batch?<><p>Export prepared for {batch.itemCount} visit changes, net total {money(batch.amount)}.</p><p className="text-sm text-gray-600">This file is recorded in Export History and can be downloaded again.</p></>:<><p>Prepare all eligible new visits and financial adjustments in this date period. The file is saved to Export History and can be sent to your payroll provider or accountant.</p><p className="text-sm text-gray-600">Previously exported unchanged visits are skipped. Search and page filters apply to the report view only.</p></>}
+      {batch?<><p>Export prepared for {batch.itemCount} visit changes, net total {money(batch.amount)}.</p><p className="text-sm text-gray-600">This file is recorded in Export History and can be downloaded again.</p></>:<><p>Prepare all eligible new visits and financial adjustments in this date period. The file is saved to Export History and can be sent to your payroll provider or accountant.</p>{kind==='payroll'&&<p className="text-sm text-gray-600">Payroll also reconciles previously exported visits in the affected work weeks when their earnings changed.</p>}<p className="text-sm text-gray-600">Previously exported unchanged visits are skipped. Search and page filters apply to the report view only.</p></>}
       {confirmation&&<div role="alert" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">{confirmation.kind==='pending'?`${confirmation.count} visits still need approval. Continuing exports approved visits only; late approvals can change payroll premiums.`:confirmation.kind==='legacy'?`${confirmation.count} mileage or timing estimates need review. Confirm that you have reviewed the amounts before continuing.`:`${confirmation.count} previously exported visits have changed. This export contains reversal and replacement lines. Confirm your provider can apply these adjustments.`}</div>}
-      {preview&&!batch&&<div role="status" className="rounded-lg border p-3 space-y-1"><p className="font-medium">Review export totals</p><p>{countLabel(preview.itemCount,'visit change')} · {countLabel(preview.adjustmentCount,'adjustment')}</p><p className="text-lg font-semibold">Net {money(preview.amount)}</p></div>}
+      {preview&&!batch&&<div role="status" className="rounded-lg border p-3 space-y-1"><p className="font-medium">Review export totals</p><p>{countLabel(preview.itemCount,'visit change')} · {countLabel(preview.adjustmentCount,'adjustment')}</p>{!!preview.outsidePeriodCount&&<p className="text-sm text-amber-800">{countLabel(preview.outsidePeriodCount,'adjustment')} affects dates outside this period.</p>}<p className="text-lg font-semibold">Net {money(preview.amount)}</p></div>}
       {error&&<p role="alert" className="text-danger text-sm">{error}</p>}
       <div className="flex justify-end gap-2 border-t pt-4"><Button variant="secondary" disabled={busy} onClick={onClose}>{batch?'Close':'Cancel'}</Button><Button type="button" loading={busy} icon={batch?Download:undefined} onClick={()=>void(batch?download():prepare())}>{batch?'Download CSV':confirmation?'Confirm and continue':preview?'Create export':'Review export'}</Button></div>
     </div>

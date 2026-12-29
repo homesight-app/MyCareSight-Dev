@@ -190,6 +190,7 @@ test('payroll report preview and financial details work on desktop and narrow vi
   await page.getByRole('button',{name:'Prepare payroll export'}).click()
   await page.getByRole('button',{name:'Review export'}).click()
   await expect(page.getByText('Review export totals')).toBeVisible()
+  await expect(page.getByText('1 adjustment affects dates outside this period.')).toBeVisible()
   await page.screenshot({path:path.resolve('node_modules/.cache/payroll-report-preview-narrow.png')})
   await page.getByRole('button',{name:'Create export'}).click()
   await expect(page.getByRole('button',{name:'Download CSV'})).toBeVisible()

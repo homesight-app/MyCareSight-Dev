@@ -313,7 +313,7 @@ export async function getPayrollBillingReportRowsAction(query){
   return {data:{...payrollReportPage,rows:query.view==='detail'?[reportVisit]:[{...reportAmounts,id:query.view==='payroll'?reportVisit.caregiverId:reportVisit.clientId,name:query.view==='payroll'?reportVisit.caregiverName:reportVisit.clientName,visitCount:1}]}}
 }
 export async function createFinancialExportAction(input){
-  return input.previewToken?{batch:{id:uuid(9980),kind:input.kind,dateFrom:input.dateFrom,dateTo:input.dateTo,createdAt:'2026-12-28T00:00:00Z',itemCount:1,adjustmentCount:0,amount:40}}:{preview:{token:'a'.repeat(64),itemCount:1,adjustmentCount:0,amount:40}}
+  return input.previewToken?{batch:{id:uuid(9980),kind:input.kind,dateFrom:input.dateFrom,dateTo:input.dateTo,createdAt:'2026-12-28T00:00:00Z',itemCount:1,adjustmentCount:1,amount:40}}:{preview:{token:'a'.repeat(64),itemCount:1,adjustmentCount:1,amount:40,outsidePeriodCount:1}}
 }
 export async function readFinancialExportHistoryAction(){return {data:{rows:[],totalCount:0}}}
 export async function getRateManagerDataAction(){return {payRows:[],billRows:[]}}

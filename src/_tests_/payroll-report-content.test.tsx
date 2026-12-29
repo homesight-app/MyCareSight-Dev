@@ -31,13 +31,14 @@ test('only loads requested pages, opens visit details, and disables downloads fo
 
 test('export preparation shows server preview before committing, then history loads on demand',async()=>{
   jest.mocked(getPayrollBillingReportRowsAction).mockResolvedValue({data:{...initial,rows:[{...amounts,id:row.caregiverId,name:row.caregiverName,visitCount:51}],totalCount:1}})
-  jest.mocked(createFinancialExportAction).mockResolvedValueOnce({preview:{token:'a'.repeat(64),itemCount:51,adjustmentCount:0,amount:40}}).mockResolvedValueOnce({batch:{id:row.id,kind:'payroll',dateFrom:'2026-12-20',dateTo:'2026-12-26',createdAt:'2026-12-28T00:00:00Z',itemCount:51,adjustmentCount:0,amount:40}})
+  jest.mocked(createFinancialExportAction).mockResolvedValueOnce({preview:{token:'a'.repeat(64),itemCount:51,adjustmentCount:1,amount:40,outsidePeriodCount:1}}).mockResolvedValueOnce({batch:{id:row.id,kind:'payroll',dateFrom:'2026-12-20',dateTo:'2026-12-26',createdAt:'2026-12-28T00:00:00Z',itemCount:51,adjustmentCount:1,amount:40}})
   jest.mocked(readFinancialExportHistoryAction).mockResolvedValue({data:{rows:[],totalCount:0}})
   open()
   fireEvent.click(screen.getByRole('tab',{name:'Payroll Summary'}))
   fireEvent.click(await screen.findByRole('button',{name:'Prepare payroll export'}))
   fireEvent.click(screen.getByRole('button',{name:'Review export'}))
   expect(await screen.findByText('Review export totals')).toBeInTheDocument()
+  expect(screen.getByText('1 adjustment affects dates outside this period.')).toBeInTheDocument()
   expect(createFinancialExportAction).toHaveBeenCalledTimes(1)
   fireEvent.click(screen.getByRole('button',{name:'Create export'}))
   expect(await screen.findByRole('button',{name:'Download CSV'})).toBeInTheDocument()

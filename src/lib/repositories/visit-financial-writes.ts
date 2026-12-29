@@ -256,8 +256,12 @@ export async function decideTimeBillingVisit(input:TimeBillingDecisionInput):Pro
           FROM public.agency_configurations WHERE agency_id=${visit.agency_id}::uuid`
         const miles=Number((data.mileageMiles===undefined?visit.mileage_miles:data.mileageMiles)??0)
         if(!Number.isFinite(miles)||miles<0||miles>100000)throw new AccessError('Enter valid mileage before approval.')
+        const reimbursesMileage=config?.mileage_reimbursement_enabled&&(!config.mileage_reimbursement_start_date||visit.contract_date>=config.mileage_reimbursement_start_date)
+        if (miles>0 && ((reimbursesMileage&&config?.mileage_rate_per_mile==null)||(contract.bill_mileage&&contract.mileage_bill_rate_per_mile==null&&config?.mileage_rate_per_mile==null))) {
+          throw new AccessError('Set the applicable agency or client contract mileage rate before approval.')
+        }
         const agencyMileageRate=Number(config?.mileage_rate_per_mile??0)
-        const mileagePayRate=config?.mileage_reimbursement_enabled&&(!config.mileage_reimbursement_start_date||visit.contract_date>=config.mileage_reimbursement_start_date)?agencyMileageRate:0
+        const mileagePayRate=reimbursesMileage?agencyMileageRate:0
         const mileageBillRate=contract.bill_mileage?Number(contract.mileage_bill_rate_per_mile??agencyMileageRate):0
         if(!validRate(mileagePayRate)||!validRate(mileageBillRate))throw new AccessError('Review the agency and contract mileage rates before approval.')
         const mileage={miles,payRate:mileagePayRate,billRate:mileageBillRate,payAmount:round2(miles*mileagePayRate),billAmount:round2(miles*mileageBillRate)}
@@ -349,7 +353,7 @@ export async function decideTimeBillingVisit(input:TimeBillingDecisionInput):Pro
             ${previousActual},${previousBillable},${JSON.stringify({source:'coordinator_void',adjustment_history_id:history.id})}::jsonb,
             ${financial?.service_type??data.serviceType},'voided',${data.note||null})
           ON CONFLICT(scheduled_visit_id) DO UPDATE SET visit_approval_id=EXCLUDED.visit_approval_id,status='voided',
-            coordinator_note=EXCLUDED.coordinator_note,calculation_basis=EXCLUDED.calculation_basis,updated_at=now()
+            coordinator_note=EXCLUDED.coordinator_note,calculation_basis=coalesce(visit_financials.calculation_basis,'{}'::jsonb)||EXCLUDED.calculation_basis,updated_at=now()
           RETURNING id`
         if(!savedFinancial) throw new Error('Financial record was not created')
         financialId=savedFinancial.id

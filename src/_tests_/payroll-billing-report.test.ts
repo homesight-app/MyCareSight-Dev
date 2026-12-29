@@ -49,12 +49,13 @@ beforeAll(async()=>{
     CREATE TABLE caregiver_members(id uuid PRIMARY KEY,agency_id uuid,first_name text,last_name text,employee_id text);
     CREATE TABLE patient_service_contracts(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,bill_mileage boolean,mileage_bill_rate_per_mile numeric);
     CREATE TABLE scheduled_visits(id uuid PRIMARY KEY,agency_id uuid,patient_id uuid,caregiver_member_id uuid,visit_type text,visit_timezone text,visit_date date,scheduled_start_time time,scheduled_end_time time,scheduled_end_date date,mileage_miles numeric,status text,UNIQUE(agency_id,id));
-    CREATE TABLE visit_time_entries(id uuid PRIMARY KEY,agency_id uuid,scheduled_visit_id uuid,adjusted_start_time timestamptz,adjusted_end_time timestamptz,clock_in_time timestamptz,clock_out_time timestamptz);
+    CREATE TABLE visit_time_entries(id uuid PRIMARY KEY,agency_id uuid,scheduled_visit_id uuid,adjusted_start_time timestamptz,adjusted_end_time timestamptz,clock_in_time timestamptz,clock_out_time timestamptz,caregiver_member_id uuid);
     CREATE TABLE visit_approvals(id uuid PRIMARY KEY,agency_id uuid,visit_time_entry_id uuid,scheduled_visit_id uuid,approval_status text);
     CREATE TABLE visit_financials(id uuid PRIMARY KEY,agency_id uuid,scheduled_visit_id uuid,contract_id uuid,billing_code_id uuid,service_type text,approved_actual_hours numeric,approved_billable_hours numeric,pay_rate numeric,pay_unit_type text,pay_amount numeric,bill_rate numeric,bill_unit_type text,bill_amount numeric,calculation_basis jsonb,status text);
     CREATE TABLE audit_log(agency_id uuid,table_name text,record_id uuid,action text,performed_by_user_id uuid,details jsonb);
     CREATE FUNCTION public.visit_financial_manager_can_read(target uuid) RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT target::text=current_setting('app.current_agency_id',true) AND current_setting('app.current_user_role',true) IN ('company_owner','care_coordinator') $$;
     GRANT SELECT,INSERT ON ALL TABLES IN SCHEMA public TO mycaresight_app; GRANT REFERENCES ON agencies,scheduled_visits TO mycaresight_schema_owner;
+    ALTER TABLE visit_time_entries OWNER TO mycaresight_schema_owner;
     INSERT INTO agencies VALUES('${A}','${plan}'),('${B}','${plan}'); INSERT INTO user_profiles VALUES('${user}','company_owner','${A}',true);
     INSERT INTO user_agency_roles VALUES('${user}','${A}','company_owner','active');
     INSERT INTO capability_catalog VALUES('care_operations',true),('client_management',true),('analytics_reporting',true);
@@ -66,11 +67,13 @@ beforeAll(async()=>{
   await db.transaction(async tx=>{await tx.exec('SET LOCAL ROLE mycaresight_schema_owner');await tx.exec(readFileSync('scripts/migrations/074-financial-export-history.sql','utf8'))})
   const result=await db.query<Record<string,boolean>>(readFileSync('scripts/migrations/074-verify-financial-export-history.sql','utf8'))
   expect(Object.values(result.rows[0]).every(Boolean)).toBe(true)
+  await db.transaction(async tx=>{await tx.exec('SET LOCAL ROLE mycaresight_schema_owner');await tx.exec(readFileSync('scripts/migrations/075-payroll-worked-time-index.sql','utf8'))})
+  expect((await db.query<Record<string,boolean>>(readFileSync('scripts/migrations/075-verify-payroll-worked-time-index.sql','utf8'))).rows[0].indexed_worked_time).toBe(true)
   jest.mocked(getSession).mockResolvedValue({user:{id:user}} as Awaited<ReturnType<typeof getSession>>)
 },60000)
 afterAll(async()=>{await db?.close()})
 beforeEach(async()=>{
-  await db.exec('TRUNCATE financial_export_items,financial_export_batches,visit_financials,visit_approvals,visit_time_entries,scheduled_visits; UPDATE agency_configurations SET weekend_rate_multiplier=NULL,overtime_threshold_daily=NULL,overtime_threshold_weekly=40,mileage_rate_per_mile=0; UPDATE patient_service_contracts SET mileage_bill_rate_per_mile=1')
+  await db.exec("TRUNCATE financial_export_items,financial_export_batches,visit_financials,visit_approvals,visit_time_entries,scheduled_visits; UPDATE agency_configurations SET weekend_rate_multiplier=NULL,overtime_threshold_daily=NULL,overtime_threshold_weekly=40,mileage_rate_per_mile=0,holidays='[]'; UPDATE patient_service_contracts SET mileage_bill_rate_per_mile=1")
   await visit(100,'2026-12-21',2,{unit:'visit',rate:50,miles:10})
   await visit(101,'2026-12-22',2,{unit:'15_min_unit',rate:10})
 })
@@ -80,7 +83,7 @@ async function visit(n:number,date:string,actual:number,options:{unit?:string;ra
   const amount=unit==='visit'?rate:unit==='15_min_unit'?rate*actual*4:rate*actual
   const mileage={miles:options.miles??0,payAmount:(options.miles??0)*0.5,billAmount:options.miles??0}
   await db.query('INSERT INTO scheduled_visits VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)',[v,A,patient,worker,'Synthetic service','UTC',date,start,end,endDate,options.miles??0,'completed'])
-  await db.query('INSERT INTO visit_time_entries VALUES($1,$2,$3,NULL,NULL,$4,$5)',[entry,A,v,`${date}T${start}:00Z`,`${endDate}T${end}:00Z`])
+  await db.query('INSERT INTO visit_time_entries VALUES($1,$2,$3,NULL,NULL,$4,$5,$6)',[entry,A,v,`${date}T${start}:00Z`,`${endDate}T${end}:00Z`,worker])
   await db.query('INSERT INTO visit_approvals VALUES($1,$2,$3,$4,$5)',[id(n+2000),A,entry,v,status==='approved'?'approved':'needs_update'])
   await db.query('INSERT INTO visit_financials VALUES($1,$2,$3,$4,NULL,$5,$6,$6,$7,$8,$9,40,\'hour\',$10,$11,$12)',[id(n+3000),A,v,contract,'non_skilled',actual,rate,unit,amount,actual*40,JSON.stringify({mileage}),status])
 }
@@ -131,7 +134,7 @@ test('exports are append-only and idempotent, separate recipients, and retain ex
 test('pages a larger range without overlapping rows; aggregates reflect all matches',async()=>{
   await db.exec(`INSERT INTO scheduled_visits
     SELECT ('98000000-0000-4000-8000-'||lpad(n::text,12,'0'))::uuid,'${A}','${patient}','${worker}','Synthetic service','UTC','2026-11-01','08:00','09:00','2026-11-01',0,'completed' FROM generate_series(400,519) n;
-    INSERT INTO visit_time_entries SELECT gen_random_uuid(),agency_id,id,NULL,NULL,'2026-11-01 08:00Z','2026-11-01 09:00Z' FROM scheduled_visits WHERE visit_date='2026-11-01';
+    INSERT INTO visit_time_entries SELECT gen_random_uuid(),agency_id,id,NULL,NULL,'2026-11-01 08:00Z','2026-11-01 09:00Z',caregiver_member_id FROM scheduled_visits WHERE visit_date='2026-11-01';
     INSERT INTO visit_approvals SELECT gen_random_uuid(),agency_id,id,scheduled_visit_id,'approved' FROM visit_time_entries WHERE clock_in_time='2026-11-01 08:00Z';
     INSERT INTO visit_financials SELECT gen_random_uuid(),agency_id,id,'${contract}',NULL,'non_skilled',1,1,20,'hour',20,40,'hour',40,'{"mileage":{"miles":0,"payAmount":0,"billAmount":0}}','approved' FROM scheduled_visits WHERE visit_date='2026-11-01';`)
   const query={dateFrom:'2026-11-01',dateTo:'2026-11-01'}
@@ -167,4 +170,50 @@ test('incomplete approved hours in an adjacent affected work week block payroll 
   const day={dateFrom:'2026-12-21',dateTo:'2026-12-21'}
   expect((await read(day)).totals).toMatchObject({incompleteCount:0,incompleteWeekCount:1})
   expect((await createFinancialExport({...request(930),...day})).error).toMatch(/financial snapshot/i)
+})
+
+test('overtime includes corrected actual work scheduled outside the surrounding date buffer',async()=>{
+  await db.exec('UPDATE agency_configurations SET overtime_threshold_weekly=4')
+  await visit(110,'2026-09-01',4)
+  await db.query("UPDATE visit_time_entries SET adjusted_start_time='2026-12-20 08:00Z',adjusted_end_time='2026-12-20 12:00Z' WHERE scheduled_visit_id=$1",[id(110)])
+  const report=await read()
+  expect(report.totals).toMatchObject({visitCount:2,actualHours:4,otHours:4})
+  expect(report.rows).not.toEqual(expect.arrayContaining([expect.objectContaining({id:id(110)})]))
+})
+
+test('late approval reconciles earlier exported visits from the same work week without exporting other new visits',async()=>{
+  await db.exec('UPDATE agency_configurations SET overtime_threshold_weekly=4')
+  const december22={...request(940),dateFrom:'2026-12-22',dateTo:'2026-12-22'}
+  const first=await confirmExport(december22)
+  expect(first.batch?.amount).toBe(80)
+  await visit(111,'2026-12-20',4)
+  const late=await confirmExport({...request(941),dateFrom:'2026-12-20',dateTo:'2026-12-20'})
+  expect(late.batch).toMatchObject({itemCount:2,adjustmentCount:1,amount:120})
+  const csv=await downloadFinancialExport(late.batch?.id)
+  expect(csv?.csv).toContain(id(101))
+  expect(csv?.csv).not.toContain(id(100))
+  expect((await createFinancialExport({...request(942),dateFrom:'2026-12-22',dateTo:'2026-12-22'})).error).toMatch(/no new or changed/i)
+})
+
+test('the higher holiday or weekend premium applies once when both match',async()=>{
+  await db.exec(`UPDATE agency_configurations SET weekend_rate_multiplier=2,holidays='[{"date":"2026-12-20","rate_multiplier":1.5}]'`)
+  await visit(112,'2026-12-20',2)
+  const result=(await read()).rows.find(row=>row.id===id(112))
+  expect(result).toMatchObject({weekendHours:2,holidayHours:0,weekendPay:80,payAmount:80})
+})
+
+test('an incomplete mileage snapshot is excluded and blocks transfer instead of substituting a current rate',async()=>{
+  await db.query(`UPDATE visit_financials SET calculation_basis='{"mileage":{"miles":10,"payAmount":5}}' WHERE scheduled_visit_id=$1`,[id(100)])
+  expect((await read()).totals).toMatchObject({visitCount:1,incompleteCount:1})
+  expect((await createFinancialExport(request(943))).error).toMatch(/financial snapshot/i)
+})
+
+test('a voided earlier payroll item is reversed when another visit in its work week is exported',async()=>{
+  const first=await confirmExport({...request(944),dateFrom:'2026-12-22',dateTo:'2026-12-22'})
+  expect(first.batch?.amount).toBe(80)
+  await db.query("UPDATE scheduled_visits SET status='missed' WHERE id=$1",[id(101)])
+  await db.query("UPDATE visit_financials SET status='voided' WHERE scheduled_visit_id=$1",[id(101)])
+  const later=await confirmExport({...request(945),dateFrom:'2026-12-21',dateTo:'2026-12-21'})
+  expect(later.batch).toMatchObject({itemCount:2,adjustmentCount:1,amount:-25})
+  expect((await downloadFinancialExport(later.batch?.id))?.csv).toContain('Reversal')
 })
